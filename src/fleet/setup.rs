@@ -13,7 +13,7 @@ use anyhow::{bail, Result};
 
 use super::cfg::DEFAULT_CMD;
 use super::model::{fail_text, version_at_least, FailKind};
-use super::poll::{control_path, pull_raw, ssh_args, Fetch};
+use super::poll::{pull_raw, Fetch};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -36,6 +36,28 @@ fn find_pubkey() -> Option<PathBuf> {
         .collect();
     others.sort();
     others.into_iter().next()
+}
+
+/// ssh-copy-id 参数(纯函数)。-i 必须带:不带时它装 agent 里的全部
+/// 密钥(有 agent 时)或 mtime 最新的 id*.pub,和 find_pubkey 选出的
+/// 不是同一把——第 ④ 步打印的 force-command 行就会锁错钥匙
+fn copy_id_args(pubkey: &std::path::Path, target: &str) -> Vec<String> {
+    vec![
+        "-i".into(),
+        pubkey.display().to_string(),
+        target.to_string(),
+    ]
+}
+
+/// 远端 `command -v ltop` 输出 → 可进 authorized_keys 的路径(纯函数):
+/// 只收 [A-Za-z0-9._/+-]。这一行会被用户复制进节点的 shell,含引号/
+/// 空白/控制符的输出一律视为解析失败,回落警告路径
+fn safe_remote_path(p: &str) -> Option<String> {
+    let p = p.trim();
+    (!p.is_empty()
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '_' | '+' | '-')))
+    .then(|| p.to_string())
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -81,7 +103,8 @@ pub fn run(args: &[String]) -> Result<()> {
                 "[2/4] 执行 ssh-copy-id(如需密码,在 ssh 自己的提示符输入,ltop 看不见它)"
             )
         );
-        let st = Command::new("ssh-copy-id").arg(&target).status()?;
+        let args = copy_id_args(&pubkey, &target);
+        let st = Command::new("ssh-copy-id").args(&args).status()?;
         if !st.success() {
             bail!(crate::pick_s(
                 zh,
@@ -119,7 +142,6 @@ pub fn run(args: &[String]) -> Result<()> {
         )
     );
     let master = true;
-    let cpath = control_path(&target);
     let fetch = pull_raw(&target, DEFAULT_CMD, SETUP_TIMEOUT, master);
     let text = match fetch {
         Fetch::Ok { text } => text,
@@ -132,18 +154,20 @@ pub fn run(args: &[String]) -> Result<()> {
             fail_text(zh, FailKind::BadSnapshot, &target, &e.to_string())
         ),
     };
+    // 远端可控字符串:落终端前一律 sanitize(与 SECURITY.md fleet 段
+    // 的承诺一致——setup 的输出同样绕过 ratatui)
+    let (host, os, arch, version) = (
+        crate::sanitize_text(&snap.meta.hostname),
+        crate::sanitize_text(&snap.meta.os),
+        crate::sanitize_text(&snap.meta.arch),
+        crate::sanitize_text(&snap.meta.version),
+    );
     println!(
         "{}",
         crate::pick_s(
             zh,
-            &format!(
-                "      ok: {} ({}, {}, ltop {}) — key auth works",
-                snap.meta.hostname, snap.meta.os, snap.meta.arch, snap.meta.version
-            ),
-            &format!(
-                "      成功:{}({}, {}, ltop {}) — 密钥认证已通",
-                snap.meta.hostname, snap.meta.os, snap.meta.arch, snap.meta.version
-            )
+            &format!("      ok: {host} ({os}, {arch}, ltop {version}) — key auth works"),
+            &format!("      成功:{host}({os}, {arch}, ltop {version}) — 密钥认证已通")
         )
     );
     if !version_at_least(&snap.meta.version, 0, 2, 3) {
@@ -156,14 +180,12 @@ pub fn run(args: &[String]) -> Result<()> {
             )
         );
     }
-    // 远端实际二进制路径(非交互 PATH 是通用坑,force-command 必须全路径)
-    let remote_path = Command::new("ssh")
-        .args(ssh_args(&target, "command -v ltop", master, &cpath))
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    // 远端实际二进制路径(非交互 PATH 是通用坑,force-command 必须
+    // 全路径)。走 pull_raw:带超时,输出过白名单才采用
+    let remote_path = match pull_raw(&target, "command -v ltop", SETUP_TIMEOUT, master) {
+        Fetch::Ok { text } => safe_remote_path(&text),
+        Fetch::Fail { .. } => None,
+    };
 
     // ④ 收尾:force-command 受限行 + 入表提示
     let pub_text = std::fs::read_to_string(&pubkey).unwrap_or_default();
@@ -195,4 +217,35 @@ pub fn run(args: &[String]) -> Result<()> {
         )
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_id_args_pin_the_pubkey() {
+        let p = std::path::PathBuf::from("/home/u/.ssh/id_ed25519.pub");
+        let a = copy_id_args(&p, "air");
+        assert_eq!(a, vec!["-i", "/home/u/.ssh/id_ed25519.pub", "air"]);
+    }
+
+    #[test]
+    fn safe_remote_path_whitelists_shellsafe_chars_only() {
+        assert_eq!(
+            safe_remote_path("/opt/homebrew/bin/ltop\n"),
+            Some("/opt/homebrew/bin/ltop".into()),
+            "尾随换行剥掉后可用"
+        );
+        assert_eq!(
+            safe_remote_path("/usr/local/bin/ltop"),
+            Some("/usr/local/bin/ltop".into())
+        );
+        assert_eq!(safe_remote_path(""), None);
+        // 注入面:引号/空白/控制符一律拒绝,回落警告路径
+        assert_eq!(safe_remote_path("/x/ltop --json"), None);
+        assert_eq!(safe_remote_path("/x/l\"top"), None);
+        assert_eq!(safe_remote_path("/x/\x1bltop"), None);
+        assert_eq!(safe_remote_path("/x/ltop; rm -rf /"), None);
+    }
 }
