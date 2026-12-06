@@ -295,8 +295,7 @@ mod tests {
             .expect("spawn sleep");
         stop.store(true, Ordering::Relaxed);
         let t0 = Instant::now();
-        let (status, timed_out, _, _) =
-            wait_capped(&mut c, Duration::from_secs(30), Some(&stop));
+        let (status, timed_out, _, _) = wait_capped(&mut c, Duration::from_secs(30), Some(&stop));
         assert!(timed_out, "stop 置位走 kill 路径");
         assert!(status.is_some(), "kill 后收回退出状态");
         assert!(

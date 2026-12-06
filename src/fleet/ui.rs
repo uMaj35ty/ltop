@@ -685,7 +685,11 @@ mod tests {
         let bars = spark_bars(&hist, 0, 299.0, 100);
         assert_eq!(bars.len(), 100);
         assert_eq!(bars[99], 100, "最新样本(峰值)必须在窗口末端");
-        assert_eq!(bars[0], ((200.0 / 299.0) * 100.0) as u64, "窗口头是第 200 轮");
+        assert_eq!(
+            bars[0],
+            ((200.0 / 299.0) * 100.0) as u64,
+            "窗口头是第 200 轮"
+        );
         // 终端比历史还宽:全量保留,不丢样本
         let bars = spark_bars(&hist, 0, 299.0, 10_000);
         assert_eq!(bars.len(), 300);

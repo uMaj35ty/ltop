@@ -362,12 +362,14 @@ impl AlertEngine {
                     };
                     let due = match st.last_sent {
                         None => true,
-                        Some(t) => {
-                            now.saturating_sub(t) >= self.cooldown_s << st.refires.min(4)
-                        }
+                        Some(t) => now.saturating_sub(t) >= self.cooldown_s << st.refires.min(4),
                     };
                     let cap = (self.sent_win.len() as u32) < self.max_per_hour;
-                    (since, st.last_sent, due && cap && matches!(v, Verdict::Hold(true)))
+                    (
+                        since,
+                        st.last_sent,
+                        due && cap && matches!(v, Verdict::Hold(true)),
+                    )
                 };
                 if can_send {
                     let msg = self.describe(rule, n, since);
@@ -769,12 +771,16 @@ mod tests {
         let good = model::aggregate("a", &snap, 1);
         let _ = eng.evaluate(&[node_eval("a", Some(&good), Some(&snap), 0)], 0);
         assert!(matches!(
-            eng.evaluate(&[node_eval("a", Some(&good), Some(&snap), 0)], 5).first(),
+            eng.evaluate(&[node_eval("a", Some(&good), Some(&snap), 0)], 5)
+                .first(),
             Some(AlertEvent::Fire(_, _))
         ));
         let bad = model::failed("a", "timeout".into());
         for r in 1..6u64 {
-            let ev = eng.evaluate(&[node_eval("a", Some(&bad), Some(&snap), r as u32)], 5 + r * 600);
+            let ev = eng.evaluate(
+                &[node_eval("a", Some(&bad), Some(&snap), r as u32)],
+                5 + r * 600,
+            );
             assert!(ev.is_empty(), "失联期间整段冻结(不重提不解除): {ev:?}");
         }
         assert_eq!(eng.active().len(), 1, "冻结≠解除,告警仍挂 active");
@@ -784,9 +790,14 @@ mod tests {
             p.net_bps_recv = 1.0;
         }
         let low = model::aggregate("a", &low_snap, 1);
-        assert!(eng.evaluate(&[node_eval("a", Some(&low), Some(&low_snap), 0)], 3010).is_empty());
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&low), Some(&low_snap), 0)], 3010)
+            .is_empty());
         let ev = eng.evaluate(&[node_eval("a", Some(&low), Some(&low_snap), 0)], 3015);
-        assert!(matches!(ev.first(), Some(AlertEvent::Clear(_))), "恢复后解除: {ev:?}");
+        assert!(
+            matches!(ev.first(), Some(AlertEvent::Clear(_))),
+            "恢复后解除: {ev:?}"
+        );
     }
 
     /// conn ip 精确匹配:remote 是 "ip:port",只比 host 部分——
@@ -814,6 +825,9 @@ mod tests {
         let mut eng6 = AlertEngine::new(vec![AlertRule::ConnIp("::1".into())], false);
         snap.conns[0].remote = "::1:443".into();
         let ev = check(&mut eng6, &snap, 200);
-        assert!(matches!(ev.first(), Some(AlertEvent::Fire(_, _))), "ipv6 命中: {ev:?}");
+        assert!(
+            matches!(ev.first(), Some(AlertEvent::Fire(_, _))),
+            "ipv6 命中: {ev:?}"
+        );
     }
 }
