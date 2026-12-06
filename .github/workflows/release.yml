@@ -85,10 +85,16 @@ jobs:
             ltop-*-${{ matrix.slug }}.tar.gz
             SHA256SUMS-${{ matrix.slug }}
 
-  # 发版后自动刷新 homebrew tap(uMaj35ty/homebrew-ltop);TAP_TOKEN =
-  # fine-grained PAT(contents:write @ homebrew-ltop),仓库 Settings→Secrets 配置
+  # Refresh the homebrew tap after a release (uMaj35ty/homebrew-ltop);
+  # TAP_TOKEN = fine-grained PAT (contents:write @ homebrew-ltop),
+  # configured in repo Settings→Secrets.
+  #
+  # Prerelease tags (v*-* like v0.3.0-beta) must never reach the tap:
+  # `brew upgrade` users track stable releases only. The tag predicate is
+  # repeated in the release job below (--prerelease).
   update-tap:
     needs: [build, build-macos]
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -187,10 +193,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          # 幂等:重推已有 tag 时不炸,资产 --clobber 覆盖
+          # Idempotent: re-pushing an existing tag uploads with --clobber.
+          # Prerelease tags (v*-*) are marked as such so they never show
+          # up for stable users; see the update-tap job's tag predicate.
+          EXTRA=""
+          case "$GITHUB_REF_NAME" in *-*) EXTRA="--prerelease";; esac
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" ltop-*.tar.gz SHA256SUMS --clobber
+            if [ -n "$EXTRA" ]; then gh release edit "$GITHUB_REF_NAME" --prerelease; fi
           else
             gh release create "$GITHUB_REF_NAME" ltop-*.tar.gz SHA256SUMS \
-              --title "$GITHUB_REF_NAME" --generate-notes
+              $EXTRA --title "$GITHUB_REF_NAME" --generate-notes
           fi
