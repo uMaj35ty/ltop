@@ -144,6 +144,17 @@ pub struct NodeEval<'a> {
     pub miss: u32,
 }
 
+/// 本轮有没有"新鲜"快照:快照规则的守门员。fleet 在拉取失败时保留
+/// 上一次成功的快照,直接拿它评估会让 proc/conn 告警挂在过期事实上
+/// (失联期间每冷却期重提、永不解除,实测复现)——失联轮一律 NoData
+fn fresh_snap<'a>(n: &NodeEval<'a>) -> Option<&'a crate::snapshot::Snapshot> {
+    if n.sample.map(|s| s.error.is_some()).unwrap_or(true) {
+        None
+    } else {
+        n.snap
+    }
+}
+
 /// 引擎事件(评估产出;发送由调用方做)
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlertEvent {
@@ -171,6 +182,10 @@ struct RuleState {
     /// Some(ts) = 已激活(迟滞跨过)
     active_since: Option<u64>,
     last_sent: Option<u64>,
+    /// 持续激活期间的重提次数:冷却逐次翻倍(封顶 16×),把小时预算
+    /// 让给新告警——否则常离线节点的 node-down 每 10min 一提,一小
+    /// 时就把 20 条预算吃光,新告警的通知被静默丢弃(实测复现)
+    refires: u32,
 }
 
 /// 告警引擎:规则集 + 每状态键的状态
@@ -213,7 +228,7 @@ impl AlertEngine {
                 Some(s) => Verdict::Hold(s.tx > *v),
                 None => Verdict::NoData,
             },
-            AlertRule::ProcNet(name, v) => match n.snap {
+            AlertRule::ProcNet(name, v) => match fresh_snap(n) {
                 Some(s) => {
                     let hit = s
                         .procs
@@ -226,8 +241,16 @@ impl AlertEngine {
                 }
                 None => Verdict::NoData,
             },
-            AlertRule::ConnIp(ip) => match n.snap {
-                Some(s) => Verdict::Hold(s.conns.iter().any(|c| c.remote.contains(ip))),
+            AlertRule::ConnIp(ip) => match fresh_snap(n) {
+                // remote 是 "ip:port":按 host 部分精确相等。子串匹配
+                // 会误伤(192.168.1.1 命中 .10/.100);IPv6 的 remote
+                // 形如 "::1:443",rsplit_once 同样取准 host 部分
+                Some(s) => Verdict::Hold(s.conns.iter().any(|c| {
+                    c.remote
+                        .rsplit_once(':')
+                        .map(|(h, _)| h == ip.as_str())
+                        .unwrap_or(false)
+                })),
                 None => Verdict::NoData,
             },
             AlertRule::NewDevice => {
@@ -293,9 +316,12 @@ impl AlertEngine {
                     misses: 0,
                     active_since: None,
                     last_sent: None,
+                    refires: 0,
                 });
                 match v {
-                    Verdict::NoData => {}
+                    // 无数据整段冻结:不推进迟滞、不发事件——对着旧
+                    // 数据解除或重提都是在说谎,等新鲜数据回来再继续
+                    Verdict::NoData => continue,
                     Verdict::Hold(true) => {
                         st.hits += 1;
                         st.misses = 0;
@@ -315,14 +341,20 @@ impl AlertEngine {
                 if st.active_since.is_none() && st.hits >= hyst {
                     st.active_since = Some(now);
                     st.last_sent = None;
+                    st.refires = 0;
                 }
                 // 迟滞解除
                 if st.active_since.is_some() && st.misses >= hyst {
                     st.active_since = None;
+                    st.refires = 0;
                     events.push(AlertEvent::Clear(key.clone()));
                     continue;
                 }
-                // 发送决策:激活中 + (未发过 | 冷却到期) + 小时上限。
+                // 发送决策:激活中 + 本轮仍成立 + (未发过 | 退避冷却
+                // 到期) + 小时上限。重提的话术是"仍在超阈值",回落中
+                // (迟滞未解除但本轮不成立)不说这句话;冷却随重提次数
+                // 指数翻倍(封顶 16×):持续告警自动让路,新告警的 Fire
+                // 才有机会进预算窗口。
                 // 先取出判定所需字段结束 st 借用,再调 self.describe
                 let (since, last_sent, can_send) = {
                     let Some(since) = st.active_since else {
@@ -330,10 +362,12 @@ impl AlertEngine {
                     };
                     let due = match st.last_sent {
                         None => true,
-                        Some(t) => now.saturating_sub(t) >= self.cooldown_s,
+                        Some(t) => {
+                            now.saturating_sub(t) >= self.cooldown_s << st.refires.min(4)
+                        }
                     };
                     let cap = (self.sent_win.len() as u32) < self.max_per_hour;
-                    (since, st.last_sent, due && cap)
+                    (since, st.last_sent, due && cap && matches!(v, Verdict::Hold(true)))
                 };
                 if can_send {
                     let msg = self.describe(rule, n, since);
@@ -344,6 +378,9 @@ impl AlertEngine {
                     };
                     let st = self.states.get_mut(&key).expect("state exists");
                     st.last_sent = Some(now);
+                    if last_sent.is_some() {
+                        st.refires += 1;
+                    }
                     self.sent_win.push_back(now);
                     events.push(ev);
                 }
@@ -543,21 +580,21 @@ mod tests {
         let _ = eng.evaluate(&nodes, 5); // fire
                                          // 冷却未到:静默
         assert!(eng.evaluate(&nodes, 30).is_empty());
-        // 冷却到:重提
+        // 冷却到:重提(首次重提仍是基础冷却)
         assert!(matches!(
             eng.evaluate(&nodes, 70).first(),
             Some(AlertEvent::ReFire(_, _))
         ));
-        // 上限:一小时内塞满窗口(cooldown 60,每 100s 重提一次,
-        // 全部落在同一小时窗口),之后不再发送
-        for i in 2..30u64 {
-            let _ = eng.evaluate(&nodes, 100 * i);
-        }
+        // 退避:重提后冷却翻倍,基础 60s 内不再发(70+120=190)
         assert!(
-            (eng.sent_win.len() as u32) <= eng.max_per_hour,
-            "窗口按上限截断"
+            eng.evaluate(&nodes, 100).is_empty(),
+            "退避中,不得在 190 前重提"
         );
-        let no = eng.evaluate(&nodes, 100 * 31);
+        // 小时上限:直接把滚动窗口填满,Fire/ReFire 都必须闭嘴
+        for i in 0..eng.max_per_hour {
+            eng.sent_win.push_back(5000 - i as u64);
+        }
+        let no = eng.evaluate(&nodes, 200); // 70+120=190 ≤ 200,退避已到期
         assert!(
             no.iter()
                 .all(|e| !matches!(e, AlertEvent::Fire(_, _) | AlertEvent::ReFire(_, _))),
@@ -685,5 +722,98 @@ mod tests {
         assert!(eng.active().is_empty(), "迟滞未过不列活跃");
         let _ = eng.evaluate(&nodes, 5);
         assert_eq!(eng.active().len(), 1);
+    }
+
+    /// 重提指数退避:持续告警的冷却逐次翻倍,小时预算不再被
+    /// 常离线节点的 node-down 每 10min 一提吃光(旧实现 ~33 提/小时
+    /// ×4 节点直接占满 20 条上限,新告警的 Fire 被静默丢弃)
+    #[test]
+    fn persistent_refires_back_off_so_new_fires_fit() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeDown], false);
+        let bad = model::failed("a", "x".into());
+        let (mut t, mut sends) = (0u64, Vec::new());
+        for _ in 0..4000 {
+            // ~5.5 小时(5s/轮):恒定冷却该提 ~33 次
+            for ev in eng.evaluate(&[node_eval("a", Some(&bad), None, 5)], t) {
+                if !matches!(ev, AlertEvent::Clear(_)) {
+                    sends.push(t);
+                }
+            }
+            t += 5;
+        }
+        assert!(sends.len() <= 12, "重提必须退避: {:?}", sends);
+        // 预算窗口不再被重提塞满:新节点的首火畅通(迟滞两轮)
+        eng.rules.push(AlertRule::NodeRx(100.0));
+        let hot_snap = model::fixture::snap("e", 5000.0, 0.0);
+        let hot = model::aggregate("e", &hot_snap, 1);
+        let down_eval = node_eval("a", Some(&bad), None, 5);
+        let hot_eval = node_eval("e", Some(&hot), None, 0);
+        let ev = eng.evaluate(&[down_eval, hot_eval], t);
+        assert!(ev.is_empty(), "两条规则都还在迟滞第 1 轮: {ev:?}");
+        let down_eval = node_eval("a", Some(&bad), None, 5);
+        let hot_eval = node_eval("e", Some(&hot), None, 0);
+        let ev = eng.evaluate(&[down_eval, hot_eval], t + 5);
+        assert!(
+            matches!(ev.first(), Some(AlertEvent::Fire(k, _)) if k.ends_with("@e")),
+            "新告警必须能发出: {ev:?}"
+        );
+    }
+
+    /// 失联轮冻结快照规则:失败样本 + 上一轮成功快照是"旧数据",
+    /// 对着它重提/解除都是在说谎(旧实现失联期间每冷却期重提且永不
+    /// 解除);恢复后要能正常解除
+    #[test]
+    fn outage_freezes_snapshot_rules_until_fresh_data() {
+        let mut eng = AlertEngine::new(vec![AlertRule::ProcNet("top".into(), 10.0)], false);
+        let snap = model::fixture::snap("h", 100.0, 0.0); // top 进程 rx 100 > 10
+        let good = model::aggregate("a", &snap, 1);
+        let _ = eng.evaluate(&[node_eval("a", Some(&good), Some(&snap), 0)], 0);
+        assert!(matches!(
+            eng.evaluate(&[node_eval("a", Some(&good), Some(&snap), 0)], 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        let bad = model::failed("a", "timeout".into());
+        for r in 1..6u64 {
+            let ev = eng.evaluate(&[node_eval("a", Some(&bad), Some(&snap), r as u32)], 5 + r * 600);
+            assert!(ev.is_empty(), "失联期间整段冻结(不重提不解除): {ev:?}");
+        }
+        assert_eq!(eng.active().len(), 1, "冻结≠解除,告警仍挂 active");
+        // 恢复后流量低:两个好轮后解除
+        let mut low_snap = model::fixture::snap("h", 1.0, 0.0);
+        if let Some(p) = low_snap.procs.first_mut() {
+            p.net_bps_recv = 1.0;
+        }
+        let low = model::aggregate("a", &low_snap, 1);
+        assert!(eng.evaluate(&[node_eval("a", Some(&low), Some(&low_snap), 0)], 3010).is_empty());
+        let ev = eng.evaluate(&[node_eval("a", Some(&low), Some(&low_snap), 0)], 3015);
+        assert!(matches!(ev.first(), Some(AlertEvent::Clear(_))), "恢复后解除: {ev:?}");
+    }
+
+    /// conn ip 精确匹配:remote 是 "ip:port",只比 host 部分——
+    /// 子串匹配会让 192.168.1.1 命中 .10/.100(实测复现)
+    #[test]
+    fn conn_ip_rule_matches_host_part_exactly() {
+        let mut snap = model::fixture::snap("h", 0.0, 0.0);
+        let mut eng = AlertEngine::new(vec![AlertRule::ConnIp("192.168.1.1".into())], false);
+        let check = |eng: &mut AlertEngine, snap: &Snapshot, t: u64| {
+            let s = model::aggregate("a", snap, 1);
+            let nodes = [node_eval("a", Some(&s), Some(snap), 0)];
+            let _ = eng.evaluate(&nodes, t);
+            eng.evaluate(&nodes, t + 5)
+        };
+        snap.conns[0].remote = "192.168.1.10:443".into();
+        let ev = check(&mut eng, &snap, 0);
+        assert!(ev.is_empty(), "子串不得命中: {ev:?}");
+        snap.conns[0].remote = "192.168.1.1:8443".into();
+        let ev = check(&mut eng, &snap, 100);
+        assert!(
+            matches!(ev.first(), Some(AlertEvent::Fire(_, _))),
+            "同 ip 不同端口要命中: {ev:?}"
+        );
+        // IPv6 的 remote 形如 "::1:443",rsplit_once 取 host 部分同样成立
+        let mut eng6 = AlertEngine::new(vec![AlertRule::ConnIp("::1".into())], false);
+        snap.conns[0].remote = "::1:443".into();
+        let ev = check(&mut eng6, &snap, 200);
+        assert!(matches!(ev.first(), Some(AlertEvent::Fire(_, _))), "ipv6 命中: {ev:?}");
     }
 }
