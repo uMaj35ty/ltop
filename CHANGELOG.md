@@ -10,7 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **`ltop fleet` — SSH multi-node aggregation** (0.3.0-beta branch): the
   manager polls each node's `ltop --json` (schema v1, additive-only
   contract; nodes need any ltop ≥ 0.2.3, no new software) and aggregates
-  rx/tx (non-lo), process/connection counts and the top talker per node.
+  rx/tx (non-lo), connection counts, the processes with network I/O in
+  the sampling window (the `net procs` column) and the top talker per
+  node.
 - **Dedicated TUI** (own event loop, self-contained `fleet/ui.rs`): Σ
   rx/tx sparklines with damped peaks, node table with sort cycling
   (`s`: config/rx/tx/procs/conns, selection anchored to the node),
@@ -36,8 +38,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   resolved notifications, and a rolling 20-per-hour cap. Delivery is a
   zero-dependency shell-out
   (`notify-send` / macOS `osascript`); a missing notifier never blocks
-  polling. Active alerts show as `⚠ N` in the TUI header and one line per
-  alert in non-tty output.
+  polling. Active alerts show as `⚠ N` in the TUI header, as an `a`-key
+  popup listing rule and node, and one line per alert in non-tty output.
+  `alert new-device` notifications name the devices they saw.
+- **`ltop fleet setup <target> --cmd <remote>`**: the key doctor accepts
+  the same remote-command override as polling, for nodes off the default
+  PATH (macOS full paths); the verify pull, the `command -v` probe and
+  the printed force-command line all follow it.
 - **`deploy/ltop-fleet.user.service`**: systemd *user* unit template for
   the headless fleet daemon (hardened sandbox, notifications degrade
   gracefully without a session).
@@ -82,6 +89,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   shell-safe whitelist before being copied into an authorized_keys line.
   The `command -v ltop` probe now runs under the same 20s bound as the
   verify pull.
+- **Honest labels and first-frame table.** The process column is now
+  `net procs` (processes with network I/O in the sampling window — it
+  was silently not the total process count); nodes render a `…` pending
+  row from the first frame instead of appearing only after their first
+  round; the help text no longer claims failed rows keep the last good
+  numbers (the detail popup does).
+- **macOS connect timeouts classify as unreachable.** ssh on macOS
+  prints "Operation timed out"; it fell through to the generic
+  "pull failed" hint. The top-level `--help` also lists the `fleet`
+  subcommand now.
 
 ## [0.2.13] - 2026-10-31
 

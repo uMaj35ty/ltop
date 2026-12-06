@@ -232,7 +232,8 @@ fn spawn_poller(
 }
 
 const FLEET_USAGE: &str = "ltop fleet [OPTIONS]        poll nodes and aggregate
-ltop fleet setup <TARGET>   install a key on a node and verify it
+ltop fleet setup <TARGET> [--cmd <COMMAND>]
+                            install a key on a node and verify it
 
 OPTIONS:
     --host <TARGET>   node to poll, repeatable (SSH target; key auth
@@ -646,6 +647,7 @@ fn run_tui(
                             return Ok(())
                         }
                         KeyCode::Char('h') | KeyCode::Char('?') => ui.help = !ui.help,
+                        KeyCode::Char('a') => ui.alerts_popup = !ui.alerts_popup,
                         KeyCode::Char('s') if !ui.help => ui.sort = ui.sort.next(),
                         KeyCode::Char('p') if !ui.help => {
                             ui.paused = !ui.paused;
@@ -667,20 +669,21 @@ fn run_tui(
                         }
                         KeyCode::Esc => {
                             ui.help = false;
+                            ui.alerts_popup = false;
                             ui.detail = None;
                             ui.detail_scroll = 0;
                         }
-                        KeyCode::Down if ui.help => {}
+                        KeyCode::Down if ui.help || ui.alerts_popup => {}
                         KeyCode::Down if ui.detail.is_some() => {
                             ui.detail_scroll = ui.detail_scroll.saturating_add(1)
                         }
                         KeyCode::Down => ui.move_selection(&displayed, 1),
-                        KeyCode::Up if ui.help => {}
+                        KeyCode::Up if ui.help || ui.alerts_popup => {}
                         KeyCode::Up if ui.detail.is_some() => {
                             ui.detail_scroll = ui.detail_scroll.saturating_sub(1)
                         }
                         KeyCode::Up => ui.move_selection(&displayed, -1),
-                        KeyCode::Enter if !ui.help => match &ui.detail {
+                        KeyCode::Enter if !ui.help && !ui.alerts_popup => match &ui.detail {
                             Some(open) if *open == ui.sel_target => {
                                 ui.detail = None;
                                 ui.detail_scroll = 0;
@@ -709,8 +712,8 @@ fn run_tui(
 fn render(state: &FleetShared, zh: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<24} {:>10} {:>10} {:>6} {:>6} {:>6}  {}\n",
-        "node", "rx", "tx", "procs", "conns", "ms", "top talker"
+        "{:<24} {:>10} {:>10} {:>10} {:>6} {:>6}  {}\n",
+        "node", "rx", "tx", "net procs", "conns", "ms", "top talker"
     ));
     for target in &state.order {
         let Some(r) = state.samples.get(target) else {
@@ -731,7 +734,7 @@ fn render(state: &FleetShared, zh: bool) -> String {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into());
                 out.push_str(&format!(
-                    "{:<24} {:>10} {:>10} {:>6} {:>6} {:>6}  {} ({}/s)\n",
+                    "{:<24} {:>10} {:>10} {:>10} {:>6} {:>6}  {} ({}/s)\n",
                     host,
                     crate::fmt_human(r.rx),
                     crate::fmt_human(r.tx),

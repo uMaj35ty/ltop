@@ -51,12 +51,14 @@ PATH,要给全路径(Homebrew 安装即 `/opt/homebrew/bin/ltop --json`)。
 - **r** 立即拉一轮
 - **c** 把选中节点最活跃进程的 `ssh <节点> 'kill <pid>'` 复制进剪贴板
   (OSC 52)——ltop 只负责*复制*,执行在你的终端里
+- **a** 列出活跃告警(一行一条:规则 — 节点)
 - **h** 帮助,**esc** 关弹窗,**q** 退出
 
 表格上方是 `Σ rx` / `Σ tx` 走线,fleet 总量用阻尼峰值归一(瞬涨缓落),
-一次突发不会压扁整条历史。失败轮保留该节点上一轮的好数据并在原位解释
-原因("未配置 SSH 密钥 — 运行 `ltop fleet setup …`"),一台节点挂了不会
-糊掉整个视图。
+一次突发不会压扁整条历史。节点从首帧起就在表上(第一轮落地前显示
+`…`)。失败行数字置空、在原位解释原因("未配置 SSH 密钥 — 运行
+`ltop fleet setup …`");详情弹窗(**enter**)仍从该节点最近一次成功
+快照重建,一台节点挂了不会糊掉整个视图。
 
 非交互运行(`--once`,或 stdout 不是终端)改为逐轮打印一张表——无头部署
 (cron/systemd user unit)消费的就是这份输出:
@@ -64,9 +66,12 @@ PATH,要给全路径(Homebrew 安装即 `/opt/homebrew/bin/ltop --json`)。
 ```console
 $ ltop fleet --once
 [t+1794… ] round 1
-node      rx     tx   procs conns  ms   top talker
-air    4.5KiB 8.9KiB    4    53  2075  ZCode Helper (2.1KiB/s)
+node          rx       tx   net procs conns  ms   top talker
+air      4.5KiB  8.9KiB          4    53  2075  ZCode Helper (2.1KiB/s)
 ```
+
+`net procs` 是本轮采样窗内有网络 I/O 的进程数(ltop 做逐进程记账的
+台账口径),不是节点的进程总数。
 
 ## 告警
 
@@ -84,12 +89,14 @@ alert new-device           # LAN 出现没见过的新邻居(瞬时)
 alert node-down            # 节点连续 3 轮失联
 ```
 
-防轰炸内建:规则需**连续 2 轮成立**(迟滞)才触发;持续期间至多每
-10 分钟重提一次;回落发*已解除*通知;滚动窗口每小时至多 20 条。
-`alert new-device` 刻意瞬时(首见即入基线,老设备永不误报)。有活跃
-告警时 TUI 头行显示 `⚠ N`;非 tty 运行输出 `⚠ …`/`✓ 已解除…` 行。
-通知为何从不携带远端 stderr 原文,见
-[安全 → Fleet](security.md#fleetssh-多机聚合030-beta)。
+防轰炸内建:规则需**连续 2 轮成立**(迟滞)才触发;回落发*已解除*
+通知;滚动窗口每小时至多 20 条。持续活跃的告警重提冷却**逐次翻倍**
+(10 分钟 → 20 → 40 …,封顶 16×),常离线节点挤不占新告警的预算;
+节点失联期间其快照类规则整段冻结(不对旧数据重提或解除)。
+`alert new-device` 刻意瞬时(首见即入基线,老设备永不误报),通知会
+报出新设备的标识。有活跃告警时 TUI 头行显示 `⚠ N`,`a` 键弹列表;
+非 tty 运行输出 `⚠ …`/`✓ 已解除…` 行。通知为何从不携带远端 stderr
+原文,见[安全 → Fleet](security.md#fleetssh-多机聚合030-beta)。
 
 ## 选项
 
@@ -101,7 +108,7 @@ alert node-down            # 节点连续 3 轮失联
 | `--once` | 单轮、非交互、退出 |
 | `--interval <S>` | 轮询间隔秒数(默认 5,最小 1) |
 | `--timeout <S>` | 单节点拉取时限秒数(默认 15) |
-| `setup <目标>` | 密钥 doctor:装钥、验证、打印硬化行 |
+| `setup <目标> [--cmd <命令>]` | 密钥 doctor:装钥、验证、打印硬化行;`--cmd` 覆盖验证用的远端命令(macOS 给全路径) |
 
 安全边界——只收密钥、零凭据存储、force-command 建议、控制只到复制为
 止——见[安全 → Fleet](security.md#fleetssh-多机聚合030-beta)。

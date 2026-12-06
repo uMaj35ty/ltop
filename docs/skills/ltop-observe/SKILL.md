@@ -127,19 +127,21 @@ keeping those and mention the disk cost instead.
 ## Fleet (multi-node snapshots from one place)
 
 `ltop fleet --once` pulls `ltop --json` from several nodes over SSH in one
-round and prints an aggregate table (per-node rx/tx, procs, conns, top
-talker). Use it to answer "which machine is busy" across a LAN in a single
-step; then drill into a single node with plain `ssh node ltop --json` for
-the full snapshot (same schema). Nodes need only an installed ltop (>=
-0.2.3) and key auth; a non-interactive ssh session has no PATH on macOS —
-give the full remote command via `--cmd '/opt/homebrew/bin/ltop --json'`.
-`ltop fleet setup <target>` installs a key and verifies a node. Threshold
-alerts (`alert node rx > 50M`, `alert proc chrome net > 20M`,
-`alert conn ip <ip>`, `alert new-device`, `alert node-down` in
-~/.config/ltop/fleet.conf) push system notifications with hysteresis,
-cooldown and an hourly cap — prefer reading the active-alert state over
-re-polling manually. There is no `fleet --json` machine-readable output
-yet (roadmap).
+round and prints an aggregate table (per-node rx/tx, net procs — processes
+with network I/O in the sampling window, conns, top talker). Use it to
+answer "which machine is busy" across a LAN in a single step; then drill
+into a single node with plain `ssh node ltop --json` for the full snapshot
+(same schema). Nodes need only an installed ltop (>= 0.2.3) and key auth;
+a non-interactive ssh session has no PATH on macOS — give the full remote
+command via `--cmd '/opt/homebrew/bin/ltop --json'` (setup accepts the
+same flag). `ltop fleet setup <target>` installs a key and verifies a
+node. Threshold alerts (`alert node rx > 50M`, `alert proc chrome net >
+20M`, `alert conn ip <ip>`, `alert new-device`, `alert node-down` in
+~/.config/ltop/fleet.conf) push system notifications with hysteresis, a
+refire cooldown that doubles while an alert stays active, and an hourly
+cap — prefer reading the active-alert state (TUI `a` popup / header ⚠ N)
+over re-polling manually. There is no `fleet --json` machine-readable
+output yet (roadmap).
 
 ## Diagnostic recipes
 

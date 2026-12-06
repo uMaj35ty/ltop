@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use super::cfg::DEFAULT_CMD;
 use super::model::{fail_text, version_at_least, FailKind};
@@ -60,16 +60,42 @@ fn safe_remote_path(p: &str) -> Option<String> {
     .then(|| p.to_string())
 }
 
-pub fn run(args: &[String]) -> Result<()> {
+/// setup 参数(纯函数):`setup <target> [--cmd <remote>]`。--cmd 给
+/// 离开默认 PATH 的节点(macOS 上验证与硬化行都要用全路径,轮询侧
+/// `--save` 落盘的也是它)
+fn parse_setup_args(args: &[String]) -> Result<(String, String)> {
     let zh = crate::cli_lang_zh();
-    let Some(target) = args.first() else {
-        bail!(crate::pick_s(
-            zh,
-            "usage: ltop fleet setup <ssh-target>",
-            "用法:ltop fleet setup <ssh 目标>"
-        ));
-    };
-    let target = target.clone();
+    let usage = crate::pick_s(
+        zh,
+        "usage: ltop fleet setup <ssh-target> [--cmd <remote-command>]",
+        "用法:ltop fleet setup <ssh 目标> [--cmd <远端命令>]",
+    );
+    let mut target: Option<String> = None;
+    let mut cmd: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cmd" => {
+                cmd = Some(
+                    args.get(i + 1)
+                        .context(crate::pick_s(zh, "--cmd needs a value", "--cmd 需要一个值"))?
+                        .clone(),
+                );
+                i += 1;
+            }
+            a if a.starts_with('-') => bail!("ltop fleet setup: unknown option {a}\n{usage}"),
+            a if target.is_none() => target = Some(a.to_string()),
+            _ => bail!("{usage}"),
+        }
+        i += 1;
+    }
+    let target = target.context(usage)?;
+    Ok((target, cmd.unwrap_or_else(|| DEFAULT_CMD.to_string())))
+}
+
+pub fn run(args: &[String]) -> Result<()> {
+    let (target, cmd) = parse_setup_args(args)?;
+    let zh = crate::cli_lang_zh();
 
     // ① 本机密钥
     let Some(pubkey) = find_pubkey() else {
@@ -142,7 +168,7 @@ pub fn run(args: &[String]) -> Result<()> {
         )
     );
     let master = true;
-    let fetch = pull_raw(&target, DEFAULT_CMD, SETUP_TIMEOUT, master);
+    let fetch = pull_raw(&target, &cmd, SETUP_TIMEOUT, master);
     let text = match fetch {
         Fetch::Ok { text } => text,
         Fetch::Fail { msg, .. } => bail!("{}", msg),
@@ -181,8 +207,10 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
     // 远端实际二进制路径(非交互 PATH 是通用坑,force-command 必须
-    // 全路径)。走 pull_raw:带超时,输出过白名单才采用
-    let remote_path = match pull_raw(&target, "command -v ltop", SETUP_TIMEOUT, master) {
+    // 全路径)。走 pull_raw:带超时,输出过白名单才采用;探针查 --cmd
+    // 的第一个词(用户给了全路径时它就是全路径)
+    let bin = cmd.split_whitespace().next().unwrap_or("ltop");
+    let remote_path = match pull_raw(&target, &format!("command -v {bin}"), SETUP_TIMEOUT, master) {
         Fetch::Ok { text } => safe_remote_path(&text),
         Fetch::Fail { .. } => None,
     };
@@ -193,8 +221,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let remote_cmd = match &remote_path {
         Some(p) => format!("{p} --json"),
         None => format!(
-            "{} --json {}",
-            DEFAULT_CMD,
+            "{cmd} {}",
             crate::pick_s(
                 zh,
                 "(PATH may not resolve here — replace with the full path)",
@@ -222,6 +249,31 @@ pub fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn arglist(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_target_and_cmd() {
+        let (t, c) = parse_setup_args(&arglist(&["air"])).unwrap();
+        assert_eq!(t, "air");
+        assert_eq!(c, DEFAULT_CMD, "缺省用默认命令");
+        let (t, c) =
+            parse_setup_args(&arglist(&["air", "--cmd", "/opt/homebrew/bin/ltop --json"])).unwrap();
+        assert_eq!(t, "air");
+        assert_eq!(c, "/opt/homebrew/bin/ltop --json");
+        assert!(parse_setup_args(&arglist(&[])).is_err(), "缺 target 报用法");
+        assert!(
+            parse_setup_args(&arglist(&["--cmd"])).is_err(),
+            "--cmd 缺值"
+        );
+        assert!(
+            parse_setup_args(&arglist(&["a", "b"])).is_err(),
+            "多余位置参数"
+        );
+        assert!(parse_setup_args(&arglist(&["--wat"])).is_err());
+    }
 
     #[test]
     fn copy_id_args_pin_the_pubkey() {

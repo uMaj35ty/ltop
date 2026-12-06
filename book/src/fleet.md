@@ -60,13 +60,16 @@ local monitor):
 - **c** copy `ssh <node> 'kill <pid>'` for the selected node's most active
   process to the clipboard (OSC 52) — ltop only *copies* the command, your
   terminal executes it
+- **a** list the active alerts (rule and node per line)
 - **h** help, **esc** close popups, **q** quit
 
 Above the table, `Σ rx` / `Σ tx` sparklines show the fleet total with
 damped peaks (instant rise, slow decay) so one burst does not flatten the
-history. A failed round keeps the node's last good row and explains itself
-in place ("no SSH key configured — run `ltop fleet setup …`"), so one dead
-node never blanks the view.
+history. Nodes appear in the table from the first frame (`…` until their
+first round lands). A failed row blanks the numbers and explains itself
+in place ("no SSH key configured — run `ltop fleet setup …`"); the
+detail popup (**enter**) still rebuilds from the node's last good
+snapshot, so one dead node never blanks the view.
 
 Non-interactive runs (`--once`, or stdout not a terminal) print one table
 per round instead — the same output a headless deployment (cron/systemd
@@ -75,9 +78,13 @@ user unit) consumes:
 ```console
 $ ltop fleet --once
 [t+1794… ] round 1
-node      rx     tx   procs conns  ms   top talker
-air    4.5KiB 8.9KiB    4    53  2075  ZCode Helper (2.1KiB/s)
+node          rx       tx   net procs conns  ms   top talker
+air      4.5KiB  8.9KiB          4    53  2075  ZCode Helper (2.1KiB/s)
 ```
+
+`net procs` counts the processes that had network I/O in this round's
+sampling window (the ledger ltop tracks per-process accounting with) —
+not the node's total process count.
 
 ## Alerts
 
@@ -96,12 +103,16 @@ alert node-down            # node unreachable for 3 consecutive rounds
 ```
 
 Anti-spam is built in: a rule must hold for **2 consecutive rounds**
-(hysteresis) before firing, re-notifies at most every 10 minutes while it
-stays active, sends a *resolved* notification when it clears, and a
-rolling window caps everything at 20 notifications per hour. `alert
-new-device` is deliberately instant (first sight seeds the baseline, so
-your existing LAN never alarms). The TUI header shows `⚠ N` while alerts
-are active; non-tty runs print `⚠ …`/`✓ resolved …` lines. See
+(hysteresis) before firing, sends a *resolved* notification when it
+clears, and a rolling window caps everything at 20 notifications per
+hour. While an alert stays active its re-notify cooldown **doubles on
+every refire** (10 min → 20 → 40 …, capped at 16×), so a persistently
+down node cannot crowd new alerts out of the budget; while a node is
+unreachable its snapshot rules freeze (no stale-data refires or clears).
+`alert new-device` is deliberately instant (first sight seeds the
+baseline, so your existing LAN never alarms) and its notification names
+the device. The TUI header shows `⚠ N` while alerts are active, the `a`
+popup lists them, and non-tty runs print `⚠ …`/`✓ resolved …` lines. See
 [Security → Fleet](security.md#fleet-ssh-aggregation-030-beta) for why
 notifications never carry raw remote stderr.
 
@@ -115,7 +126,7 @@ notifications never carry raw remote stderr.
 | `--once` | one round, non-interactive, exit |
 | `--interval <S>` | seconds between rounds (default 5, min 1) |
 | `--timeout <S>` | per-node pull timeout (default 15) |
-| `setup <TARGET>` | key doctor: install, verify, print hardening line |
+| `setup <TARGET> [--cmd <COMMAND>]` | key doctor: install, verify, print hardening line; `--cmd` overrides the remote command used to verify (macOS full paths) |
 
 Security boundaries — key-only pulls, no credential storage, the
 force-command recommendation, and the copy-only control surface — are

@@ -72,6 +72,8 @@ pub fn classify(stderr: &str, exit: Option<i32>) -> FailKind {
     }
     if s.contains("Connection refused")
         || s.contains("Connection timed out")
+        // macOS 的 connect 超时文案(Air 实测),与 Linux 措辞不同
+        || s.contains("Operation timed out")
         || s.contains("No route to host")
         || s.contains("Connection reset by peer")
     {
@@ -353,6 +355,14 @@ mod tests {
                 Some(255)
             ),
             FailKind::Unreachable
+        );
+        assert_eq!(
+            classify(
+                "ssh: connect to host air port 22: Operation timed out",
+                Some(255)
+            ),
+            FailKind::Unreachable,
+            "macOS 的 connect 超时文案也要归到网络不可达"
         );
         assert_eq!(
             classify("bash: ltop: command not found", Some(127)),

@@ -104,6 +104,8 @@ USAGE:
     report <FILE> [OPTIONS] window summary of a watch/monlog JSONL (--json for AI)
     lan-setup [--remove]    macOS: install/remove the snapshot agent (real MACs
                             behind the macOS 27 privacy gate; see docs)
+    fleet [OPTIONS]         SSH multi-node aggregation + threshold alerts;
+                            set a node up first: `ltop fleet setup <TARGET>`
     --json                  AI-friendly structured snapshot (JSON, schema v1)
     --schema                field reference for --json (machine-readable)
     --dump                  one-shot diagnostic dump to stdout, then exit

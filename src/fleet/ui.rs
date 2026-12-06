@@ -23,6 +23,8 @@ pub struct UiState {
     /// 当前选中节点(空串 = 尚未初始化,首帧取展示序第一个)
     pub sel_target: String,
     pub help: bool,
+    /// 活跃告警列表弹窗(a 键)
+    pub alerts_popup: bool,
     /// 打开的详情弹窗(节点 target;None=关闭)
     pub detail: Option<String>,
     pub detail_scroll: u16,
@@ -38,6 +40,7 @@ impl UiState {
         UiState {
             sel_target: String::new(),
             help: false,
+            alerts_popup: false,
             detail: None,
             detail_scroll: 0,
             sort: SortMode::Cfg,
@@ -204,11 +207,11 @@ pub fn footer_text(zh: bool, sort: SortMode, paused: bool) -> String {
     let sort_label = sort.label(zh);
     if zh {
         format!(
-            " [↑↓] 选择 · [enter] 详情 · [s] 排序:{sort_label} · {pause} · [r] 刷新 · [c] 复制 kill 命令 · [h] 帮助 · [q] 退出 "
+            " [↑↓] 选择 · [enter] 详情 · [s] 排序:{sort_label} · {pause} · [r] 刷新 · [c] 复制 kill 命令 · [a] 告警 · [h] 帮助 · [q] 退出 "
         )
     } else {
         format!(
-            " [↑↓] select · [enter] detail · [s] sort:{sort_label} · {pause} · [r] refresh · [c] copy kill cmd · [h] help · [q] quit "
+            " [↑↓] select · [enter] detail · [s] sort:{sort_label} · {pause} · [r] refresh · [c] copy kill cmd · [a] alerts · [h] help · [q] quit "
         )
     }
 }
@@ -225,17 +228,20 @@ pub fn help_lines(zh: bool) -> Vec<String> {
             "p          暂停/恢复后台轮询".into(),
             "r          立即拉一轮".into(),
             "c          复制 `ssh <节点> 'kill <最活跃进程 pid>'`(OSC52)".into(),
+            "a          活跃告警列表".into(),
             "esc        关闭弹窗".into(),
             "h / ?      本帮助".into(),
             "q / ctrl+c 退出".into(),
             "".into(),
             "节点表来自 ~/.config/ltop/fleet.conf 或 --host;".into(),
             "配置新节点: ltop fleet setup <目标>".into(),
-            "失败行保留上一轮成功数据(⚠ 为本轮错误)".into(),
+            "失败行数字置空,⚠ + 一句话给原因;enter 详情仍看".into(),
+            "得到上一轮成功快照".into(),
+            "net procs = 本轮采样窗内有网络 I/O 的进程数(非总数)".into(),
             "命令只是复制到剪贴板,由你检查后执行;ltop 永不远程执行".into(),
             "".into(),
             "告警: fleet.conf 里 `alert node rx > 50M` 等规则触发时推".into(),
-            "系统通知;头行 ⚠ N 为当前活跃告警数".into(),
+            "系统通知;头行 ⚠ N 为当前活跃告警数,a 键看明细".into(),
         ]
     } else {
         vec![
@@ -247,18 +253,47 @@ pub fn help_lines(zh: bool) -> Vec<String> {
             "p          pause/resume background polling".into(),
             "r          pull one round now".into(),
             "c          copy `ssh <node> 'kill <top-proc pid>'` (OSC52)".into(),
+            "a          list active alerts".into(),
             "esc        close popup".into(),
             "h / ?      this help".into(),
             "q / ctrl+c quit".into(),
             "".into(),
             "Nodes come from ~/.config/ltop/fleet.conf or --host;".into(),
             "set up a node: ltop fleet setup <target>".into(),
-            "Failed rounds keep the last good row (⚠ marks this round's error)".into(),
+            "A failed row blanks the numbers and explains itself (⚠ +".into(),
+            "reason); enter still shows the last good snapshot.".into(),
+            "net procs = processes with network I/O in this round's".into(),
+            "sampling window (not the total process count).".into(),
             "".into(),
             "Alerts: rules like `alert node rx > 50M` in fleet.conf push".into(),
-            "system notifications; the header ⚠ N counts active alerts".into(),
+            "system notifications; header ⚠ N counts them, `a` lists them.".into(),
         ]
     }
+}
+
+/// 活跃告警弹窗行(纯函数;alerts = (规则@target, 规则原文))
+pub fn alerts_lines(alerts: &[(String, String)], zh: bool) -> Vec<String> {
+    if alerts.is_empty() {
+        return vec![crate::pick_s(
+            zh,
+            "no active alerts — rules from fleet.conf fire here",
+            "没有活跃告警——fleet.conf 里的规则触发后显示在这里",
+        )];
+    }
+    let mut v = vec![crate::pick_s(
+        zh,
+        &format!("active alerts: {}", alerts.len()),
+        &format!("活跃告警:{}", alerts.len()),
+    )];
+    for (k, _) in alerts {
+        let (rule, target) = k.rsplit_once('@').unwrap_or((k.as_str(), ""));
+        v.push(format!(
+            "⚠ {} — {}",
+            crate::sanitize_text(rule),
+            crate::sanitize_text(target)
+        ));
+    }
+    v
 }
 
 /// 单节点详情行(纯函数,全部 sanitize;无 raw 时给空态提示)
@@ -395,6 +430,28 @@ pub fn row_cells(r: &NodeSample, selected: bool, zh: bool) -> (Vec<String>, bool
     }
 }
 
+/// 首轮前的占位行(纯函数):节点已在表上但还没有任何样本,
+/// 与 CLI 形态的 `…` 一致,启动即见全部节点
+pub fn pending_cells(target: &str, selected: bool) -> (Vec<String>, bool) {
+    let name = crate::sanitize_text(target);
+    (
+        vec![
+            if selected {
+                format!("❯ {name}")
+            } else {
+                name
+            },
+            "…".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        true,
+    )
+}
+
 /// 每帧绘制。调用方已持主题(palette 全局)。
 pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     let area = f.area();
@@ -498,7 +555,7 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
             ui.sel_target = first.clone();
         }
     }
-    let header_cells = ["node", "rx", "tx", "procs", "conns", "ms", "top talker"]
+    let header_cells = ["node", "rx", "tx", "net procs", "conns", "ms", "top talker"]
         .iter()
         .map(|h| Span::styled((*h).to_string(), dim))
         .collect::<Vec<_>>();
@@ -506,14 +563,19 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
         Constraint::Min(12),
         Constraint::Length(9),
         Constraint::Length(9),
-        Constraint::Length(6),
+        Constraint::Length(10),
         Constraint::Length(6),
         Constraint::Length(6),
         Constraint::Min(8),
     ];
     let mut rows: Vec<Row> = Vec::new();
     for target in &displayed {
+        // 首轮前的节点也占一行(省略号占位):启动即见全部节点,
+        // 与 CLI 形态的 `…` 一致
         let Some(s) = view.samples.get(target) else {
+            let sel = *target == ui.sel_target;
+            let (cells, _) = pending_cells(target, sel);
+            rows.push(Row::new(cells.into_iter().map(|c| Span::styled(c, dim))));
             continue;
         };
         let sel = *target == ui.sel_target;
@@ -565,6 +627,18 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
         Paragraph::new(lines)
             .scroll((ui.detail_scroll, 0))
             .block(popup_block(&title))
+            .render(rect, f.buffer_mut());
+    }
+    // 告警列表画在最上层(可与帮助/详情叠加)
+    if ui.alerts_popup {
+        let rect = popup_rect(area, 60, 60);
+        let lines: Vec<Line> = alerts_lines(&view.alerts, zh)
+            .into_iter()
+            .map(|l| Line::from(Span::styled(l, text)))
+            .collect();
+        Clear.render(rect, f.buffer_mut());
+        Paragraph::new(lines)
+            .block(popup_block(&crate::pick_s(zh, "alerts", "告警")))
             .render(rect, f.buffer_mut());
     }
 }
@@ -666,7 +740,48 @@ mod tests {
             let all = l.join("\n");
             assert!(all.contains('q'));
             assert!(all.contains("fleet setup"));
+            assert!(all.contains('a'), "a 键(告警列表)要写进帮助");
         }
+    }
+
+    #[test]
+    fn alerts_lines_list_rule_and_target() {
+        let empty = alerts_lines(&[], true);
+        assert_eq!(empty.len(), 1, "空态给一行提示");
+        let alerts = vec![(
+            "alert node-down@fedora".to_string(),
+            "alert node-down".to_string(),
+        )];
+        let lines = alerts_lines(&alerts, false);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("alert node-down"), "规则原文: {lines:?}");
+        assert!(
+            lines[1].ends_with("— fedora"),
+            "目标是键的后半段: {lines:?}"
+        );
+        // 远端可控的 target 也要过 sanitize
+        let evil = vec![("x@".to_string(), String::new())];
+        let lines = alerts_lines(&evil, false);
+        assert!(!lines[1].contains('\x1b'));
+    }
+
+    #[test]
+    fn pending_cells_show_ellipsis_and_selection() {
+        let (cells, dim) = pending_cells("nas", false);
+        assert!(dim);
+        assert_eq!(cells[0], "nas");
+        assert_eq!(cells[1], "…");
+        let (cells, _) = pending_cells("nas", true);
+        assert!(cells[0].starts_with("❯ "));
+        // target 过 sanitize(纵深防御)
+        let (cells, _) = pending_cells("\x1bhost", false);
+        assert!(!cells[0].contains('\x1b'));
+    }
+
+    #[test]
+    fn footer_carries_alerts_key() {
+        assert!(footer_text(false, SortMode::Cfg, false).contains("[a] alerts"));
+        assert!(footer_text(true, SortMode::Cfg, false).contains("[a] 告警"));
     }
 
     #[test]

@@ -285,6 +285,7 @@ impl AlertEngine {
             for n in nodes {
                 let key = format!("{}@{}", rule.source(), n.target);
                 // new-device 特例:基线增量判定
+                let mut fresh_ids: Vec<String> = Vec::new();
                 let v = if matches!(rule, AlertRule::NewDevice) {
                     match n.snap {
                         Some(s) => {
@@ -293,7 +294,8 @@ impl AlertEngine {
                             for nb in &s.lan.neighbours {
                                 let id = Self::dev_id(nb);
                                 if !entry.contains(&id) {
-                                    entry.insert(id);
+                                    entry.insert(id.clone());
+                                    fresh_ids.push(id);
                                     fresh += 1;
                                 }
                             }
@@ -372,7 +374,7 @@ impl AlertEngine {
                     )
                 };
                 if can_send {
-                    let msg = self.describe(rule, n, since);
+                    let msg = self.describe(rule, n, since, &fresh_ids);
                     let ev = if last_sent.is_none() {
                         AlertEvent::Fire(key.clone(), msg)
                     } else {
@@ -391,8 +393,16 @@ impl AlertEngine {
         events
     }
 
-    /// 事件话术(双语,已 sanitize——数据源是远端字符串)
-    fn describe(&self, rule: &AlertRule, n: &NodeEval, _since: u64) -> String {
+    /// 事件话术(双语,已 sanitize——数据源是远端/LAN 字符串)。
+    /// `fresh_ids` = new-device 本轮新见设备的标识("m:mac"/"i:ip@iface"),
+    /// 只在通知里报出设备,不然用户收到告警也不知道是谁
+    fn describe(
+        &self,
+        rule: &AlertRule,
+        n: &NodeEval,
+        _since: u64,
+        fresh_ids: &[String],
+    ) -> String {
         let node = crate::sanitize_text(n.target);
         let zh = self.zh;
         let (head, tail) = match rule {
@@ -436,10 +446,28 @@ impl AlertEngine {
                 crate::pick_s(zh, "connection to watched IP", "出现到关注 IP 的连接"),
                 ip.clone(),
             ),
-            AlertRule::NewDevice => (
-                crate::pick_s(zh, "new LAN device", "LAN 出现新设备"),
-                String::new(),
-            ),
+            AlertRule::NewDevice => {
+                // id = "m:<mac>" | "i:<ip>@<iface>":剥掉前缀再展示
+                let names: Vec<String> = fresh_ids
+                    .iter()
+                    .map(|id| {
+                        let s = crate::sanitize_text(id);
+                        if (s.starts_with("m:") || s.starts_with("i:")) && s.len() > 2 {
+                            s[2..].to_string()
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
+                let mut shown: Vec<String> = names.iter().take(3).cloned().collect();
+                if names.len() > 3 {
+                    shown.push(format!("+{}", names.len() - 3));
+                }
+                (
+                    crate::pick_s(zh, "new LAN device", "LAN 出现新设备"),
+                    shown.join(", "),
+                )
+            }
             AlertRule::NodeDown => (
                 crate::pick_s(zh, "node unreachable", "节点持续失联"),
                 String::new(),
@@ -682,14 +710,14 @@ mod tests {
         });
         {
             let nodes = [node_eval("a", None, Some(&snap), 0)];
-            assert!(
-                matches!(
-                    eng.evaluate(&nodes, 5).first(),
-                    Some(AlertEvent::Fire(_, _))
-                ),
-                "新设备瞬时触发"
-            );
+            let ev = eng.evaluate(&nodes, 5);
+            let AlertEvent::Fire(_, m) = ev.first().expect("新设备瞬时触发") else {
+                panic!("应为 Fire: {ev:?}")
+            };
+            // 通知必须报出设备(基线那台的 mac 已见过,这条是新见的 .10)
+            assert!(m.contains("192.168.1.10@en0"), "通知带设备标识: {m}");
             // 同样的设备:解除(瞬时事件的天然收尾)
+            let nodes = [node_eval("a", None, Some(&snap), 0)];
             assert!(matches!(
                 eng.evaluate(&nodes, 10).first(),
                 Some(AlertEvent::Clear(_))
