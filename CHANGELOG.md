@@ -31,8 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   rx/tx > <rate>`, `alert proc <name> net > <rate>`, `alert conn ip <ip>`,
   `alert new-device` (instant, first-sight baseline) and `alert node-down`
   (3 missed rounds) in `fleet.conf`; hysteresis (2 consecutive rounds),
-  10-minute re-notify cooldown, resolved notifications, and a rolling
-  20-per-hour cap. Delivery is a zero-dependency shell-out
+  a 10-minute re-notify cooldown that doubles on each refire (capped at
+  16×, so persistent alerts yield the hourly budget to new fires),
+  resolved notifications, and a rolling 20-per-hour cap. Delivery is a
+  zero-dependency shell-out
   (`notify-send` / macOS `osascript`); a missing notifier never blocks
   polling. Active alerts show as `⚠ N` in the TUI header and one line per
   alert in non-tty output.
@@ -50,6 +52,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   setup, host key, key permissions, resolve, unreachable, remote command
   missing/old node, bad snapshot, timeout); details are sanitized and
   truncated before display.
+
+### Fixed
+
+- **Σ sparklines show the newest samples.** ratatui's Sparkline renders
+  only the first `width` data points; feeding the full 240-round history
+  dropped the newest rounds off the right edge (at 120 columns that was
+  ~12 minutes of missing history). The sparklines now draw a tail window.
+- **`q` no longer waits for the in-flight round.** The stop flag rides
+  into the ssh wait loop and kills the child immediately; an interrupted
+  round is discarded instead of applied (its error samples would have
+  fabricated node-down misses and could fire notifications on exit).
+- **Alert re-notifies back off exponentially** (cooldown doubling, capped
+  at 16×). Previously four always-dead nodes filled the 20/hour
+  notification budget with node-down re-fires, silently dropping new
+  alerts' notifications.
+- **Snapshot rules freeze while a node is unreachable.** A failed round
+  keeps the last good snapshot, and proc/conn rules kept evaluating it:
+  alerts re-notified against stale data every cooldown and never
+  cleared. A failed round is now "no data" — no hysteresis progress, no
+  events — and a refire requires the current round to still hold.
+- **`alert conn ip` matches the host exactly.** The remote is "ip:port";
+  substring matching made a rule for 192.168.1.1 fire on .10 and .100.
+  IPv6 remotes ("::1:443") still work via the same host-part split.
+- **`fleet setup` pins one key and sanitizes remote strings.** ssh-copy-id
+  runs with `-i <pubkey>` so the installed key is the one whose
+  force-command line gets printed; node-controlled strings (hostname,
+  remote binary path) are sanitized, and the remote path must pass a
+  shell-safe whitelist before being copied into an authorized_keys line.
+  The `command -v ltop` probe now runs under the same 20s bound as the
+  verify pull.
 
 ## [0.2.13] - 2026-10-31
 
