@@ -1,30 +1,90 @@
-//! fleet TUI 渲染层(自包含,不碰主 TUI 的 ui/mod.rs)。
+//! fleet TUI 渲染层:与主 TUI 同一套 btop 盒框语言。
 //!
-//! 画面语法是"节点为行"的表 + Σ 速率阻尼峰值走线,与六盒布局无关;
-//! 复用的只有 palette 语义色、fmt_human、sanitize_text。所有会落屏的
-//! 远端字符串(主机名/进程名/错误行)都先 sanitize;选中态用 hi/accent
-//! 派生(ui/mod.rs 的 selection 助手是私有的,不为此打开它)。
+//! 三个盒子——¹fleet(Σ rx/tx 盲文走线)、²nodes(节点表,选中行是两行
+//! 浮层)、³alerts(活跃告警)——复用 ui/mod.rs 的盒框/标题/选中浮层/
+//! 列宽/弹窗/footer 助手,主题与排版语汇跟六盒视图逐格一致。布局沿用
+//! 主 TUI 的两种习惯:classic(走线在左列,表在右)与 wide(走线横贯在
+//! 上),键位也照搬:Tab 换布局、1-3 显隐盒子、z 放大、←→ 换焦点。
+//!
+//! 业务数据只来自 UiView(每帧从共享态克隆的小视图);所有会落屏的
+//! 远端字符串(主机名/进程名/错误行)先 sanitize。
 
 use std::collections::HashMap;
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::symbols;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Sparkline, Table, Widget};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthChar;
 
 use super::model::NodeSample;
+use crate::app::{fmt_dur, local_time_str};
+use crate::config::Config;
 use crate::snapshot::Snapshot;
+use crate::theme::*;
+use crate::ui::graph::braille_graph;
+use crate::ui::{
+    box_frame, centered, disp_w, draw_scrollbar, draw_selected, footer_key, fword, key_span,
+    overlay_rect, scrollbar_col, split_horizontal, text_s, title_line, GraphMode, GRAPH_FLOOR,
+};
 
-/// UI 侧交互状态(选中/弹窗/阻尼峰值/排序),事件循环持有。
-/// 选中锚定 target 字符串而非下标:排序重排后选中跟着节点走,不跳行。
+/// 三个盒子的下标:数字键 1/2/3 = 显隐,标题左上角的上标同一个数
+pub const BOX_FLEET: usize = 0;
+pub const BOX_NODES: usize = 1;
+pub const BOX_ALERTS: usize = 2;
+pub const BOX_COUNT: usize = 3;
+
+/// 轮询间隔档位(秒):fleet 标题的 `-poll 2s+`,- / + 键逐档走
+pub const INTERVALS: [u64; 6] = [1, 2, 5, 10, 30, 60];
+
+/// 间隔档位步进:+ 走到严格大于当前值的第一档,- 走到严格小于当前值的
+/// 最近一档。当前值不在档位上(来自 fleet.conf,如 3s)时两个方向都不
+/// 跳档(3s → + 是 5s、- 是 2s);已在最高档再 + 保持不动
+pub fn step_interval(cur: u64, delta: i32) -> u64 {
+    match delta.signum() {
+        1 => INTERVALS.iter().copied().find(|&v| v > cur).unwrap_or(cur),
+        -1 => INTERVALS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&v| v < cur)
+            .unwrap_or(INTERVALS[0]),
+        _ => cur,
+    }
+}
+
+/// 布局:classic = 走线在左列、表在右列;wide = 走线横贯在上、表在下
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FleetLayout {
+    Classic,
+    Wide,
+}
+
+impl FleetLayout {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Classic => Self::Wide,
+            Self::Wide => Self::Classic,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Wide => "wide",
+        }
+    }
+}
+
+/// UI 侧交互状态,事件循环持有。选中锚定 target 字符串而非下标:排序
+/// 重排后选中跟着节点走,不跳行。
 pub struct UiState {
     /// 当前选中节点(空串 = 尚未初始化,首帧取展示序第一个)
     pub sel_target: String,
     pub help: bool,
-    /// 活跃告警列表弹窗(a 键)
-    pub alerts_popup: bool,
+    /// 帮助弹窗的滚动量(小终端里放不下时 ↑↓ 滚;绘制时夹到内容范围)
+    pub help_scroll: u16,
     /// 打开的详情弹窗(节点 target;None=关闭)
     pub detail: Option<String>,
     pub detail_scroll: u16,
@@ -33,6 +93,17 @@ pub struct UiState {
     /// Σrx/Σtx 阻尼峰值(只在轮次推进时更新,见 update_peaks)
     pub peak: (f64, f64),
     last_round: u64,
+    pub layout: FleetLayout,
+    /// 1/2/3 键显隐;至少留一个可见
+    pub visible: [bool; BOX_COUNT],
+    /// 持有焦点(高亮边框)的盒子;↑↓ 作用在它身上
+    pub focus: usize,
+    /// z 键放大中的盒子(独占主区)
+    pub zoom: Option<usize>,
+    /// Σ 走线的画法:跟随主 config 的 graph_net
+    pub graph: GraphMode,
+    /// 各盒子的滚动偏移(nodes 的偏移跟着选中行走,alerts 由 ↑↓ 推)
+    pub scroll: [usize; BOX_COUNT],
 }
 
 impl UiState {
@@ -40,13 +111,19 @@ impl UiState {
         UiState {
             sel_target: String::new(),
             help: false,
-            alerts_popup: false,
+            help_scroll: 0,
             detail: None,
             detail_scroll: 0,
             sort: SortMode::Cfg,
             paused: false,
             peak: (1.0, 1.0),
             last_round: 0,
+            layout: FleetLayout::Classic,
+            visible: [true; BOX_COUNT],
+            focus: BOX_NODES,
+            zoom: None,
+            graph: Config::load().graph_net,
+            scroll: [0; BOX_COUNT],
         }
     }
 
@@ -74,6 +151,63 @@ impl UiState {
         let next = ((idx as i32 + delta) % n + n) % n;
         self.sel_target = displayed[next as usize].clone();
     }
+
+    fn visible_count(&self) -> usize {
+        self.visible.iter().filter(|v| **v).count()
+    }
+
+    fn next_visible(&self, from: usize, step: usize) -> usize {
+        (1..=BOX_COUNT)
+            .map(|k| (from + step * k) % BOX_COUNT)
+            .find(|&c| self.visible[c])
+            .unwrap_or(BOX_NODES)
+    }
+
+    /// 1/2/3:显隐盒子(真开关:藏了的再按同一个数字回来)。最后一个
+    /// 可见的不许藏(与主 TUI 同规矩);藏掉的盒子若正被放大或持有
+    /// 焦点,放大解除、焦点顺延到下一个可见盒子。重新显示不动焦点。
+    pub fn toggle_box(&mut self, idx: usize) {
+        if idx >= BOX_COUNT {
+            return;
+        }
+        if !self.visible[idx] {
+            self.visible[idx] = true;
+            return;
+        }
+        if self.visible_count() <= 1 {
+            return;
+        }
+        self.visible[idx] = false;
+        if self.zoom == Some(idx) {
+            self.zoom = None;
+        }
+        if self.focus == idx {
+            self.focus = self.next_visible(idx, 1);
+        }
+    }
+
+    /// ←/→:焦点在可见盒子间环回移动(放大态下焦点钉在被放大的盒子上)
+    pub fn move_focus(&mut self, delta: i32) {
+        if self.zoom.is_some() || self.visible_count() < 2 {
+            return;
+        }
+        let step = if delta >= 0 { 1 } else { BOX_COUNT - 1 };
+        self.focus = self.next_visible(self.focus, step);
+    }
+
+    /// z:放大/还原持有焦点的盒子
+    pub fn toggle_zoom(&mut self) {
+        self.zoom = if self.zoom == Some(self.focus) {
+            None
+        } else {
+            Some(self.focus)
+        };
+    }
+
+    /// 该盒子是否持有焦点(高亮边框;选中浮层只在持焦时画)
+    pub fn is_focused(&self, idx: usize) -> bool {
+        self.visible[idx] && (self.zoom == Some(idx) || self.zoom.is_none() && self.focus == idx)
+    }
 }
 
 impl Default for UiState {
@@ -86,12 +220,38 @@ impl Default for UiState {
 pub struct UiView {
     pub order: Vec<String>,
     pub samples: HashMap<String, NodeSample>,
-    /// 详情弹窗正打开的那个节点的最近一次成功快照
+    /// 本帧要展开的节点快照(选中行与详情弹窗的那几个)
     pub raws: HashMap<String, Snapshot>,
     pub round: u64,
     pub sum_hist: Vec<(f64, f64)>,
-    /// 当前活跃告警(键+规则原文)
+    /// 当前活跃告警(键 `{规则}@{target}` + 规则原文)
     pub alerts: Vec<(String, String)>,
+    /// 每节点最近一次成功的时刻(unix 秒)
+    pub last_ok: HashMap<String, u64>,
+    pub now: u64,
+    /// poller 当前的轮询间隔(秒)
+    pub interval: u64,
+}
+
+impl UiView {
+    /// 共享态拿不到锁时的空视图(画空盒,不崩)
+    pub fn empty() -> Self {
+        UiView {
+            order: Vec::new(),
+            samples: HashMap::new(),
+            raws: HashMap::new(),
+            round: 0,
+            sum_hist: Vec::new(),
+            alerts: Vec::new(),
+            last_ok: HashMap::new(),
+            now: 0,
+            interval: 0,
+        }
+    }
+
+    fn is_up(&self, t: &str) -> bool {
+        self.samples.get(t).is_some_and(|s| s.error.is_none())
+    }
 }
 
 /// 阻尼峰值(纯函数;1.0 下限防零除)
@@ -101,20 +261,6 @@ pub fn damp(old: f64, new: f64) -> f64 {
     } else {
         (old * 0.97).max(1.0)
     }
-}
-
-/// Σ 走线数据(纯函数):只取最近 `width` 个样本按峰值归一。
-/// Sparkline 只渲染数据的前 width 个点,240 轮全量喂进去会把最新
-/// 样本截在屏外(120 列终端缺最新 144 轮 ≈ 12 分钟)。
-pub fn spark_bars(hist: &[(f64, f64)], idx: usize, peak: f64, width: usize) -> Vec<u64> {
-    let start = hist.len().saturating_sub(width);
-    hist[start..]
-        .iter()
-        .map(|s| {
-            let v = if idx == 0 { s.0 } else { s.1 };
-            ((v / peak.max(1.0)) * 100.0).clamp(0.0, 100.0) as u64
-        })
-        .collect()
 }
 
 /// 表排序模式:s 键循环;Cfg = fleet.conf/CLI 的声明序
@@ -138,8 +284,7 @@ impl SortMode {
         }
     }
 
-    pub fn label(self, zh: bool) -> &'static str {
-        let _ = zh;
+    pub fn label(self) -> &'static str {
         match self {
             SortMode::Cfg => "cfg",
             SortMode::Rx => "rx",
@@ -157,7 +302,7 @@ pub fn sorted_order(
     samples: &HashMap<String, NodeSample>,
     mode: SortMode,
 ) -> Vec<String> {
-    let key = |_t: &str, s: &NodeSample| match mode {
+    let key = |s: &NodeSample| match mode {
         SortMode::Cfg => 0.0f64,
         SortMode::Rx => s.rx,
         SortMode::Tx => s.tx,
@@ -167,8 +312,8 @@ pub fn sorted_order(
     let mut v: Vec<String> = order.to_vec();
     if mode != SortMode::Cfg {
         v.sort_by(|a, b| {
-            let va = samples.get(a).map(|s| key(a, s)).unwrap_or(0.0);
-            let vb = samples.get(b).map(|s| key(b, s)).unwrap_or(0.0);
+            let va = samples.get(a).map(key).unwrap_or(0.0);
+            let vb = samples.get(b).map(key).unwrap_or(0.0);
             vb.total_cmp(&va)
         });
     }
@@ -188,512 +333,1380 @@ pub fn kill_cmd(target: &str, pid: Option<u32>) -> Option<String> {
     ))
 }
 
-/// 头行文本(纯函数)
-pub fn header_text(nodes: usize, up: usize, round: u64, zh: bool) -> String {
-    if zh {
-        format!(" fleet — {nodes} 节点 · {up} 在线 · 第 {round} 轮 ")
-    } else {
-        format!(" fleet — {nodes} nodes · {up} up · round {round} ")
+/// 告警键 `{规则}@{target}` → (规则, target)。规则永不含 @:取第一个 @
+/// 的后段才是完整 target(可含 @,如 user@host;rsplit 会把它砍半)
+pub fn split_key(k: &str) -> (String, String) {
+    match k.split_once('@') {
+        Some((rule, t)) => (rule.to_string(), t.to_string()),
+        None => (k.to_string(), String::new()),
     }
 }
 
-/// 尾行键位提示(纯函数;带当前排序与暂停态)
-pub fn footer_text(zh: bool, sort: SortMode, paused: bool) -> String {
-    let pause = if paused {
-        crate::pick_s(zh, "[p] resume", "[p] 恢复")
-    } else {
-        crate::pick_s(zh, "[p] pause", "[p] 暂停")
-    };
-    let sort_label = sort.label(zh);
-    if zh {
-        format!(
-            " [↑↓] 选择 · [enter] 详情 · [s] 排序:{sort_label} · {pause} · [r] 刷新 · [c] 复制 kill 命令 · [a] 告警 · [h] 帮助 · [q] 退出 "
-        )
-    } else {
-        format!(
-            " [↑↓] select · [enter] detail · [s] sort:{sort_label} · {pause} · [r] refresh · [c] copy kill cmd · [a] alerts · [h] help · [q] quit "
-        )
-    }
-}
-
-/// 帮助弹窗行(纯函数,双语)
-pub fn help_lines(zh: bool) -> Vec<String> {
-    if zh {
-        vec![
-            "ltop fleet — SSH 多机聚合".into(),
-            "".into(),
-            "↑/↓        选择节点".into(),
-            "enter      单节点详情(来自最近一次成功快照)".into(),
-            "s          排序循环:声明序 → rx → tx → procs → conns".into(),
-            "p          暂停/恢复后台轮询".into(),
-            "r          立即拉一轮".into(),
-            "c          复制 `ssh <节点> 'kill <最活跃进程 pid>'`(OSC52)".into(),
-            "a          活跃告警列表".into(),
-            "esc        关闭弹窗".into(),
-            "h / ?      本帮助".into(),
-            "q / ctrl+c 退出".into(),
-            "".into(),
-            "节点表来自 ~/.config/ltop/fleet.conf 或 --host;".into(),
-            "配置新节点: ltop fleet setup <目标>".into(),
-            "失败行数字置空,⚠ + 一句话给原因;enter 详情仍看".into(),
-            "得到上一轮成功快照".into(),
-            "net procs = 本轮采样窗内有网络 I/O 的进程数(非总数)".into(),
-            "命令只是复制到剪贴板,由你检查后执行;ltop 永不远程执行".into(),
-            "".into(),
-            "告警: fleet.conf 里 `alert node rx > 50M` 等规则触发时推".into(),
-            "系统通知;头行 ⚠ N 为当前活跃告警数,a 键看明细".into(),
-        ]
-    } else {
-        vec![
-            "ltop fleet — SSH multi-node aggregation".into(),
-            "".into(),
-            "↑/↓        select node".into(),
-            "enter      node detail (from the last good snapshot)".into(),
-            "s          cycle sort: config → rx → tx → procs → conns".into(),
-            "p          pause/resume background polling".into(),
-            "r          pull one round now".into(),
-            "c          copy `ssh <node> 'kill <top-proc pid>'` (OSC52)".into(),
-            "a          list active alerts".into(),
-            "esc        close popup".into(),
-            "h / ?      this help".into(),
-            "q / ctrl+c quit".into(),
-            "".into(),
-            "Nodes come from ~/.config/ltop/fleet.conf or --host;".into(),
-            "set up a node: ltop fleet setup <target>".into(),
-            "A failed row blanks the numbers and explains itself (⚠ +".into(),
-            "reason); enter still shows the last good snapshot.".into(),
-            "net procs = processes with network I/O in this round's".into(),
-            "sampling window (not the total process count).".into(),
-            "".into(),
-            "Alerts: rules like `alert node rx > 50M` in fleet.conf push".into(),
-            "system notifications; header ⚠ N counts them, `a` lists them.".into(),
-        ]
-    }
-}
-
-/// 活跃告警弹窗行(纯函数;alerts = (规则@target, 规则原文))
-pub fn alerts_lines(alerts: &[(String, String)], zh: bool) -> Vec<String> {
-    if alerts.is_empty() {
-        return vec![crate::pick_s(
-            zh,
-            "no active alerts — rules from fleet.conf fire here",
-            "没有活跃告警——fleet.conf 里的规则触发后显示在这里",
-        )];
-    }
-    let mut v = vec![crate::pick_s(
-        zh,
-        &format!("active alerts: {}", alerts.len()),
-        &format!("活跃告警:{}", alerts.len()),
-    )];
-    for (k, _) in alerts {
-        // 键 = "{规则}@{target}",规则永不含 @:取第一个 @ 的后段才是
-        // 完整 target(rsplit 会把 user@host 这类 target 砍半)
-        let (rule, target) = k.split_once('@').unwrap_or((k.as_str(), ""));
-        v.push(format!(
-            "⚠ {} — {}",
-            crate::sanitize_text(rule),
-            crate::sanitize_text(target)
-        ));
-    }
+/// 活跃告警的展示序:先按节点再按规则,同一节点的告警挨在一起
+pub fn alert_rows(view: &UiView) -> Vec<(String, String)> {
+    // 排序键 = (target, rule):元组是 (rule, target),按后半段优先排
+    let mut v: Vec<(String, String)> = view.alerts.iter().map(|(k, _)| split_key(k)).collect();
+    v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     v
 }
 
-/// 单节点详情行(纯函数,全部 sanitize;无 raw 时给空态提示)
-pub fn detail_lines(target: &str, snap: Option<&Snapshot>, zh: bool) -> Vec<String> {
-    let Some(s) = snap else {
-        return vec![crate::pick_s(
-            zh,
-            "no successful round yet — waiting for the first good snapshot",
-            "还没有成功轮次 — 等待第一份快照",
-        )];
+// ---- 布局几何(纯函数) ----
+
+/// wide 布局里走线带的高度:约四成半,至少 5 行(标题 + 两段图),给下方
+/// 的表至少留 3 行;迷你终端里跟着缩到 0
+fn band_h(h: u16) -> u16 {
+    let want = (u32::from(h) * 45 / 100) as u16;
+    want.max(5).min(h.saturating_sub(3))
+}
+
+/// 本帧三个盒子的矩形(不可见 → None)。单盒独占;有 ¹fleet 时 classic =
+/// 走线在左列、其余在右列纵排,wide = 走线横贯在上、其余纵排在下;
+/// ²nodes 与 ³alerts 同列时 alerts 只占内容所需的高度(细条),余量全给
+/// nodes。
+fn place(area: Rect, ui: &UiState, n_alerts: usize) -> [Option<Rect>; BOX_COUNT] {
+    let mut r: [Option<Rect>; BOX_COUNT] = [None; BOX_COUNT];
+    let vis: Vec<usize> = (0..BOX_COUNT).filter(|&i| ui.visible[i]).collect();
+    if vis.is_empty() {
+        return r;
+    }
+    if let Some(z) = ui.zoom.filter(|&z| ui.visible[z]) {
+        r[z] = Some(area);
+        return r;
+    }
+    if vis.len() == 1 {
+        r[vis[0]] = Some(area);
+        return r;
+    }
+    // nodes + alerts 纵排;alerts 的理想高度 = 边框两行 + 内容(封顶 8 行),
+    // nodes 至少留 3 行(边框 + 表头)
+    let stack = |a: Rect| -> (Option<Rect>, Option<Rect>) {
+        match (ui.visible[BOX_NODES], ui.visible[BOX_ALERTS]) {
+            (true, true) => {
+                let want = (2 + n_alerts.clamp(1, 8)) as u16;
+                let h = want.min(a.height.saturating_sub(3));
+                let p = Layout::vertical([Constraint::Min(0), Constraint::Length(h)]).split(a);
+                (Some(p[0]), Some(p[1]))
+            }
+            (true, false) => (Some(a), None),
+            _ => (None, Some(a)),
+        }
     };
-    let mut v = Vec::new();
-    v.push(format!(
-        "node      {} ({})",
-        crate::sanitize_text(&s.meta.hostname),
-        crate::sanitize_text(target)
-    ));
-    v.push(format!(
-        "system    {} · {} · ltop {} · udp_helper {}",
-        crate::sanitize_text(&s.meta.os),
-        crate::sanitize_text(&s.meta.arch),
-        crate::sanitize_text(&s.meta.version),
-        if s.meta.udp_helper { "on" } else { "off" },
-    ));
-    let sel = crate::sanitize_text(&s.net.selected);
-    for (i, iface) in s.net.interfaces.iter().enumerate() {
-        let name = crate::sanitize_text(&iface.name);
-        let tag = if iface.name == sel { " ←" } else { "" };
-        if i == 0 {
-            v.push(format!(
-                "net       {name}  rx {}  tx {}{tag}",
-                crate::fmt_human(iface.rx_bps),
-                crate::fmt_human(iface.tx_bps),
-            ));
+    if !ui.visible[BOX_FLEET] {
+        let (n, al) = stack(area);
+        r[BOX_NODES] = n;
+        r[BOX_ALERTS] = al;
+    } else if ui.layout == FleetLayout::Classic {
+        // 与主 TUI 同款:表先拿 76 列,走线最窄让到 40 列
+        let (gw, _) = split_horizontal(area.width, 76, 40);
+        let p = Layout::horizontal([Constraint::Length(gw), Constraint::Min(0)]).split(area);
+        r[BOX_FLEET] = Some(p[0]);
+        let (n, al) = stack(p[1]);
+        r[BOX_NODES] = n;
+        r[BOX_ALERTS] = al;
+    } else {
+        let p = Layout::vertical([Constraint::Length(band_h(area.height)), Constraint::Min(0)])
+            .split(area);
+        r[BOX_FLEET] = Some(p[0]);
+        let (n, al) = stack(p[1]);
+        r[BOX_NODES] = n;
+        r[BOX_ALERTS] = al;
+    }
+    r
+}
+
+/// nodes 表的数据行预算(盒子外高 − 边框两行 − 表头一行)
+fn rows_capacity(box_h: u16) -> usize {
+    box_h.saturating_sub(3) as usize
+}
+
+/// nodes 表的滚动偏移:选中行(占两行)必须留在可视区内。cap ≤ 2 时
+/// 只放得下选中行本身。
+fn follow(off: usize, sel: Option<usize>, len: usize, cap: usize) -> usize {
+    let max_off = len.saturating_sub(cap);
+    match sel {
+        None => off.min(max_off),
+        Some(si) if cap <= 2 => si,
+        Some(si) if si < off => si,
+        Some(si) if si + 2 > off + cap => (si + 2 - cap).min(max_off.max(si)),
+        Some(_) => off.min(max_off),
+    }
+}
+
+/// 从 off 起实际画到第几行(不含):每行一行高,选中行两行;预算只剩一行
+/// 时选中行仍以单行浮层显示(不被整行略掉)
+fn rows_end(off: usize, sel: Option<usize>, len: usize, cap: usize) -> usize {
+    let (mut used, mut i) = (0usize, off);
+    while i < len {
+        let left = cap.saturating_sub(used);
+        let cost = if Some(i) == sel {
+            2.min(left.max(1))
         } else {
-            v.push(format!(
-                "          {name}  rx {}  tx {}{tag}",
-                crate::fmt_human(iface.rx_bps),
-                crate::fmt_human(iface.tx_bps),
-            ));
+            1
+        };
+        if cost > left {
+            break;
         }
+        used += cost;
+        i += 1;
     }
-    v.push(format!(
-        "lan       {} subnets · {} gateways · {} neighbours",
-        s.lan.subnets.len(),
-        s.lan.gateways.len(),
-        s.lan.neighbours.len(),
-    ));
-    v.push(format!(
-        "disk      session read {} · write {} · {} devices",
-        crate::fmt_human(s.disk.session_read as f64),
-        crate::fmt_human(s.disk.session_write as f64),
-        s.disk.devices.len(),
-    ));
-    v.push(format!("conns     {} tracked", s.conns.len()));
-    // top 5 进程按 net_bps 收发合计
-    let mut procs: Vec<(&String, f64)> = s
-        .procs
-        .iter()
-        .map(|p| (&p.name, p.net_bps_recv + p.net_bps_sent))
-        .collect();
-    procs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    for (i, (name, vbps)) in procs.iter().take(5).enumerate() {
-        let head = if i == 0 { "top procs " } else { "          " };
-        v.push(format!(
-            "{head}{}  {}/s",
-            crate::sanitize_text(name),
-            crate::fmt_human(*vbps)
-        ));
-    }
-    v
+    i
 }
 
-/// 弹窗居中矩形
-fn popup_rect(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
-    let v = Layout::vertical([
-        Constraint::Percentage((100 - pct_y) / 2),
-        Constraint::Percentage(pct_y),
-        Constraint::Percentage((100 - pct_y) / 2),
-    ])
-    .split(area);
-    let h = Layout::horizontal([
-        Constraint::Percentage((100 - pct_x) / 2),
-        Constraint::Percentage(pct_x),
-        Constraint::Percentage((100 - pct_x) / 2),
-    ])
-    .split(v[1]);
-    h[1]
-}
-
-/// 表的一行单元格(纯函数,测试钉住 sanitize/错误行布局/选中态)
-/// 返回 (单元格文本, dim 样式)
-pub fn row_cells(r: &NodeSample, selected: bool, zh: bool) -> (Vec<String>, bool) {
-    let _ = zh;
-    match &r.error {
-        Some(_) => (
-            vec![
-                r.target.clone(),
-                "⚠".into(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                r.error.clone().unwrap_or_default(),
-            ],
-            true,
-        ),
-        None => {
-            let tn = r
-                .top
-                .as_ref()
-                .map(|t| crate::sanitize_text(&t.name))
-                .unwrap_or_else(|| "-".into());
-            let host = crate::sanitize_text(&r.hostname);
-            (
-                vec![
-                    if selected {
-                        format!("❯ {host}")
-                    } else {
-                        host
-                    },
-                    crate::fmt_human(r.rx),
-                    crate::fmt_human(r.tx),
-                    r.procs.to_string(),
-                    r.conns.to_string(),
-                    r.latency_ms
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    tn,
-                ],
-                false,
-            )
-        }
-    }
-}
-
-/// 首轮前的占位行(纯函数):节点已在表上但还没有任何样本,
-/// 与 CLI 形态的 `…` 一致,启动即见全部节点
-pub fn pending_cells(target: &str, selected: bool) -> (Vec<String>, bool) {
-    let name = crate::sanitize_text(target);
-    (
-        vec![
-            if selected {
-                format!("❯ {name}")
-            } else {
-                name
-            },
-            "…".into(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ],
-        true,
-    )
-}
-
-/// 把 rect 夹进 `bounds`(纯函数):极小终端下硬编码几何会伸出
-/// buffer,ratatui 的 Buffer 索引越界直接 panic——每段渲染前先裁
-fn clip_to(bounds: Rect, r: Rect) -> Rect {
-    let right = r.x.saturating_add(r.width).min(bounds.right());
-    let bottom = r.y.saturating_add(r.height).min(bounds.bottom());
-    let x = r.x.max(bounds.x).min(right);
-    let y = r.y.max(bounds.y).min(bottom);
-    Rect {
-        x,
-        y,
-        width: right.saturating_sub(x),
-        height: bottom.saturating_sub(y),
-    }
-}
+// ---- 绘制 ----
 
 /// 每帧绘制。调用方已持主题(palette 全局)。
 pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     let area = f.area();
-    let pal = crate::theme::palette();
-    let text = Style::new().fg(pal.text);
-    let dim = crate::theme::dim();
-    let title_st = Style::new().fg(pal.title).add_modifier(Modifier::BOLD);
-    let accent_st = Style::new().fg(pal.accent).add_modifier(Modifier::BOLD);
-    let hi_st = Style::new().fg(pal.hi);
-
-    let up = view
-        .order
-        .iter()
-        .filter(|t| {
-            view.samples
-                .get(*t)
-                .map(|s| s.error.is_none())
-                .unwrap_or(false)
-        })
-        .count();
-
-    let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(1),
-    ])
-    .split(area);
-
-    // 头行(+活跃告警计数,红)
-    let mut header_spans = vec![Span::styled(
-        header_text(view.order.len(), up, view.round, zh),
-        title_st,
-    )];
-    if !view.alerts.is_empty() {
-        header_spans.push(Span::styled(
-            format!(" ⚠ {} ", view.alerts.len()),
-            Style::new().fg(pal.alert.0[2]).add_modifier(Modifier::BOLD),
-        ));
+    if let Some(b) = bg() {
+        f.render_widget(Block::new().style(Style::new().bg(b)), area);
     }
-    Paragraph::new(Line::from(header_spans)).render(chunks[0], f.buffer_mut());
-
-    // Σ 两行走线:label + sparkline + 当前值;峰值归一到 0..=100。
-    // 三段 rect 都是硬编码几何,窄终端下会越界(ratatui Buffer 索引
-    // 直接 panic),逐段裁进所在行
-    ui.update_peaks(
-        view.round,
-        view.sum_hist.last().map(|s| s.0).unwrap_or(0.0),
-        view.sum_hist.last().map(|s| s.1).unwrap_or(0.0),
-    );
-    let spark_w = (chunks[1].width.saturating_sub(24)).max(8) as usize;
-    for (row, idx, grad) in [(1usize, 0usize, pal.download.0[0]), (2, 1, pal.upload.0[2])] {
-        let (label, cur) = if idx == 0 {
-            ("Σ rx ", view.sum_hist.last().map(|s| s.0).unwrap_or(0.0))
-        } else {
-            ("Σ tx ", view.sum_hist.last().map(|s| s.1).unwrap_or(0.0))
-        };
-        let peak = if idx == 0 { ui.peak.0 } else { ui.peak.1 };
-        let bars = spark_bars(&view.sum_hist, idx, peak, spark_w);
-        let row_r = chunks[row];
-        Paragraph::new(Line::from(Span::styled(label.to_string(), dim))).render(
-            clip_to(
-                row_r,
-                Rect {
-                    x: row_r.x,
-                    y: row_r.y,
-                    width: 5,
-                    height: 1,
-                },
-            ),
-            f.buffer_mut(),
-        );
-        // sparkline 画在中段:用内嵌 rect
-        let inner = clip_to(
-            row_r,
-            Rect {
-                x: row_r.x + 5,
-                y: row_r.y,
-                width: spark_w as u16,
-                height: 1,
-            },
-        );
-        Sparkline::default()
-            .data(&bars)
-            .style(Style::new().fg(grad))
-            .render(inner, f.buffer_mut());
-        let val_x = inner.x + inner.width + 1;
-        let val = Span::styled(
-            format!("{}/s", crate::fmt_human(cur)),
-            if idx == 0 { accent_st } else { hi_st },
-        );
-        Paragraph::new(Line::from(val)).render(
-            clip_to(
-                row_r,
-                Rect {
-                    x: val_x,
-                    y: row_r.y,
-                    width: row_r.width.saturating_sub((val_x - row_r.x) + 1),
-                    height: 1,
-                },
-            ),
-            f.buffer_mut(),
-        );
-    }
-
-    // 表(展示序 = 排序模式作用后的序;选中按 target 锚定)
-    let displayed = sorted_order(&view.order, &view.samples, ui.sort);
+    let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
+    let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0));
+    ui.update_peaks(view.round, cur.0, cur.1);
     if ui.sel_target.is_empty() {
-        if let Some(first) = displayed.first() {
+        if let Some(first) = sorted_order(&view.order, &view.samples, ui.sort).first() {
             ui.sel_target = first.clone();
         }
     }
-    let header_cells = ["node", "rx", "tx", "net procs", "conns", "ms", "top talker"]
-        .iter()
-        .map(|h| Span::styled((*h).to_string(), dim))
-        .collect::<Vec<_>>();
-    let widths = [
-        Constraint::Min(12),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(10),
-        Constraint::Length(6),
-        Constraint::Length(6),
-        Constraint::Min(8),
-    ];
-    let mut rows: Vec<Row> = Vec::new();
-    for target in &displayed {
-        // 首轮前的节点也占一行(省略号占位):启动即见全部节点,
-        // 与 CLI 形态的 `…` 一致
-        let Some(s) = view.samples.get(target) else {
-            let sel = *target == ui.sel_target;
-            let (cells, _) = pending_cells(target, sel);
-            rows.push(Row::new(cells.into_iter().map(|c| Span::styled(c, dim))));
-            continue;
-        };
-        let sel = *target == ui.sel_target;
-        let (cells, is_dim) = row_cells(s, sel, zh);
-        let style = if is_dim {
-            dim
-        } else if sel {
-            accent_st
-        } else {
-            text
-        };
-        rows.push(Row::new(cells.into_iter().map(|c| Span::styled(c, style))));
+
+    let rects = place(outer[0], ui, view.alerts.len());
+    for (idx, r) in rects.into_iter().enumerate() {
+        if let Some(r) = r {
+            match idx {
+                BOX_FLEET => draw_fleet(f, r, view, ui),
+                BOX_ALERTS => draw_alerts(f, r, view, ui, zh),
+                _ => draw_nodes(f, r, view, ui, zh),
+            }
+        }
     }
-    let table = Table::new(rows, widths)
-        .header(Row::new(header_cells))
-        .block(Block::default().borders(Borders::TOP));
-    table.render(chunks[3], f.buffer_mut());
+    draw_footer(f, outer[1], ui, zh);
 
-    // 尾行
-    Paragraph::new(Line::from(Span::styled(
-        footer_text(zh, ui.sort, ui.paused),
-        dim,
-    )))
-    .render(chunks[4], f.buffer_mut());
-
-    // 弹窗(帮助 / 详情)
     if ui.help {
-        let rect = popup_rect(area, 60, 60);
-        let lines: Vec<Line> = help_lines(zh)
-            .into_iter()
-            .map(|l| Line::from(Span::styled(l, text)))
-            .collect();
-        Clear.render(rect, f.buffer_mut());
-        Paragraph::new(lines)
-            .block(popup_block(&crate::pick_s(zh, "help", "帮助")))
-            .render(rect, f.buffer_mut());
-    } else if let Some(target) = &ui.detail {
-        let rect = popup_rect(area, 70, 70);
-        let lines: Vec<Line> = detail_lines(target, view.raws.get(target), zh)
-            .into_iter()
-            .map(|l| Line::from(Span::styled(l, text)))
-            .collect();
-        let title = view
-            .raws
-            .get(target)
-            .map(|s| crate::sanitize_text(&s.meta.hostname))
-            .unwrap_or_else(|| crate::sanitize_text(target));
-        Clear.render(rect, f.buffer_mut());
-        Paragraph::new(lines)
-            .scroll((ui.detail_scroll, 0))
-            .block(popup_block(&title))
-            .render(rect, f.buffer_mut());
-    }
-    // 告警列表画在最上层(可与帮助/详情叠加)
-    if ui.alerts_popup {
-        let rect = popup_rect(area, 60, 60);
-        let lines: Vec<Line> = alerts_lines(&view.alerts, zh)
-            .into_iter()
-            .map(|l| Line::from(Span::styled(l, text)))
-            .collect();
-        Clear.render(rect, f.buffer_mut());
-        Paragraph::new(lines)
-            .block(popup_block(&crate::pick_s(zh, "alerts", "告警")))
-            .render(rect, f.buffer_mut());
+        draw_help(f, outer[0], ui, zh);
+    } else if let Some(t) = ui.detail.clone() {
+        ui.detail_scroll = draw_detail(f, outer[0], view, ui, &t, zh);
     }
 }
 
-fn popup_block(title: &str) -> Block<'static> {
-    let pal = crate::theme::palette();
-    Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::new().fg(pal.dim))
-        .border_set(symbols::border::ROUNDED)
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::new().fg(pal.title).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::new().bg(pal.bg.unwrap_or(ratatui::style::Color::Reset)))
+/// ¹fleet:Σ rx/tx 盲文走线(与主 TUI 的 net 盒同款两段图)
+fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
+    let focused = ui.is_focused(BOX_FLEET);
+    let up = view.order.iter().filter(|t| view.is_up(t)).count();
+    let mut rest = vec![
+        vec![text_s(format!("{} nodes", view.order.len()))],
+        vec![text_s(format!("{up} up"))],
+    ];
+    if !view.alerts.is_empty() {
+        rest.push(vec![Span::styled(
+            format!("⚠ {}", view.alerts.len()),
+            bold(alert_end()),
+        )]);
+    }
+    rest.push(vec![
+        key_span("-"),
+        text_s(format!("poll {}s", view.interval)),
+        key_span("+"),
+    ]);
+    let inner = box_frame(
+        f,
+        area,
+        title_line(BOX_FLEET + 1, "fleet", '\0', rest, border_net(), focused),
+        border_net(),
+        focused,
+    );
+    if inner.width < 10 || inner.height < 6 {
+        return;
+    }
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(2),
+        Constraint::Length(1),
+        Constraint::Min(2),
+    ])
+    .split(inner);
+
+    // 节点状态条:每台一个 ▲ 在线 / ▼ 失败 / … 首轮未回,选中的加粗
+    let dimc = palette().dim;
+    let mut strip: Vec<Span> = vec![Span::styled(" ", dim())];
+    for t in &view.order {
+        let (mark, col) = match view.samples.get(t) {
+            None => ("…", dimc),
+            Some(s) if s.error.is_some() => ("▼", alert_end()),
+            Some(_) => ("▲", hi()),
+        };
+        let mut st = Style::new().fg(col);
+        if *t == ui.sel_target {
+            st = st.add_modifier(Modifier::BOLD);
+        }
+        strip.push(Span::styled(
+            format!("{mark}{}  ", crate::sanitize_text(t)),
+            st,
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(strip)), chunks[0]);
+
+    let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0));
+    let has_hist = !view.sum_hist.is_empty();
+    let (rx_hist, tx_hist): (Vec<f64>, Vec<f64>) = view.sum_hist.iter().map(|s| (s.0, s.1)).unzip();
+    for p in [
+        Plot {
+            head: chunks[1],
+            graph: chunks[2],
+            hist: &rx_hist,
+            rate: cur.0,
+            peak: if has_hist { ui.peak.0 } else { 0.0 },
+            grad: download(),
+            mark: "▼ RX",
+        },
+        Plot {
+            head: chunks[3],
+            graph: chunks[4],
+            hist: &tx_hist,
+            rate: cur.1,
+            peak: if has_hist { ui.peak.1 } else { 0.0 },
+            grad: upload(),
+            mark: "▲ TX",
+        },
+    ] {
+        draw_plot(f, p, ui.graph);
+    }
+}
+
+/// Σ 走线的一段:行头所在行 + 图区 + 数据
+struct Plot<'a> {
+    head: Rect,
+    graph: Rect,
+    hist: &'a [f64],
+    rate: f64,
+    peak: f64,
+    grad: Gradient,
+    mark: &'static str,
+}
+
+/// 一段 Σ 走线:`▼ RX 15.7KiB/s  peak 120KiB/s` 行头 + 盲文图
+fn draw_plot(f: &mut Frame, p: Plot<'_>, mode: GraphMode) {
+    let Plot {
+        head,
+        graph,
+        hist,
+        rate,
+        peak,
+        grad,
+        mark,
+    } = p;
+    let col = grad.at(0.5);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!(" {mark} "), bold(col)),
+            Span::styled(fmt_speed(rate), bold(col)),
+            // 首轮未回没有峰值可报(阻尼下限 1B/s 只是防零除,不是数据)
+            Span::styled(
+                if peak > 0.0 {
+                    format!("   peak {}", fmt_speed(peak))
+                } else {
+                    String::new()
+                },
+                dim(),
+            ),
+        ])),
+        head,
+    );
+    f.render_widget(
+        Paragraph::new(braille_graph(
+            hist,
+            graph.width as usize,
+            graph.height as usize,
+            GRAPH_FLOOR.max(peak),
+            grad,
+            mode,
+            1.0,
+        )),
+        graph,
+    );
+}
+
+/// nodes 表每列的基础宽度:数字列精确;名称列(首)与 TOP TALKER(末)吃余量
+const NODE_COLS: [usize; 7] = [0, 10, 10, 9, 6, 5, 18];
+const NODE_HEADERS: [&str; 7] = [
+    "NODE",
+    "RX/S",
+    "TX/S",
+    "NET PROCS",
+    "CONNS",
+    "MS",
+    "TOP TALKER",
+];
+/// 名称列的弹性区间
+const NAME_MIN: usize = 12;
+const NAME_MAX: usize = 18;
+
+/// nodes 表的列宽(纯函数,只随盒子宽度变,不随内容变——rate 在 "999B/s"
+/// 与 "1.0KiB/s" 间跳时列不许抖)。数字列精确;名称列与 TOP TALKER 先各
+/// 拿保底宽度(12 + 18,恰好是 classic 布局给表留的最小 76 列),再多的
+/// 余量先把名称列补到 18,此后全归 TOP TALKER(进程名最长,最吃宽度);
+/// 再窄下去 TOP TALKER 按余量收缩到 0,数字列放不下时整列丢弃
+/// (见 clip_groups)
+fn node_cols(table_w: u16) -> [usize; 7] {
+    let gaps = NODE_COLS.len() - 1;
+    let fixed: usize = NODE_COLS[1..NODE_COLS.len() - 1].iter().sum();
+    let room = (table_w as usize).saturating_sub(gaps + fixed);
+    let extra = room.saturating_sub(NAME_MIN + NODE_COLS[6]);
+    let name = NAME_MIN + extra.min(NAME_MAX - NAME_MIN);
+    [
+        name,
+        NODE_COLS[1],
+        NODE_COLS[2],
+        NODE_COLS[3],
+        NODE_COLS[4],
+        NODE_COLS[5],
+        room.saturating_sub(name),
+    ]
+}
+
+/// 按显示宽度截断(CJK 不会把后面的列顶歪)
+fn cut(s: &str, w: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw > w {
+            break;
+        }
+        used += cw;
+        out.push(c);
+    }
+    out
+}
+
+/// 按显示宽度右补空格
+fn pad(s: &str, w: usize) -> String {
+    let mut t = cut(s, w);
+    let used = disp_w(&t);
+    if used < w {
+        t.push_str(&" ".repeat(w - used));
+    }
+    t
+}
+
+/// 一行表格 = 各单元格按列宽补齐、单空格分隔(表头与数据行同一套排版)。
+/// 每列(连同它前面的间隔)是一组:裁剪时列是整体
+fn table_groups(cells: [Span<'static>; 7], cols: &[usize; 7]) -> Vec<Vec<Span<'static>>> {
+    cells
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut g = Vec::with_capacity(2);
+            if i > 0 {
+                g.push(Span::raw(" "));
+            }
+            g.push(Span::styled(pad(&c.content, cols[i]), c.style));
+            g
+        })
+        .collect()
+}
+
+/// 按显示宽度裁一行(表格版,纯函数):放得下的列整列保留,第一个放不下
+/// 的列起全部丢弃——右缘不出半截表头;只有第一列自己就放不下时才硬切
+fn clip_groups(groups: Vec<Vec<Span<'static>>>, max_w: usize) -> Line<'static> {
+    let mut used = 0usize;
+    let mut out: Vec<Span> = Vec::new();
+    for (i, g) in groups.into_iter().enumerate() {
+        let w: usize = g.iter().map(|s| disp_w(&s.content)).sum();
+        if used + w > max_w {
+            if i == 0 {
+                for s in g {
+                    let t = cut(&s.content, max_w - used);
+                    used += disp_w(&t);
+                    out.push(Span::styled(t, s.style));
+                }
+            }
+            break;
+        }
+        used += w;
+        out.extend(g);
+    }
+    Line::from(out)
+}
+
+/// 按显示宽度裁一行(纯函数):放得下的 span 整段保留;第一个放不下的
+/// span 截到余宽并补省略号,其后的 span 丢弃——不在词中间硬切又什么都不说
+fn fit(mut spans: Vec<Span<'static>>, max_w: usize) -> Line<'static> {
+    let mut used = 0usize;
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for s in spans.drain(..) {
+        let w = disp_w(&s.content);
+        if w <= max_w - used {
+            used += w;
+            out.push(s);
+            continue;
+        }
+        // 余宽至少留 1 列给内容 + 1 列给省略号
+        if max_w - used >= 2 {
+            out.push(Span::styled(cut(&s.content, max_w - used - 1), s.style));
+            out.push(Span::styled("…", dim()));
+        }
+        break;
+    }
+    Line::from(out)
+}
+
+/// 按显示宽度裁一行(成组版,纯函数):每组 = 一个事实(标签 + 值),要么
+/// 整组保留要么整组丢弃,不留 `lan 0…` 这种孤儿片段;第一组放不下时仍
+/// 截断 + 省略号(行不空)
+fn fit_groups(groups: Vec<Vec<Span<'static>>>, max_w: usize) -> Line<'static> {
+    let mut used = 0usize;
+    let mut out: Vec<Span> = Vec::new();
+    for (i, g) in groups.into_iter().enumerate() {
+        let w: usize = g.iter().map(|s| disp_w(&s.content)).sum();
+        if used + w > max_w {
+            if i == 0 {
+                out.extend(fit(g, max_w).spans);
+            }
+            break;
+        }
+        used += w;
+        out.extend(g);
+    }
+    Line::from(out)
+}
+
+fn cell(s: &str, st: Style) -> Span<'static> {
+    Span::styled(crate::sanitize_text(s), st)
+}
+
+fn alert_s(s: &str) -> Span<'static> {
+    Span::styled(crate::sanitize_text(s), Style::new().fg(alert_end()))
+}
+
+/// `1 subnet` / `3 subnets`
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// 正常节点行的七个单元格(纯函数,全部 sanitize)
+fn node_cells(s: &NodeSample, target: &str) -> [Span<'static>; 7] {
+    [
+        cell(target, text()),
+        Span::styled(fmt_speed(s.rx), Style::new().fg(download().at(0.5))),
+        Span::styled(fmt_speed(s.tx), Style::new().fg(upload().at(0.5))),
+        Span::styled(s.procs.to_string(), text()),
+        Span::styled(s.conns.to_string(), text()),
+        s.latency_ms
+            .map(|ms| Span::styled(ms.to_string(), dim()))
+            .unwrap_or_else(|| Span::styled("-", dim())),
+        s.top
+            .as_ref()
+            .map(|t| cell(&t.name, text()))
+            .unwrap_or_else(|| Span::styled("-", dim())),
+    ]
+}
+
+/// 节点行(纯函数):正常样本按列排;首轮未回 → 名称 + `…`;失败行不
+/// 排列——它没有数字可对齐,整行宽度都给 `⚠ 原因`,放得下时后面跟一句
+/// 可操作提示
+fn node_line(
+    r: Option<&NodeSample>,
+    target: &str,
+    cols: &[usize; 7],
+    width: usize,
+) -> Line<'static> {
+    let pending = |st: Style| {
+        [
+            cell(&pad(target, cols[0]), st),
+            Span::styled("…", st),
+            Span::raw(""),
+            Span::raw(""),
+            Span::raw(""),
+            Span::raw(""),
+            Span::raw(""),
+        ]
+    };
+    match r {
+        None => clip_groups(table_groups(pending(dim()), cols), width),
+        Some(s) => match &s.error {
+            Some(fail) => {
+                let mut spans = vec![cell(&pad(target, cols[0]), text()), alert_s("⚠ ")];
+                spans.push(cell(&fail.head, text()));
+                if let Some(h) = &fail.hint {
+                    spans.push(Span::styled("   ", dim()));
+                    spans.push(cell(h, dim()));
+                }
+                fit(spans, width)
+            }
+            None => clip_groups(table_groups(node_cells(s, target), cols), width),
+        },
+    }
+}
+
+/// 选中行的两行浮层(与主 TUI 的 procs/conns 同款交互)。第一行仍是这一
+/// 行的表格数据——数字留在各自的表头下面,选中哪台就看得到哪台的数;
+/// 第二行是表里放不下的事实,按重要性排,放不下的整段丢弃。失败节点:
+/// 第一行原因,第二行可操作提示 + 上次成功距今多久
+fn selected_lines(
+    view: &UiView,
+    target: &str,
+    cols: &[usize; 7],
+    width: usize,
+    zh: bool,
+) -> Vec<Line<'static>> {
+    let k = Style::new().fg(palette().dim);
+    let clean = crate::sanitize_text(target);
+    let name = Span::styled(format!(" {clean} "), bold(accent()));
+    let sample = view.samples.get(target);
+    let Some(s) = sample else {
+        return vec![
+            fit(
+                vec![
+                    name,
+                    Span::styled(
+                        crate::pick_s(zh, "waiting for the first round", "等待第一轮拉取"),
+                        dim(),
+                    ),
+                ],
+                width,
+            ),
+            Line::from(""),
+        ];
+    };
+    if let Some(fail) = s.error.as_ref() {
+        let ago = fmt_dur(
+            view.now
+                .saturating_sub(view.last_ok.get(target).copied().unwrap_or(0)),
+        );
+        let last = if view.last_ok.contains_key(target) {
+            crate::pick_s(
+                zh,
+                &format!("last ok {ago} ago"),
+                &format!("上次成功于 {ago} 前"),
+            )
+        } else {
+            crate::pick_s(zh, "no successful round yet", "还没有成功轮次")
+        };
+        // 提示是重点(放不下才截断 + 省略号);"上次成功"放不下就整组丢
+        let mut groups: Vec<Vec<Span>> = Vec::new();
+        if let Some(h) = &fail.hint {
+            groups.push(vec![Span::styled(
+                format!(" {}", crate::sanitize_text(h)),
+                dim(),
+            )]);
+        }
+        groups.push(vec![Span::raw("   "), Span::styled(last, text())]);
+        return vec![
+            fit(vec![name, alert_s("⚠ "), cell(&fail.head, text())], width),
+            fit_groups(groups, width),
+        ];
+    }
+    let mut cells = node_cells(s, target);
+    cells[0] = Span::styled(clean.clone(), bold(accent()));
+    // 浮层第一列是选中锚点竖条,整行右移一列:末列让出一列才不出省略号
+    let mut overlay_cols = *cols;
+    let last = overlay_cols.len() - 1;
+    overlay_cols[last] = overlay_cols[last].saturating_sub(1);
+    let mut groups: Vec<Vec<Span>> = Vec::new();
+    let host = crate::sanitize_text(&s.hostname);
+    if !host.is_empty() && host != clean {
+        groups.push(vec![Span::styled(format!("({host})  "), dim())]);
+    }
+    if let Some(r) = view.raws.get(target) {
+        groups.push(vec![Span::styled(
+            format!(
+                "{} · {} · ltop {}",
+                crate::sanitize_text(&r.meta.os),
+                crate::sanitize_text(&r.meta.arch),
+                crate::sanitize_text(&r.meta.version)
+            ),
+            dim(),
+        )]);
+        groups.push(vec![
+            Span::styled("   iface ", k),
+            cell(&r.net.selected, text()),
+        ]);
+    }
+    if let Some(r) = view.raws.get(target) {
+        let dl = Style::new().fg(download().at(0.5));
+        let up = Style::new().fg(upload().at(0.5));
+        groups.push(vec![
+            Span::styled("   lan ", k),
+            text_s(format!(
+                "{} · {} · {}",
+                count(r.lan.subnets.len(), "subnet", "subnets"),
+                count(r.lan.gateways.len(), "gateway", "gateways"),
+                count(r.lan.neighbours.len(), "host", "hosts"),
+            )),
+        ]);
+        groups.push(vec![
+            Span::styled("   disk Σ ", k),
+            Span::styled(format!("↓{}", fmt_bytes(r.disk.session_read as f64)), dl),
+            Span::styled(format!(" ↑{}", fmt_bytes(r.disk.session_write as f64)), up),
+        ]);
+        groups.push(vec![
+            Span::styled("   udp ", k),
+            text_s(if r.meta.udp_helper {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }),
+        ]);
+    }
+    // top 的名字已经在表格行里;这里补的是它的速率(最不重要,排最后)
+    if let Some(t) = s.top.as_ref() {
+        groups.push(vec![
+            Span::styled("   top ", k),
+            cell(&t.name, text()),
+            Span::styled(format!(" {}", fmt_speed(t.bps)), dim()),
+        ]);
+    }
+    vec![
+        clip_groups(table_groups(cells, &overlay_cols), width),
+        fit_groups(groups, width),
+    ]
+}
+
+/// ²nodes:节点表;选中行两行浮层;溢出时右缘画 btop 式滚动条;标题带
+/// 排序模式与 `+N` 隐藏行提示
+fn draw_nodes(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bool) {
+    let focused = ui.is_focused(BOX_NODES);
+    let displayed = sorted_order(&view.order, &view.samples, ui.sort);
+    let len = displayed.len();
+    let cap = rows_capacity(area.height);
+    let sel = if focused {
+        displayed.iter().position(|t| *t == ui.sel_target)
+    } else {
+        None
+    };
+    let off = follow(ui.scroll[BOX_NODES], sel, len, cap);
+    ui.scroll[BOX_NODES] = off;
+    let shown = rows_end(off, sel, len, cap);
+    let mut rest = vec![fword('r', "order", ui.sort.label())];
+    if shown < len {
+        rest.push(vec![text_s(format!("+{}", len - shown))]);
+    }
+    let inner = box_frame(
+        f,
+        area,
+        title_line(BOX_NODES + 1, "nodes", '\0', rest, border_lan(), focused),
+        border_lan(),
+        focused,
+    );
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+    let visible = cap.max(1);
+    let bar = scrollbar_col(inner, len, visible);
+    let table_w = inner.width - u16::from(bar.is_some());
+    let cols = node_cols(table_w);
+    let width = table_w as usize;
+    let row = |y: u16| Rect {
+        x: inner.x,
+        y,
+        width: table_w,
+        height: 1,
+    };
+
+    // 末列窄到放不下 "TOP TALKER" 时退成 "TOP",再窄就不写
+    let mut header =
+        NODE_HEADERS.map(|h| Span::styled(h.to_string(), dim().add_modifier(Modifier::BOLD)));
+    if cols[6] < NODE_HEADERS[6].len() {
+        header[6] = Span::styled(
+            if cols[6] >= 3 {
+                "TOP".to_string()
+            } else {
+                String::new()
+            },
+            dim().add_modifier(Modifier::BOLD),
+        );
+    }
+    f.render_widget(
+        Paragraph::new(clip_groups(table_groups(header, &cols), width)),
+        row(inner.y),
+    );
+    let mut y = inner.y + 1;
+    let mut sel_rect = None;
+    for (i, t) in displayed.iter().enumerate().take(shown).skip(off) {
+        if Some(i) == sel {
+            sel_rect = overlay_rect(inner, y);
+            y += 2;
+        } else {
+            f.render_widget(
+                Paragraph::new(node_line(view.samples.get(t), t, &cols, width)),
+                row(y),
+            );
+            y += 1;
+        }
+        if y >= inner.bottom() {
+            break;
+        }
+    }
+    if let (Some(r), Some(si)) = (sel_rect, sel) {
+        if let Some(t) = displayed.get(si) {
+            // 左缘一列是选中锚点竖条
+            let w = r.width.saturating_sub(1) as usize;
+            draw_selected(f, r, selected_lines(view, t, &cols, w, zh));
+        }
+    }
+    if let Some(col) = bar {
+        draw_scrollbar(f, col, len, off, visible);
+    }
+}
+
+/// ³alerts:活跃告警,按节点再按规则排序;有告警时边框转 alert 色
+fn draw_alerts(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bool) {
+    let sorted = alert_rows(view);
+    let n = sorted.len();
+    let border = if n > 0 { alert_end() } else { border_disk() };
+    let focused = ui.is_focused(BOX_ALERTS);
+    let count = Span::styled(
+        format!("{n} active"),
+        if n > 0 { bold(alert_end()) } else { text() },
+    );
+    let inner = box_frame(
+        f,
+        area,
+        title_line(
+            BOX_ALERTS + 1,
+            "alerts",
+            '\0',
+            vec![vec![count]],
+            border,
+            focused,
+        ),
+        border,
+        focused,
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    if n == 0 {
+        let note = crate::pick_s(
+            zh,
+            "no active alerts — rules live in ~/.config/ltop/fleet.conf",
+            "没有活跃告警——规则写在 ~/.config/ltop/fleet.conf",
+        );
+        let l = fit(
+            vec![Span::raw(" "), cell(&note, dim())],
+            inner.width as usize,
+        );
+        f.render_widget(Paragraph::new(l), inner);
+        return;
+    }
+    let vis = inner.height as usize;
+    let off = ui.scroll[BOX_ALERTS].min(n.saturating_sub(vis));
+    ui.scroll[BOX_ALERTS] = off;
+    let bar = scrollbar_col(inner, n, vis);
+    let text_w = (inner.width - u16::from(bar.is_some())) as usize;
+    let lines: Vec<Line> = sorted
+        .iter()
+        .skip(off)
+        .take(vis)
+        .map(|(rule, t)| fit(alert_line(rule, t).spans, text_w))
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width - u16::from(bar.is_some()),
+            height: inner.height,
+        },
+    );
+    if let Some(col) = bar {
+        draw_scrollbar(f, col, n, off, vis);
+    }
+}
+
+fn alert_line(rule: &str, target: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(" ⚠ ", Style::new().fg(alert_end())),
+        Span::styled(crate::sanitize_text(rule), text()),
+        Span::styled(" — ", dim()),
+        Span::styled(crate::sanitize_text(target), Style::new().fg(accent())),
+    ])
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, ui: &UiState, zh: bool) {
+    if area.height == 0 {
+        return;
+    }
+    let cols = Layout::horizontal([Constraint::Min(0), Constraint::Length(9)]).split(area);
+    f.render_widget(Paragraph::new(Line::from(footer_spans(ui, zh))), cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("{} ", local_time_str()),
+            Style::new().fg(accent()),
+        ))),
+        cols[1],
+    );
+}
+
+/// footer:主 TUI 同款 `[键] 标签`。窄终端从右边裁,最常用的键排前面
+pub fn footer_spans(ui: &UiState, zh: bool) -> Vec<Span<'static>> {
+    let tr = |en: &str, zhs: &str| crate::pick_s(zh, en, zhs);
+    let key = |k: &str, label: &str| footer_key(k, label);
+    let mut spans: Vec<Span> = vec![Span::styled(" ", dim())];
+    if ui.paused {
+        spans.push(Span::styled(
+            format!(" ⏸ {} ", tr("paused", "已暂停")),
+            Style::new()
+                .fg(bg().unwrap_or(Color::Reset))
+                .bg(hi())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if ui.zoom.is_some() {
+        spans.extend(key("z", &tr("exit zoom", "退出放大")));
+        spans.extend(key("esc", &tr("back", "返回")));
+        spans.extend(key("↑↓", &tr("select", "选择")));
+        spans.extend(key("enter", &tr("detail", "详情")));
+    } else {
+        spans.extend(key("↑↓", &tr("select", "选择")));
+        spans.extend(key("enter", &tr("detail", "详情")));
+        spans.extend(key(
+            "s",
+            &format!("{}:{}", tr("order", "排序"), ui.sort.label()),
+        ));
+        spans.extend(key("space", &tr("pause", "暂停")));
+        spans.extend(key("Tab", ui.layout.label()));
+        spans.extend(key("q", &tr("quit", "退出")));
+        spans.extend(key("h", &tr("help", "帮助")));
+        spans.extend(key("1-3", &tr("boxes", "盒子")));
+        spans.extend(key("z", &tr("zoom", "放大")));
+        spans.extend(key("r", &tr("refresh", "刷新")));
+        spans.extend(key("←→", &tr("box", "换盒")));
+        spans.extend(key("c", &tr("copy kill", "复制 kill")));
+    }
+    spans
+}
+
+/// 帮助弹窗的键位表:(键, 说明)
+pub fn help_rows(zh: bool) -> Vec<(String, String)> {
+    let tr = |en: &str, zhs: &str| crate::pick_s(zh, en, zhs);
+    [
+        (
+            "↑/↓",
+            "select node / scroll the focused box",
+            "选择节点 / 滚动持焦的盒子",
+        ),
+        ("←/→", "move focus between boxes", "在盒子间移动焦点"),
+        (
+            "enter",
+            "node detail from its last good snapshot",
+            "节点详情(最近一次成功的快照)",
+        ),
+        (
+            "s",
+            "cycle order: cfg → rx → tx → procs → conns",
+            "排序循环:cfg → rx → tx → procs → conns",
+        ),
+        ("space", "pause / resume polling", "暂停 / 恢复轮询"),
+        ("r", "pull one round now", "立即拉一轮"),
+        (
+            "- / +",
+            "poll interval: shorter / longer",
+            "轮询间隔:调短 / 调长",
+        ),
+        (
+            "c",
+            "copy `ssh <node> 'kill <pid>'` (OSC 52)",
+            "复制 `ssh <节点> 'kill <pid>'`(OSC 52)",
+        ),
+        (
+            "Tab",
+            "layout: classic (graphs left) / wide (graphs on top)",
+            "布局:classic(走线在左)/ wide(走线在上)",
+        ),
+        (
+            "1-3",
+            "show / hide fleet / nodes / alerts",
+            "显隐 fleet / nodes / alerts",
+        ),
+        ("z", "zoom the focused box", "放大持焦的盒子"),
+        ("h / ?", "this help", "本帮助"),
+        ("esc", "close popup / leave zoom", "关闭弹窗 / 退出放大"),
+        ("q", "quit", "退出"),
+    ]
+    .iter()
+    .map(|(k, en, zhs)| (k.to_string(), tr(en, zhs)))
+    .collect()
+}
+
+/// 详情弹窗里接口列表的行数上限
+const IFACE_ROWS: usize = 8;
+
+/// 帮助弹窗的数据口径说明
+pub fn help_notes(zh: bool) -> Vec<String> {
+    [
+        (
+            "nodes and alert rules live in ~/.config/ltop/fleet.conf",
+            "节点表与告警规则写在 ~/.config/ltop/fleet.conf",
+        ),
+        (
+            "set a node up: ltop fleet setup <target>",
+            "配置节点:ltop fleet setup <目标>",
+        ),
+        (
+            "a failed row blanks its numbers and says why; enter shows its last good snapshot",
+            "失败行数字置空并说明原因;enter 看它最近一次成功的快照",
+        ),
+        (
+            "net procs = processes with network I/O in the sampling window, not the total",
+            "net procs = 采样窗内有网络 I/O 的进程数,不是进程总数",
+        ),
+        (
+            "commands are only copied — you run them; ltop never acts on a node",
+            "命令只是复制,由你执行;ltop 永不在节点上动手",
+        ),
+    ]
+    .iter()
+    .map(|(en, zhs)| crate::pick_s(zh, en, zhs))
+    .collect()
+}
+
+/// 帮助弹窗:主 TUI 帮助同款——键位表在宽度够时排两列,下面是数据口径。
+/// 返回夹到内容范围内的滚动量(内容全露时归零)
+fn draw_help(f: &mut Frame, area: Rect, ui: &UiState, zh: bool) -> u16 {
+    let tr = |en: &str, zhs: &str| crate::pick_s(zh, en, zhs);
+    let rows = help_rows(zh);
+    let kw = rows.iter().map(|(k, _)| disp_w(k)).max().unwrap_or(0);
+    let desc_w = |rs: &[(String, String)]| rs.iter().map(|(_, d)| disp_w(d)).max().unwrap_or(0);
+    let col_w = 3 + kw + 2 + desc_w(&rows) + 3;
+    let two_col = area.width >= (2 + 2 * col_w) as u16;
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" ltop fleet v{}", env!("CARGO_PKG_VERSION")),
+                bold(accent()),
+            ),
+            Span::styled(tr("  SSH multi-node aggregation", "  SSH 多机聚合"), dim()),
+        ]),
+        Line::from(Span::styled(
+            format!(
+                " {} {} · {} {}",
+                tr("theme", "主题"),
+                crate::theme::theme_name(),
+                tr("layout", "布局"),
+                ui.layout.label()
+            ),
+            dim(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(tr("keys", "键位"), bold(hi()))),
+    ];
+    let col_spans = |(k, d): &(String, String), dw: usize| -> Vec<Span<'static>> {
+        let kpad = " ".repeat(kw.saturating_sub(disp_w(k)));
+        let dpad = " ".repeat(dw.saturating_sub(disp_w(d)));
+        vec![
+            Span::styled(format!(" {k}{kpad}  "), bold(hi())),
+            Span::styled(format!("{d}{dpad}   "), text()),
+        ]
+    };
+    if two_col {
+        let half = rows.len().div_ceil(2);
+        let (left, right) = rows.split_at(half);
+        let (dw_l, dw_r) = (desc_w(left), desc_w(right));
+        for i in 0..half {
+            let mut spans = match left.get(i) {
+                Some(e) => col_spans(e, dw_l),
+                None => vec![Span::raw(" ".repeat(6 + kw + dw_l))],
+            };
+            spans.push(Span::raw("  "));
+            if let Some(e) = right.get(i) {
+                spans.extend(col_spans(e, dw_r));
+            }
+            lines.push(Line::from(spans));
+        }
+    } else {
+        let dw = desc_w(&rows);
+        for e in &rows {
+            lines.push(Line::from(col_spans(e, dw)));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr("data notes", "数据口径"),
+        bold(hi()),
+    )));
+    for n in help_notes(zh) {
+        lines.push(Line::from(Span::styled(format!(" {n}"), dim())));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        tr("press esc / h to close", "按 esc / h 关闭"),
+        dim(),
+    )));
+    popup(f, area, "help", lines, 120, ui.help_scroll)
+}
+
+/// 详情弹窗的一个分组:标题 + 若干 `标签  值` 行
+struct Group {
+    title: String,
+    rows: Vec<(String, Vec<Span<'static>>)>,
+}
+
+/// 单节点详情(纯函数,全部 sanitize):分组标题 + `标签  值` 行。节点本轮
+/// 失败但留有上次成功的快照时,照常展开并在首行说明
+pub fn detail_lines(
+    target: &str,
+    snap: Option<&Snapshot>,
+    sample: Option<&NodeSample>,
+    zh: bool,
+) -> Vec<Line<'static>> {
+    let tr = |en: &str, zhs: &str| crate::pick_s(zh, en, zhs);
+    let clean = |s: &str| crate::sanitize_text(s);
+    let failed = sample.and_then(|s| s.error.as_ref());
+    let Some(r) = snap else {
+        return match failed {
+            Some(fail) => {
+                let mut v = vec![Line::from(vec![
+                    Span::styled(" ⚠ ", Style::new().fg(alert_end())),
+                    Span::styled(clean(&fail.head), text()),
+                ])];
+                if let Some(h) = &fail.hint {
+                    v.push(Line::from(Span::styled(format!(" {}", clean(h)), dim())));
+                }
+                v
+            }
+            None => vec![Line::from(Span::styled(
+                format!(
+                    " {}",
+                    tr(
+                        "no successful round yet — waiting for the first good snapshot",
+                        "还没有成功轮次——等待第一份快照"
+                    )
+                ),
+                dim(),
+            ))],
+        };
+    };
+    let dl = download().at(0.5);
+    let up = upload().at(0.5);
+    let rate = |recv: f64, sent: f64| -> Vec<Span<'static>> {
+        vec![
+            Span::styled(format!("↓{} ", fmt_speed(recv)), Style::new().fg(dl)),
+            Span::styled(format!("↑{} ", fmt_speed(sent)), Style::new().fg(up)),
+        ]
+    };
+    let status = match failed {
+        Some(fail) => vec![
+            Span::styled("⚠ ", Style::new().fg(alert_end())),
+            Span::styled(clean(&fail.head), text()),
+        ],
+        None => vec![Span::styled("▲ up", Style::new().fg(hi()))],
+    };
+    let latency = match sample.and_then(|s| s.latency_ms) {
+        Some(ms) => text_s(format!("{ms}ms")),
+        None => Span::styled("-", dim()),
+    };
+    let node_rows: Vec<(String, Vec<Span<'static>>)> = vec![
+        (
+            tr("hostname", "主机名"),
+            vec![text_s(clean(&r.meta.hostname))],
+        ),
+        (tr("ssh target", "SSH 目标"), vec![text_s(clean(target))]),
+        (
+            tr("system", "系统"),
+            vec![text_s(clean(&format!("{} · {}", r.meta.os, r.meta.arch)))],
+        ),
+        (tr("ltop", "ltop"), vec![text_s(clean(&r.meta.version))]),
+        (
+            tr("udp helper", "udp helper"),
+            vec![text_s(if r.meta.udp_helper {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            })],
+        ),
+        (tr("latency", "延迟"), vec![latency]),
+        (tr("status", "状态"), status),
+    ];
+    // 接口:当前选中的排第一,其余按流量降序;零流量的不列(macOS 一台
+    // 机器二三十个 utun/anpi,全列会把弹窗撑爆),封顶 8 行,余量报数
+    let total_ifaces = r.net.interfaces.len();
+    let mut ifaces: Vec<_> = r.net.interfaces.iter().collect();
+    ifaces.sort_by(|a, b| {
+        (a.name == r.net.selected)
+            .cmp(&(b.name == r.net.selected))
+            .reverse()
+            .then_with(|| (b.rx_bps + b.tx_bps).total_cmp(&(a.rx_bps + a.tx_bps)))
+    });
+    ifaces.retain(|i| i.rx_bps + i.tx_bps > 0.0 || i.name == r.net.selected);
+    let idle = total_ifaces.saturating_sub(ifaces.len());
+    let more = ifaces.len().saturating_sub(IFACE_ROWS);
+    let mut iface_rows: Vec<(String, Vec<Span<'static>>)> = ifaces
+        .iter()
+        .take(IFACE_ROWS)
+        .map(|i| {
+            // 名称截到 17 列,给选中标记 ` ←` 留位
+            let mark = if i.name == r.net.selected { " ←" } else { "" };
+            (
+                format!("{}{mark}", pad(&clean(&i.name), 17)),
+                rate(i.rx_bps, i.tx_bps),
+            )
+        })
+        .collect();
+    if idle + more > 0 {
+        let mut note = Vec::new();
+        if more > 0 {
+            note.push(format!("+{more}"));
+        }
+        if idle > 0 {
+            note.push(format!("+{idle} {}", tr("idle", "个空闲接口")));
+        }
+        iface_rows.push((String::new(), vec![Span::styled(note.join(" · "), dim())]));
+    }
+    // 子网逐行一条(首行带标签);一个都没有也留一行 `-`——整组行消失
+    // 会让人分不清"没有子网"和"这项没采到"
+    let mut lan_rows: Vec<(String, Vec<Span<'static>>)> = if r.lan.subnets.is_empty() {
+        vec![(tr("subnets", "子网"), vec![Span::styled("-", dim())])]
+    } else {
+        r.lan
+            .subnets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                (
+                    if i == 0 {
+                        tr("subnets", "子网")
+                    } else {
+                        String::new()
+                    },
+                    vec![text_s(clean(s))],
+                )
+            })
+            .collect()
+    };
+    let no_mac = r
+        .lan
+        .neighbours
+        .iter()
+        .filter(|n| n.mac.as_deref().unwrap_or("").is_empty())
+        .count();
+    let mut neighbours = vec![text_s(r.lan.neighbours.len().to_string())];
+    if no_mac > 0 {
+        neighbours.push(Span::styled(format!(" ({no_mac} no mac)"), dim()));
+    }
+    let gateways = r.lan.gateways.iter().map(|g| clean(g)).collect::<Vec<_>>();
+    lan_rows.push((
+        tr("gateways", "网关"),
+        if gateways.is_empty() {
+            vec![Span::styled("-", dim())]
+        } else {
+            vec![text_s(gateways.join(", "))]
+        },
+    ));
+    lan_rows.push((tr("neighbours", "邻居"), neighbours));
+    let disk_rows: Vec<(String, Vec<Span<'static>>)> = vec![
+        (
+            tr("session Σ", "会话累计"),
+            vec![
+                Span::styled(
+                    format!("↓{} ", fmt_bytes(r.disk.session_read as f64)),
+                    Style::new().fg(dl),
+                ),
+                Span::styled(
+                    format!("↑{}", fmt_bytes(r.disk.session_write as f64)),
+                    Style::new().fg(up),
+                ),
+            ],
+        ),
+        (
+            tr("devices", "设备"),
+            vec![text_s(r.disk.devices.len().to_string())],
+        ),
+    ];
+    let mut procs: Vec<&crate::snapshot::ProcSnapshot> = r.procs.iter().collect();
+    procs.sort_by(|a, b| {
+        (b.net_bps_recv + b.net_bps_sent).total_cmp(&(a.net_bps_recv + a.net_bps_sent))
+    });
+    let top_rows: Vec<(String, Vec<Span<'static>>)> = procs
+        .iter()
+        .take(5)
+        .map(|p| {
+            (
+                pad(&clean(&p.name), 20),
+                rate(p.net_bps_recv, p.net_bps_sent),
+            )
+        })
+        .collect();
+    let groups = [
+        Group {
+            title: tr("node", "节点"),
+            rows: node_rows,
+        },
+        Group {
+            title: tr("interfaces", "接口"),
+            rows: iface_rows,
+        },
+        Group {
+            title: tr("lan", "局域网"),
+            rows: lan_rows,
+        },
+        Group {
+            title: tr("disk", "磁盘"),
+            rows: disk_rows,
+        },
+        Group {
+            title: tr("top processes", "活跃进程"),
+            rows: top_rows,
+        },
+    ];
+    let lbl_w = groups
+        .iter()
+        .flat_map(|g| g.rows.iter())
+        .map(|(l, _)| disp_w(l))
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(fail) = failed {
+        lines.push(Line::from(vec![
+            Span::styled(" ⚠ ", Style::new().fg(alert_end())),
+            Span::styled(clean(&fail.head), text()),
+            Span::styled(
+                format!(
+                    " — {}",
+                    tr("showing its last good snapshot", "显示它最近一次成功的快照")
+                ),
+                dim(),
+            ),
+        ]));
+    }
+    for g in groups {
+        if g.rows.is_empty() {
+            continue;
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" ── {} ──", g.title),
+            bold(hi()),
+        )));
+        for (label, value) in g.rows {
+            let mut spans = vec![Span::styled(format!(" {}  ", pad(&label, lbl_w)), dim())];
+            spans.extend(value);
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
+}
+
+/// 单节点详情弹窗;返回夹到内容范围内的滚动量
+fn draw_detail(
+    f: &mut Frame,
+    area: Rect,
+    view: &UiView,
+    ui: &UiState,
+    target: &str,
+    zh: bool,
+) -> u16 {
+    let lines = detail_lines(target, view.raws.get(target), view.samples.get(target), zh);
+    popup(f, area, "detail", lines, 78, ui.detail_scroll)
+}
+
+fn line_w(l: &Line) -> usize {
+    l.spans.iter().map(|s| disp_w(&s.content)).sum()
+}
+
+/// ltop 同款弹窗:居中圆角盒、hi 色边框与标题;宽度按内容(显示宽度)
+/// 精确计算,封顶 max_w,四周各留一格。内容放不下时标题带 ↓ / ↑ / ↑↓
+/// 滚动标记。返回夹到内容范围内的滚动量——调用方要写回 UI 状态,否则
+/// 一路按 ↓ 攒出来的超大滚动量得按同样多次 ↑ 才滚得回来
+fn popup(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    lines: Vec<Line<'static>>,
+    max_w: u16,
+    scroll: u16,
+) -> u16 {
+    if area.width < 8 || area.height < 3 {
+        return 0;
+    }
+    let need = (lines.iter().map(line_w).max().unwrap_or(0) as u16).saturating_add(2);
+    let w = need.min(max_w).min(area.width.saturating_sub(2));
+    let h = (lines.len() as u16)
+        .saturating_add(2)
+        .min(area.height.saturating_sub(1));
+    let pop = centered(area, w, h);
+    let max_scroll = (lines.len() as u16).saturating_sub(h.saturating_sub(2));
+    let scroll = scroll.min(max_scroll);
+    let mark = if max_scroll == 0 {
+        None
+    } else if scroll == 0 {
+        Some("↓")
+    } else if scroll >= max_scroll {
+        Some("↑")
+    } else {
+        Some("↑↓")
+    };
+    let rest = mark
+        .map(|m| vec![vec![Span::styled(m.to_string(), bold(hi()))]])
+        .unwrap_or_default();
+    f.render_widget(Clear, pop);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .style(Style::new().bg(bg().unwrap_or(Color::Reset)))
+        .border_style(Style::new().fg(hi()))
+        .title(title_line(0, title, '\0', rest, hi(), false));
+    let inner = block.inner(pop);
+    f.render_widget(block, pop);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+    scroll
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::*;
+    use crate::fleet::model;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
 
-    fn snap_with_host(host: &str, proc_name: &str) -> Snapshot {
-        let mut s = super::super::model::fixture::snap(host, 100.0, 50.0);
-        if let Some(p) = s.procs.first_mut() {
-            p.name = proc_name.to_string();
+    fn text_of(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.to_string()).collect()
+    }
+
+    /// n 个节点的视图:第 i 个节点 rx = i×10,每第 3 个(i%3==2)失败
+    fn mk_view(n: usize, alerts: usize) -> UiView {
+        let order: Vec<String> = (0..n).map(|i| format!("node{i}")).collect();
+        let mut samples = HashMap::new();
+        let mut raws = HashMap::new();
+        let mut last_ok = HashMap::new();
+        for (i, t) in order.iter().enumerate() {
+            let raw = model::fixture::snap(&format!("host-{i}"), i as f64 * 10.0, 5.0);
+            let s = if i % 3 == 2 {
+                model::failed(t, "pull timed out".into())
+            } else {
+                model::aggregate(t, &raw, 7)
+            };
+            samples.insert(t.clone(), s);
+            raws.insert(t.clone(), raw);
+            last_ok.insert(t.clone(), 1000);
         }
-        s
+        UiView {
+            samples,
+            raws,
+            last_ok,
+            alerts: (0..alerts)
+                .map(|i| {
+                    (
+                        format!("alert node-down@node{i}"),
+                        "alert node-down".to_string(),
+                    )
+                })
+                .collect(),
+            sum_hist: (0..240).map(|i| (i as f64, (i % 7) as f64)).collect(),
+            order,
+            round: 9,
+            now: 1005,
+            interval: 2,
+        }
+    }
+
+    fn draw_at(w: u16, h: u16, view: &UiView, ui: &mut UiState) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, view, ui, false)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
     }
 
     #[test]
@@ -710,275 +1723,33 @@ mod tests {
     }
 
     #[test]
-    fn header_and_footer_bilingual() {
-        assert_eq!(
-            header_text(3, 2, 7, false),
-            " fleet — 3 nodes · 2 up · round 7 "
-        );
-        assert!(header_text(3, 2, 7, true).contains("3 节点"));
-        assert!(footer_text(true, SortMode::Cfg, false).contains("退出"));
-        assert!(footer_text(false, SortMode::Cfg, false).contains("quit"));
-    }
-
-    #[test]
-    fn row_cells_sanitizes_and_shapes_error_rows() {
-        let mut s = snap_with_host("\x1b]0;evil\x07node", "\x1b[31msneaky\x1b[0m");
-        if let Some(p) = s.procs.first_mut() {
-            p.name = "\x1b[31msneaky\x1b[0m".into();
-        }
-        let n = super::super::model::aggregate("t", &s, 5);
-        let (cells, dim) = row_cells(&n, false, false);
-        assert!(!dim);
-        let joined = cells.join(" ");
-        assert!(!joined.contains('\x1b'), "控制符必须剥除: {joined:?}");
-        assert!(cells[0].contains("evilnode"));
-
-        let bad = super::super::model::failed("nas", "pull timed out".into());
-        let (cells, dim) = row_cells(&bad, false, false);
-        assert!(dim, "错误行走 dim");
-        assert_eq!(cells[1], "⚠");
-        assert_eq!(cells[6], "pull timed out", "错误话术落在 top talker 列");
-
-        let (cells, _) = row_cells(&n, true, false);
-        assert!(cells[0].starts_with("❯ "), "选中行加标记");
-    }
-
-    #[test]
-    fn detail_lines_show_snapshot_facts_sanitized() {
-        let mut s = snap_with_host("air", "chrome");
-        s.meta.os = "\x1bmacos".into();
-        let lines = detail_lines("192.168.1.2", Some(&s), false);
-        let all = lines.join("\n");
-        assert!(!all.contains('\x1b'));
-        assert!(all.contains("air"));
-        assert!(all.contains("192.168.1.2"));
-        assert!(all.contains("chrome"));
-        assert!(all.contains("subnets"));
-        assert!(all.contains("session read"));
-
-        let empty = detail_lines("nas", None, true);
-        assert!(empty[0].contains("成功轮次") || empty[0].contains("waiting"));
-    }
-
-    #[test]
-    fn help_lines_cover_keys() {
-        for zh in [true, false] {
-            let l = help_lines(zh);
-            let all = l.join("\n");
-            assert!(all.contains('q'));
-            assert!(all.contains("fleet setup"));
-            assert!(all.contains('a'), "a 键(告警列表)要写进帮助");
-        }
-    }
-
-    #[test]
-    fn alerts_lines_list_rule_and_target() {
-        let empty = alerts_lines(&[], true);
-        assert_eq!(empty.len(), 1, "空态给一行提示");
-        let alerts = vec![(
-            "alert node-down@fedora".to_string(),
-            "alert node-down".to_string(),
-        )];
-        let lines = alerts_lines(&alerts, false);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[1].contains("alert node-down"), "规则原文: {lines:?}");
-        assert!(
-            lines[1].ends_with("— fedora"),
-            "目标是键的后半段: {lines:?}"
-        );
-        // 远端可控的 target 也要过 sanitize
-        let evil = vec![("x@".to_string(), String::new())];
-        let lines = alerts_lines(&evil, false);
-        assert!(!lines[1].contains('\x1b'));
-    }
-
-    #[test]
-    fn pending_cells_show_ellipsis_and_selection() {
-        let (cells, dim) = pending_cells("nas", false);
-        assert!(dim);
-        assert_eq!(cells[0], "nas");
-        assert_eq!(cells[1], "…");
-        let (cells, _) = pending_cells("nas", true);
-        assert!(cells[0].starts_with("❯ "));
-        // target 过 sanitize(纵深防御)
-        let (cells, _) = pending_cells("\x1bhost", false);
-        assert!(!cells[0].contains('\x1b'));
-    }
-
-    #[test]
-    fn footer_carries_alerts_key() {
-        assert!(footer_text(false, SortMode::Cfg, false).contains("[a] alerts"));
-        assert!(footer_text(true, SortMode::Cfg, false).contains("[a] 告警"));
-    }
-
-    #[test]
-    fn clip_to_bounds_math() {
-        let bounds = Rect::new(0, 0, 10, 1);
-        let r = clip_to(bounds, Rect::new(8, 0, 5, 1));
-        assert_eq!(r, Rect::new(8, 0, 2, 1), "右侧裁进界内");
-        let r = clip_to(bounds, Rect::new(20, 0, 5, 1));
-        assert_eq!(r.width, 0, "完全出界 → 空 rect");
-        let r = clip_to(Rect::new(5, 0, 5, 1), Rect::new(0, 0, 3, 1));
-        assert_eq!(r.width, 0, "在界左侧之外 → 空 rect");
-        let r = clip_to(bounds, Rect::new(2, 0, 5, 1));
-        assert_eq!(r, Rect::new(2, 0, 5, 1), "界内原样保留");
-    }
-
-    /// 极小终端不许 panic(实测宽 ≤5 列必炸):裸表 + 三个弹窗
-    /// 状态全组合,宽 1..=60 × 高 1..=15 逐格扫
-    #[test]
-    fn draw_survives_tiny_terminals() {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-        let snap = super::super::model::fixture::snap("host-a", 10.0, 5.0);
-        let s = super::super::model::aggregate("a", &snap, 7);
-        let mut samples = HashMap::new();
-        samples.insert("a".to_string(), s.clone());
-        let v = UiView {
-            order: vec!["a".to_string()],
-            samples,
-            raws: HashMap::new(),
-            round: 1,
-            sum_hist: vec![(10.0, 5.0)],
-            alerts: vec![("r@a".to_string(), "r".to_string())],
-        };
-        for w in 1..=60u16 {
-            for h in 1..=15u16 {
-                for (help, popup, detail) in [
-                    (false, false, None),
-                    (true, false, None),
-                    (false, true, None),
-                    (false, false, Some("a".to_string())),
-                ] {
-                    let mut ui = UiState::new();
-                    ui.help = help;
-                    ui.alerts_popup = popup;
-                    ui.detail = detail.clone();
-                    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-                    let _ = term.draw(|f| draw(f, &v, &mut ui, false)).unwrap();
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn popup_rect_stays_inside() {
-        let area = Rect::new(0, 0, 100, 40);
-        let r = popup_rect(area, 70, 70);
-        assert!(r.x > 0 && r.width < area.width);
-        assert!(r.y > 0 && r.height < area.height);
-        assert!(r.right() <= area.right());
-    }
-
-    #[test]
-    fn spark_bars_carry_the_newest_samples() {
-        // 300 轮逐轮涨到峰值:走线只吃最后 width 个,最新样本必须在末端
-        let hist: Vec<(f64, f64)> = (0..300).map(|i| (i as f64, 0.0)).collect();
-        let bars = spark_bars(&hist, 0, 299.0, 100);
-        assert_eq!(bars.len(), 100);
-        assert_eq!(bars[99], 100, "最新样本(峰值)必须在窗口末端");
-        assert_eq!(
-            bars[0],
-            ((200.0 / 299.0) * 100.0) as u64,
-            "窗口头是第 200 轮"
-        );
-        // 终端比历史还宽:全量保留,不丢样本
-        let bars = spark_bars(&hist, 0, 299.0, 10_000);
-        assert_eq!(bars.len(), 300);
-        assert_eq!(bars[299], 100);
-        // 峰值下限:peak=0(空窗)时归一不炸
-        let bars = spark_bars(&[(0.0, 0.0)], 1, 0.0, 8);
-        assert_eq!(bars, vec![0]);
-    }
-
-    #[test]
-    fn ui_state_peaks_advance_only_on_round_change() {
+    fn peaks_advance_only_on_round_change() {
         let mut ui = UiState::new();
         ui.update_peaks(1, 100.0, 50.0);
         assert_eq!(ui.peak, (100.0, 50.0));
-        // 同轮重复调用不得继续衰减(每帧绘制不衰减,只按轮)
         ui.update_peaks(1, 100.0, 50.0);
-        assert_eq!(ui.peak, (100.0, 50.0));
+        assert_eq!(ui.peak, (100.0, 50.0), "同轮重复调用不得继续衰减");
         ui.update_peaks(2, 10.0, 5.0);
         assert!(ui.peak.0 < 100.0, "新轮次才衰减");
     }
 
     #[test]
-    fn footer_carries_sort_and_pause_state() {
-        let f = footer_text(false, SortMode::Rx, false);
-        assert!(f.contains("sort:rx") && f.contains("[p] pause"));
-        let f2 = footer_text(true, SortMode::Conns, true);
-        assert!(f2.contains("排序:conns") && f2.contains("[p] 恢复"));
-    }
-
-    #[test]
-    fn sort_mode_cycles_and_orders() {
-        let mut m = SortMode::Cfg;
-        for _ in 0..5 {
-            m = m.next();
-        }
-        assert_eq!(m, SortMode::Cfg, "五档循环回位");
-
-        let order = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let mut samples = HashMap::new();
-        for (t, rx, conns) in [("a", 10.0, 5usize), ("b", 90.0, 1), ("c", 50.0, 9)] {
-            let mut s = super::super::model::fixture::snap(t, rx, 0.0);
-            s.conns.clear();
-            for _ in 0..conns {
-                s.conns.push(ConnSnapshot {
-                    proto: "tcp".into(),
-                    local: "1".into(),
-                    remote: "2".into(),
-                    state: "ESTAB".into(),
-                    process: None,
-                    pid: None,
-                    user: "u".into(),
-                    inode: 1,
-                    bytes_recv: 0,
-                    bytes_sent: 0,
-                    bps_recv: 0.0,
-                    bps_sent: 0.0,
-                });
-            }
-            samples.insert(t.to_string(), super::super::model::aggregate(t, &s, 1));
-        }
+    fn sort_orders_descending_and_keeps_cfg_order() {
+        let view = mk_view(6, 0);
+        let rx = sorted_order(&view.order, &view.samples, SortMode::Rx);
+        assert_eq!(&rx[..4], ["node4", "node3", "node1", "node0"]);
         assert_eq!(
-            sorted_order(&order, &samples, SortMode::Cfg),
-            vec!["a", "b", "c"],
+            sorted_order(&view.order, &view.samples, SortMode::Cfg),
+            view.order,
             "cfg 模式保持声明序"
         );
-        assert_eq!(
-            sorted_order(&order, &samples, SortMode::Rx),
-            vec!["b", "c", "a"],
-            "rx 降序"
-        );
-        assert_eq!(
-            sorted_order(&order, &samples, SortMode::Conns),
-            vec!["c", "a", "b"],
-            "conns 降序"
-        );
-        // 错误样本按 0 沉底
-        samples.insert(
-            "d".to_string(),
-            super::super::model::failed("d", "x".into()),
-        );
-        let order4 = vec!["a".to_string(), "d".to_string()];
-        assert_eq!(
-            sorted_order(&order4, &samples, SortMode::Rx)[1],
-            "d",
-            "错误节点沉底"
-        );
-    }
-
-    #[test]
-    fn kill_cmd_builds_and_requires_pid() {
-        assert_eq!(
-            kill_cmd("fedora", Some(1234)).as_deref(),
-            Some("ssh fedora 'kill 1234'")
-        );
-        assert_eq!(kill_cmd("fedora", None), None, "无 pid 不给命令");
-        // target 过 sanitize(纵深防御;正常来源是用户自己的配置)
-        assert!(kill_cmd("\x1bhost", Some(1)).is_some());
+        for m in [SortMode::Tx, SortMode::Procs, SortMode::Conns] {
+            let mut v = sorted_order(&view.order, &view.samples, m);
+            v.sort();
+            let mut cfg = view.order.clone();
+            cfg.sort();
+            assert_eq!(v, cfg, "排序不丢不重");
+        }
     }
 
     #[test]
@@ -989,16 +1760,571 @@ mod tests {
         ui.move_selection(&displayed, 1);
         assert_eq!(ui.sel_target, "b");
         ui.move_selection(&displayed, 1);
-        assert_eq!(ui.sel_target, "c");
         ui.move_selection(&displayed, 1);
         assert_eq!(ui.sel_target, "a", "向下环回");
         ui.move_selection(&displayed, -1);
         assert_eq!(ui.sel_target, "c", "向上环回");
-        // 选中项不在展示序(如排序后样本缺失)回落第一个
         ui.sel_target = "zz".into();
         ui.move_selection(&displayed, 1);
         assert!(displayed.contains(&ui.sel_target));
         ui.move_selection(&[], 1);
         assert!(ui.sel_target.is_empty(), "空表清空选中");
+    }
+
+    #[test]
+    fn kill_cmd_builds_and_requires_pid() {
+        assert_eq!(
+            kill_cmd("fedora", Some(1234)).as_deref(),
+            Some("ssh fedora 'kill 1234'")
+        );
+        assert_eq!(kill_cmd("fedora", None), None, "无 pid 不给命令");
+        assert!(kill_cmd("\x1bhost", Some(1)).is_some());
+    }
+
+    #[test]
+    fn split_key_keeps_at_signs_in_the_target() {
+        assert_eq!(
+            split_key("alert node-down@user@host"),
+            ("alert node-down".to_string(), "user@host".to_string())
+        );
+        assert_eq!(split_key("norule"), ("norule".to_string(), String::new()));
+    }
+
+    #[test]
+    fn alert_rows_group_by_node_then_rule() {
+        let mut view = UiView::empty();
+        view.alerts = vec![
+            ("alert node rx > 1@b".to_string(), String::new()),
+            ("alert node-down@a".to_string(), String::new()),
+            ("alert node tx > 2@b".to_string(), String::new()),
+        ];
+        let rows = alert_rows(&view);
+        let targets: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(targets, ["a", "b", "b"], "同一节点的告警挨在一起");
+        assert!(rows[1].0 < rows[2].0, "节点内按规则排");
+    }
+
+    #[test]
+    fn interval_steps_through_the_ladder() {
+        assert_eq!(step_interval(2, 1), 5);
+        assert_eq!(step_interval(2, -1), 1);
+        assert_eq!(step_interval(1, -1), 1, "到底不环绕");
+        assert_eq!(step_interval(60, 1), 60);
+        assert_eq!(step_interval(3, 1), 5, "非档位值向上一档不跳档");
+        assert_eq!(step_interval(3, -1), 2);
+        assert_eq!(step_interval(90, 1), 90, "高于最高档再 + 保持不动");
+        assert_eq!(step_interval(90, -1), 60, "高于最高档往回落到顶档");
+    }
+
+    #[test]
+    fn boxes_toggle_focus_and_zoom() {
+        let mut ui = UiState::new();
+        ui.toggle_box(BOX_ALERTS);
+        ui.move_focus(1);
+        assert_eq!(ui.focus, BOX_FLEET, "焦点跳过隐藏的盒子");
+        ui.move_focus(-1);
+        assert_eq!(ui.focus, BOX_NODES);
+        ui.toggle_zoom();
+        assert_eq!(ui.zoom, Some(BOX_NODES));
+        assert!(ui.is_focused(BOX_NODES) && !ui.is_focused(BOX_FLEET));
+        ui.move_focus(1);
+        assert_eq!(ui.focus, BOX_NODES, "放大态焦点钉住");
+        ui.toggle_box(BOX_NODES);
+        assert_eq!(ui.zoom, None, "藏掉被放大的盒子 → 解除放大");
+        assert_eq!(ui.focus, BOX_FLEET, "焦点顺延到下一个可见盒子");
+        assert!(!ui.visible[BOX_NODES]);
+        // 最后一个可见的不许藏
+        ui.toggle_box(BOX_FLEET);
+        assert!(ui.visible[BOX_FLEET]);
+        // 藏了的盒子再按同一个数字回来(真开关,焦点不动)
+        ui.toggle_box(BOX_ALERTS);
+        ui.toggle_box(BOX_NODES);
+        assert!(ui.visible[BOX_NODES] && ui.visible[BOX_ALERTS]);
+        assert_eq!(ui.focus, BOX_FLEET, "重新显示不改焦点");
+        assert!(ui.visible.iter().all(|v| *v));
+        // 放大后再按 z 还原
+        ui.toggle_zoom();
+        ui.toggle_zoom();
+        assert_eq!(ui.zoom, None);
+    }
+
+    fn inside(inner: Rect, outer: Rect) -> bool {
+        inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.right() <= outer.right()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    }
+
+    const VIS: [[bool; BOX_COUNT]; 7] = [
+        [true, true, true],
+        [true, false, false],
+        [false, true, false],
+        [false, false, true],
+        [true, true, false],
+        [true, false, true],
+        [false, true, true],
+    ];
+
+    #[test]
+    fn place_mirrors_the_main_tui_layouts() {
+        let area = Rect::new(0, 0, 120, 40);
+        let r = place(area, &UiState::new(), 2);
+        let (fl, no, al) = (r[0].unwrap(), r[1].unwrap(), r[2].unwrap());
+        assert_eq!(fl.x, 0);
+        assert_eq!(no.x, fl.right(), "classic:走线在左,表在右");
+        assert_eq!(fl.height, area.height, "走线盒通高");
+        assert_eq!(al.bottom(), area.bottom(), "alerts 细条贴底");
+        assert_eq!(al.height, 4, "两条告警 = 边框两行 + 两行内容");
+        assert_eq!(no.bottom(), al.y, "nodes 占其余高度");
+
+        let mut wide = UiState::new();
+        wide.layout = FleetLayout::Wide;
+        let r = place(area, &wide, 0);
+        assert_eq!(r[0].unwrap().y, 0);
+        assert_eq!(r[0].unwrap().width, area.width, "wide:走线横贯");
+        assert_eq!(r[1].unwrap().y, r[0].unwrap().bottom(), "表在走线下方");
+
+        let mut one = UiState::new();
+        one.toggle_box(BOX_NODES);
+        one.toggle_box(BOX_ALERTS);
+        assert_eq!(place(area, &one, 0)[0], Some(area), "单盒独占");
+        assert_eq!(place(area, &one, 0)[1], None);
+
+        let mut z = UiState::new();
+        z.focus = BOX_FLEET;
+        z.toggle_zoom();
+        assert_eq!(place(area, &z, 3)[0], Some(area), "放大:独占主区");
+        assert_eq!(place(area, &z, 3)[1], None);
+        assert!(z.is_focused(BOX_FLEET) && !z.is_focused(BOX_NODES));
+    }
+
+    #[test]
+    fn place_never_overlaps_or_escapes_at_any_size() {
+        for w in (1..=24u16).chain([40, 60, 79, 80, 100, 121, 160]) {
+            for h in (1..=10u16).chain([14, 24, 50]) {
+                let area = Rect::new(0, 0, w, h);
+                for layout in [FleetLayout::Classic, FleetLayout::Wide] {
+                    for vis in VIS {
+                        for zoom in [false, true] {
+                            for n in [0usize, 1, 5] {
+                                let mut ui = UiState::new();
+                                ui.layout = layout;
+                                ui.visible = vis;
+                                ui.focus = (0..BOX_COUNT).find(|&i| vis[i]).unwrap();
+                                if zoom {
+                                    ui.toggle_zoom();
+                                }
+                                let shown = vis.iter().filter(|v| **v).count();
+                                let r: Vec<Rect> =
+                                    place(area, &ui, n).into_iter().flatten().collect();
+                                assert_eq!(
+                                    r.len(),
+                                    if shown == 1 || zoom { 1 } else { shown },
+                                    "{w}x{h} {vis:?} zoom={zoom}"
+                                );
+                                for (i, a) in r.iter().enumerate() {
+                                    assert!(
+                                        inside(*a, area),
+                                        "{w}x{h} {vis:?} zoom={zoom}: box {i} 越界 {a:?}"
+                                    );
+                                    for b in &r[..i] {
+                                        assert!(
+                                            !overlaps(*a, *b),
+                                            "{w}x{h} {vis:?} zoom={zoom}: {a:?} 与 {b:?} 重叠"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn follow_keeps_the_two_line_selection_on_screen() {
+        assert_eq!(follow(0, Some(3), 10, 5), 0, "已可见不动");
+        assert_eq!(follow(0, Some(4), 10, 5), 1, "选中行要两行 → 窗口下移");
+        assert_eq!(follow(1, Some(4), 10, 5), 1);
+        assert_eq!(follow(3, Some(1), 10, 5), 1, "往上越界 → 选中行贴顶");
+        assert_eq!(follow(3, None, 10, 5), 3, "未持焦保持偏移");
+        assert_eq!(follow(0, None, 4, 5), 0, "列表放得下就回到顶");
+        assert_eq!(follow(0, Some(7), 10, 2), 7, "cap ≤ 2 只放选中行");
+        // rows_end 与 follow 配套:预算 ≥ 1 行时选中行一定被画出来
+        for len in 0..12usize {
+            for cap in 1..8usize {
+                for si in 0..len {
+                    let off = follow(0, Some(si), len, cap);
+                    let end = rows_end(off, Some(si), len, cap);
+                    assert!(
+                        si >= off && si < end,
+                        "len={len} cap={cap} si={si} off={off} end={end}"
+                    );
+                }
+            }
+        }
+        assert_eq!(rows_end(0, Some(0), 5, 0), 0, "零预算什么都不画");
+    }
+
+    #[test]
+    fn footer_leads_with_the_keys_that_matter() {
+        let all = |ui: &UiState| -> String {
+            footer_spans(ui, false)
+                .iter()
+                .map(|x| x.content.to_string())
+                .collect()
+        };
+        let s = all(&UiState::new());
+        let pos = |needle: &str| s.find(needle).unwrap_or(usize::MAX);
+        assert!(pos("[↑↓] select") < pos("[enter] detail"));
+        assert!(
+            pos("[q] quit") < pos("[1-3] boxes"),
+            "窄终端从右裁,quit 排在冷门键前面"
+        );
+        assert!(s.contains("[space] pause") && s.contains("classic") && !s.contains("paused"));
+        let mut ui = UiState::new();
+        ui.paused = true;
+        assert!(all(&ui).contains("paused"));
+        ui.toggle_zoom();
+        let z = all(&ui);
+        assert!(z.contains("[z] exit zoom") && !z.contains("[Tab]"), "{z}");
+    }
+
+    #[test]
+    fn pad_pads_and_truncates_by_display_width() {
+        assert_eq!(pad("ab", 4), "ab  ");
+        assert_eq!(pad("abcdef", 3), "abc");
+        assert_eq!(pad("节点abc", 5), "节点a");
+        assert_eq!(pad("节点", 3), "节 ", "双宽字符不会溢出");
+    }
+
+    #[test]
+    fn detail_lists_busy_interfaces_first_and_counts_the_idle_ones() {
+        let mut raw = model::fixture::snap("mac", 0.0, 0.0);
+        let base = raw.net.interfaces[0].clone();
+        raw.net.interfaces.clear();
+        fn add(raw: &mut Snapshot, base: &crate::snapshot::IfaceSnapshot, name: String, rx: f64) {
+            let mut i = base.clone();
+            i.name = name;
+            i.rx_bps = rx;
+            i.tx_bps = 0.0;
+            raw.net.interfaces.push(i);
+        }
+        // 12 个空闲接口 + 3 个有流量的;选中的 en0 自己零流量
+        for i in 0..12 {
+            add(&mut raw, &base, format!("utun{i}"), 0.0);
+        }
+        for (name, rx) in [("en7", 900.0), ("en5", 300.0), ("en6", 10.0)] {
+            add(&mut raw, &base, name.into(), rx);
+        }
+        add(&mut raw, &base, "en0".into(), 0.0);
+        let text = |raw: &Snapshot| {
+            detail_lines("n", Some(raw), None, false)
+                .iter()
+                .map(text_of)
+                .collect::<Vec<_>>()
+        };
+        let l = text(&raw);
+        let joined = l.join("\n");
+        let first = l.iter().position(|l| l.contains("en0")).unwrap();
+        assert!(l[first].contains("←"), "选中的接口必列且带标记");
+        assert!(
+            l[first + 1].contains("en7") && l[first + 2].contains("en5"),
+            "其余按流量降序:\n{joined}"
+        );
+        assert!(!joined.contains("utun"), "空闲接口不列:\n{joined}");
+        assert!(joined.contains("+12 idle"), "{joined}");
+
+        // 有流量的超过上限:多出来的与空闲的分别报数
+        for i in 0..10 {
+            add(&mut raw, &base, format!("veth{i}"), 100.0 - i as f64);
+        }
+        let joined = text(&raw).join("\n");
+        assert!(joined.contains("+6 · +12 idle"), "{joined}");
+        assert!(!joined.contains("veth7"), "第 8 行之后的不列:\n{joined}");
+    }
+
+    #[test]
+    fn cut_and_fit_keep_whole_spans_then_ellipsize() {
+        assert_eq!(cut("节点abc", 5), "节点a");
+        assert_eq!(cut("节点", 3), "节", "双宽字符不会溢出");
+        assert_eq!(pad("节点", 3), "节 ", "补齐只补到列宽");
+        // 全放得下:原样
+        let l = fit(vec![Span::raw("abc"), Span::raw("de")], 5);
+        assert_eq!(text_of(&l), "abcde");
+        // 第一个放不下的 span 截到余宽 + 省略号,其后的丢弃
+        let l = fit(
+            vec![Span::raw("abc"), Span::raw("defgh"), Span::raw("zzz")],
+            7,
+        );
+        assert_eq!(text_of(&l), "abcdef…", "3 + 余 4 列 = 3 字 + 省略号");
+        // 余宽不足 2 列(1 列内容 + 1 列省略号):直接丢
+        let l = fit(vec![Span::raw("abcde"), Span::raw("zz")], 6);
+        assert_eq!(text_of(&l), "abcde");
+        assert_eq!(text_of(&fit(vec![Span::raw("abc")], 0)), "");
+    }
+
+    #[test]
+    fn clip_groups_keep_columns_whole() {
+        let g = vec![
+            vec![Span::raw("node")],
+            vec![Span::raw(" "), Span::raw("rx")],
+            vec![Span::raw(" "), Span::raw("tx")],
+            vec![Span::raw(" "), Span::raw("net procs")],
+        ];
+        assert_eq!(text_of(&clip_groups(g.clone(), 40)), "node rx tx net procs");
+        // 末列放不下:整列丢,不出半截 "net"
+        assert_eq!(text_of(&clip_groups(g.clone(), 12)), "node rx tx");
+        assert_eq!(text_of(&clip_groups(g.clone(), 9)), "node rx");
+        // 第一列自己就放不下:硬切,不留空行
+        assert_eq!(text_of(&clip_groups(g, 2)), "no");
+        assert_eq!(text_of(&clip_groups(Vec::new(), 9)), "");
+    }
+
+    #[test]
+    fn fit_groups_drop_a_fact_whole() {
+        // 标签 + 值是一组:整组放得下才留,不留孤儿片段
+        let g = vec![
+            vec![Span::raw("a")],
+            vec![Span::raw("bbbb"), Span::raw("cc")],
+            vec![Span::raw("dd")],
+        ];
+        assert_eq!(text_of(&fit_groups(g.clone(), 20)), "abbbbccdd");
+        assert_eq!(text_of(&fit_groups(g.clone(), 7)), "abbbbcc");
+        assert_eq!(
+            text_of(&fit_groups(g.clone(), 6)),
+            "a",
+            "第二组放不下 → 整组丢,后面的也不留"
+        );
+        // 第一组放不下:截断 + 省略号,行不空
+        let g = vec![vec![Span::raw("abcdef")], vec![Span::raw("z")]];
+        assert_eq!(text_of(&fit_groups(g, 4)), "abc…");
+        assert_eq!(text_of(&fit_groups(Vec::new(), 9)), "");
+    }
+
+    #[test]
+    fn node_cols_give_the_slack_to_name_then_top_talker() {
+        // 97 列:数字列 40 + 间隔 6,余 51 → 名称封顶 18,其余全归 TOP TALKER
+        assert_eq!(node_cols(97), [18, 10, 10, 9, 6, 5, 33]);
+        assert_eq!(node_cols(200), [18, 10, 10, 9, 6, 5, 136]);
+        // 余量刚好够名称保底 + 末列保底
+        assert_eq!(node_cols(76), [12, 10, 10, 9, 6, 5, 18]);
+        // 余量再宽一点:名称一路吃到封顶
+        assert_eq!(node_cols(80), [16, 10, 10, 9, 6, 5, 18]);
+        assert_eq!(node_cols(82), [18, 10, 10, 9, 6, 5, 18]);
+        assert_eq!(node_cols(86), [18, 10, 10, 9, 6, 5, 22]);
+        // 更窄:名称保底,末列按余量收缩
+        assert_eq!(node_cols(70), [12, 10, 10, 9, 6, 5, 12]);
+        assert_eq!(node_cols(58), [12, 10, 10, 9, 6, 5, 0]);
+        assert_eq!(node_cols(40), [NAME_MIN, 10, 10, 9, 6, 5, 0]);
+        // 名称 + 数字列放得下时总宽守恒(再窄由 clip_groups 整列丢)
+        for w in [58u16, 70, 76, 80, 97, 140, 200] {
+            let c = node_cols(w);
+            assert_eq!(c.iter().sum::<usize>() + 6, usize::from(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn node_lines_are_sanitized_and_failed_rows_carry_the_hint() {
+        let mut raw = model::fixture::snap("\x1b]0;evil\x07host", 100.0, 50.0);
+        if let Some(p) = raw.procs.first_mut() {
+            p.name = "\x1b[31msneaky\x1b[0m".into();
+        }
+        let ok = model::aggregate("\x1bhost", &raw, 5);
+        let cols = node_cols(120);
+        let t = text_of(&node_line(Some(&ok), "\x1bhost", &cols, 120));
+        assert!(!t.contains('\x1b'), "控制符必须剥除: {t:?}");
+        assert!(t.contains("sneaky"));
+
+        // 失败行:整行给原因 + 可操作提示(不再挤在末列里被截断)
+        let bad = model::failed_parts(
+            "nas",
+            model::fail_parts(false, model::FailKind::NeedKey, "nas", ""),
+        );
+        let t = text_of(&node_line(Some(&bad), "nas", &node_cols(120), 120));
+        assert!(t.contains("⚠ no SSH key configured"), "{t}");
+        assert!(t.contains("`ltop fleet setup nas`"), "{t}");
+        // 窄盒:提示放不下 → 截到余宽 + 省略号
+        let t = text_of(&node_line(Some(&bad), "nas", &node_cols(56), 56));
+        assert!(t.ends_with('…') && !t.contains("fleet setup"), "{t}");
+        // 更窄:连省略号都放不下 → 提示整段丢弃,原因完整
+        let t = text_of(&node_line(Some(&bad), "nas", &node_cols(36), 36));
+        assert_eq!(
+            t,
+            format!("{}⚠ no SSH key configured", pad("nas", NAME_MIN))
+        );
+
+        // 首轮未回:名称 + …
+        let t = text_of(&node_line(None, "nas", &node_cols(80), 80));
+        assert!(t.starts_with("nas") && t.contains('…'), "{t}");
+    }
+
+    #[test]
+    fn selected_lines_keep_the_row_and_explain_failures() {
+        let view = mk_view(3, 0);
+        let l = selected_lines(&view, "node2", &node_cols(96), 96, false);
+        assert_eq!(l.len(), 2);
+        let t = text_of(&l[0]);
+        assert!(t.contains("node2") && t.contains("pull timed out"), "{t}");
+        let t = text_of(&l[1]);
+        assert!(t.contains("last ok 5s ago"), "{t}");
+
+        // 第一行仍是表格行本身:选中哪台,哪台的数字就还在各自的表头下
+        let cols = node_cols(96);
+        let l = selected_lines(&view, "node1", &cols, 96, false);
+        let row = text_of(&node_line(view.samples.get("node1"), "node1", &cols, 96));
+        let over = text_of(&l[0]);
+        assert_eq!(over.trim_end(), row.trim_end(), "同一份数据,同列对齐");
+        assert!(!over.contains('…'), "{over:?}");
+        // 宽盒:表里放不下的事实全在
+        let l = selected_lines(&view, "node1", &node_cols(200), 200, false);
+        let all = format!("{}\n{}", text_of(&l[0]), text_of(&l[1]));
+        for needle in [
+            "node1",
+            "(host-1)",
+            "ltop 0.2.13",
+            "iface",
+            "lan 0 subnets",
+            "disk Σ",
+            "udp off",
+        ] {
+            assert!(all.contains(needle), "缺 {needle}:\n{all}");
+        }
+        assert!(!all.contains('…') && !all.contains('\x1b'), "{all:?}");
+        // 窄盒:放不下的整段丢弃,行宽不越界
+        let l = selected_lines(&view, "node1", &node_cols(60), 60, false);
+        let t = text_of(&l[1]);
+        assert_eq!(
+            t, "(host-1)  linux · aarch64 · ltop 0.2.13   iface en0",
+            "放不下的组整组丢"
+        );
+        assert_eq!(selected_lines(&view, "ghost", &cols, 96, false).len(), 2);
+    }
+
+    #[test]
+    fn detail_lines_group_facts_sanitized() {
+        let mut view = mk_view(3, 0);
+        if let Some(r) = view.raws.get_mut("node1") {
+            r.meta.os = "\x1bmacos".into();
+        }
+        let l = detail_lines(
+            "node1",
+            view.raws.get("node1"),
+            view.samples.get("node1"),
+            false,
+        );
+        let all = l.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(!all.contains('\x1b'));
+        for needle in [
+            "node1",
+            "host-1",
+            "macos",
+            "subnets",
+            "gateways",
+            "session",
+            "top processes",
+            "udp helper",
+        ] {
+            assert!(all.contains(needle), "缺 {needle}:\n{all}");
+        }
+        // 本轮失败但留有上次成功的快照:首行说明
+        let l = detail_lines(
+            "node2",
+            view.raws.get("node2"),
+            view.samples.get("node2"),
+            false,
+        );
+        assert!(
+            text_of(&l[0]).contains("last good snapshot"),
+            "{:?}",
+            text_of(&l[0])
+        );
+        assert!(text_of(&l[0]).contains("pull timed out"));
+        // 从未成功过
+        assert_eq!(detail_lines("x", None, None, false).len(), 1);
+        assert_eq!(
+            detail_lines("x", None, Some(&model::failed("x", "boom".into())), false).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn help_lists_the_ltop_key_habits() {
+        for zh in [true, false] {
+            let keys: Vec<String> = help_rows(zh).into_iter().map(|(k, _)| k).collect();
+            for k in ["Tab", "1-3", "z", "space", "h / ?", "q", "esc", "- / +"] {
+                assert!(keys.iter().any(|x| x == k), "{k} 缺失");
+            }
+            assert_eq!(help_notes(zh).len(), 5);
+        }
+    }
+
+    #[test]
+    fn classic_frame_has_the_three_boxes() {
+        let view = mk_view(4, 2);
+        let mut ui = UiState::new();
+        let rows = draw_at(120, 30, &view, &mut ui);
+        let joined = rows.join("\n");
+        assert!(joined.contains("fleet"), "¹fleet 盒标题");
+        assert!(
+            joined.contains("nodes") && joined.contains("alerts"),
+            "²³ 盒标题"
+        );
+        assert!(joined.contains("NET PROCS"), "表头:\n{joined}");
+        assert!(joined.contains("alert node-down — node0"), "告警行");
+        assert!(joined.contains("2 active"));
+        assert!(
+            joined.contains("[q] quit") && joined.contains("classic"),
+            "footer"
+        );
+        assert!(joined.contains('╭') && joined.contains('╯'), "圆角盒框");
+        assert!(rows.last().unwrap().contains(':'), "右下角时钟");
+        assert_eq!(ui.sel_target, "node0", "首帧取展示序第一个");
+
+        // 表放不下 → 标题带 +N 隐藏行提示
+        let long = mk_view(40, 0);
+        let rows = draw_at(120, 14, &long, &mut ui);
+        assert!(
+            rows.iter().any(|r| r.contains('+')),
+            "+N 提示:\n{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn draw_survives_tiny_terminals() {
+        let view = mk_view(7, 3);
+        for w in (1..=14u16).chain([20, 40, 79, 120]) {
+            for h in (1..=6u16).chain([9, 15, 30]) {
+                for vis in VIS {
+                    for (layout, popup) in [
+                        (FleetLayout::Classic, 0),
+                        (FleetLayout::Wide, 1),
+                        (FleetLayout::Classic, 2),
+                        (FleetLayout::Wide, 3),
+                        (FleetLayout::Wide, 2),
+                    ] {
+                        let mut ui = UiState::new();
+                        ui.layout = layout;
+                        ui.visible = vis;
+                        ui.focus = (0..BOX_COUNT).find(|&i| vis[i]).unwrap();
+                        match popup {
+                            1 => ui.help = true,
+                            2 => ui.detail = Some("node1".into()),
+                            3 => ui.toggle_zoom(),
+                            _ => {}
+                        }
+                        let rows = draw_at(w, h, &view, &mut ui);
+                        assert_eq!(rows.len(), h as usize);
+                        assert!(view.order.contains(&ui.sel_target), "选中必须留在表里");
+                    }
+                }
+            }
+        }
     }
 }

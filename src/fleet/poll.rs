@@ -15,19 +15,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::model::{aggregate, classify, fail_text, failed, FailKind, NodeSample};
+use super::model::{aggregate, classify, fail_parts, failed_parts, FailKind, NodeFail, NodeSample};
 use crate::snapshot::Snapshot;
 
-/// 一轮拉取的结果:成功是 JSON 文本,失败是分类 + 已本地化的一行话
+/// 一轮拉取的结果:成功是 JSON 文本,失败是分类 + 已本地化的话术
 pub enum Fetch {
     Ok {
         text: String,
     },
-    /// kind 供批次② UI 上色/图标(当前消费者只用 msg)
+    /// 分类短语 + 可操作提示(已本地化、已 sanitize、已截断);类别已揉进话术
     Fail {
-        #[allow(dead_code)]
-        kind: FailKind,
-        msg: String,
+        fail: NodeFail,
     },
 }
 
@@ -58,16 +56,16 @@ pub fn pull(
                     raw: Some(snap),
                 },
                 Err(e) => NodeRound {
-                    sample: failed(
+                    sample: failed_parts(
                         target,
-                        fail_text(zh, FailKind::BadSnapshot, target, &e.to_string()),
+                        fail_parts(zh, FailKind::BadSnapshot, target, &e.to_string()),
                     ),
                     raw: None,
                 },
             }
         }
-        Fetch::Fail { msg, .. } => NodeRound {
-            sample: failed(target, msg),
+        Fetch::Fail { fail } => NodeRound {
+            sample: failed_parts(target, fail),
             raw: None,
         },
     }
@@ -111,6 +109,18 @@ pub fn control_path(target: &str) -> String {
     base.join(format!("ltop-fleet-{h:x}")).display().to_string()
 }
 
+/// 子进程装配:stdin 接 /dev/null,stdout/stderr 走管道。stdin 这一条是
+/// 硬规矩——不接的话 ssh 为了转发远端 stdin 会去读终端,与 TUI 抢同一个
+/// tty 的输入:轮询在飞时的按键被它吃掉(实测连按四次方向键只生效一次)
+fn piped_command(bin: &str, args: &[String]) -> Command {
+    let mut c = Command::new(bin);
+    c.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+
 /// 真正跑一轮 ssh:spawn → 并发读管道 → 带截止时间的等待,超时或
 /// stop 置位即 kill
 fn run_ssh(
@@ -121,17 +131,12 @@ fn run_ssh(
     stop: Option<&AtomicBool>,
 ) -> Fetch {
     let args = ssh_args(target, cmd, master, &control_path(target));
-    let child = Command::new("ssh")
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let child = piped_command("ssh", &args).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
             return Fetch::Fail {
-                kind: FailKind::Other,
-                msg: fail_text(
+                fail: fail_parts(
                     crate::cli_lang_zh(),
                     FailKind::Other,
                     target,
@@ -146,8 +151,7 @@ fn run_ssh(
     let zh = crate::cli_lang_zh();
     if timed_out {
         return Fetch::Fail {
-            kind: FailKind::Timeout,
-            msg: fail_text(
+            fail: fail_parts(
                 zh,
                 FailKind::Timeout,
                 target,
@@ -165,13 +169,11 @@ fn run_ssh(
             let kind = classify(&stderr, st.code());
             let first = stderr.lines().next().unwrap_or("");
             Fetch::Fail {
-                kind,
-                msg: fail_text(zh, kind, target, first),
+                fail: fail_parts(zh, kind, target, first),
             }
         }
         None => Fetch::Fail {
-            kind: FailKind::Other,
-            msg: fail_text(zh, FailKind::Other, target, "ssh wait failed"),
+            fail: fail_parts(zh, FailKind::Other, target, "ssh wait failed"),
         },
     }
 }
@@ -241,6 +243,18 @@ pub fn pull_raw(target: &str, cmd: &str, timeout: Duration, master: bool) -> Fet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn spawned_children_never_inherit_stdin() {
+        // 同一套装配(只换程序):子进程的 stdin 必须是 /dev/null——继承终端
+        // 的话 ssh 会转发远端 stdin,把 TUI 的按键吃掉
+        let out = piped_command("sh", &["-c".into(), "readlink /proc/self/fd/0".into()])
+            .output()
+            .unwrap();
+        let fd0 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(fd0, "/dev/null", "子进程 stdin 被接到了别处");
+    }
 
     #[test]
     fn ssh_args_shape() {

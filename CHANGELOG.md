@@ -13,13 +13,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   rx/tx (non-lo), connection counts, the processes with network I/O in
   the sampling window (the `net procs` column) and the top talker per
   node.
-- **Dedicated TUI** (own event loop, self-contained `fleet/ui.rs`): Σ
-  rx/tx sparklines with damped peaks, node table with sort cycling
-  (`s`: config/rx/tx/procs/conns, selection anchored to the node),
-  pause/resume (`p`), pull-now (`r`), per-node detail popup (`enter`,
-  rebuilt live from the last good snapshot), bilingual help (`h`),
-  OSC 52 copy of `ssh <node> 'kill <pid>'` (`c` — copy-only, ltop never
-  executes anything on nodes beyond the read-only snapshot command).
+- **Dedicated TUI in the main monitor's visual language**: three btop-style
+  boxes — ¹fleet (Σ rx/tx braille graphs with damped peaks and a per-node
+  status strip), ²nodes (the node table; the selected row keeps its numbers
+  and gains a detail line) and ³alerts (active alerts, red-bordered while
+  any is active) — with two layouts (`Tab`: classic / wide), `1/2/3` to
+  show or hide boxes, `←/→` to move the focus between boxes, `z` to zoom,
+  sort cycling (`s`: config/rx/tx/procs/conns, selection anchored to the
+  node), pause/resume (`space`), pull-now (`r`), a stepped poll interval
+  (`-` / `+`), a per-node detail popup (`enter`, rebuilt live from the last
+  good snapshot), bilingual help (`h`), and OSC 52 copy of
+  `ssh <node> 'kill <pid>'` (`c` — copy-only, ltop never executes anything
+  on nodes beyond the read-only snapshot command). The TUI reuses the theme
+  saved by the main view; `--theme <file>` overrides it for one session.
   `--once` and non-tty stdout keep a one-line-per-round CLI output (the
   future headless daemon shape).
 - **`ltop fleet setup <target>` key doctor**: finds a local pubkey, hands
@@ -38,8 +44,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   resolved notifications, and a rolling 20-per-hour cap. Delivery is a
   zero-dependency shell-out
   (`notify-send` / macOS `osascript`); a missing notifier never blocks
-  polling. Active alerts show as `⚠ N` in the TUI header, as an `a`-key
-  popup listing rule and node, and one line per alert in non-tty output.
+  polling. Active alerts show as `⚠ N` in the ¹fleet title, as one
+  rule-and-node line each in the ³alerts box, and one line per alert in
+  non-tty output.
   `alert new-device` notifications name the devices they saw.
 - **`ltop fleet setup <target> --cmd <remote>`**: the key doctor accepts
   the same remote-command override as polling, for nodes off the default
@@ -58,14 +65,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - ssh stderr is classified into actionable bilingual hints (missing key →
   setup, host key, key permissions, resolve, unreachable, remote command
   missing/old node, bad snapshot, timeout); details are sanitized and
-  truncated before display.
+  truncated before display. A failed row shows the reason and, when it
+  fits, the next step; selecting it adds the raw detail and when the node
+  last answered, and the CLI prints the full line.
 
 ### Fixed
 
-- **Σ sparklines show the newest samples.** ratatui's Sparkline renders
-  only the first `width` data points; feeding the full 240-round history
-  dropped the newest rounds off the right edge (at 120 columns that was
-  ~12 minutes of missing history). The sparklines now draw a tail window.
+- **The fleet TUI no longer eats keypresses.** The per-node ssh children
+  inherited the TUI's stdin and forwarded it to the remote side, so while
+  a round was in flight keypresses were swallowed by ssh instead of
+  reaching the TUI (measured: four arrow presses, one effect — and rounds
+  are in flight most of the time). Children now get `/dev/null` as stdin.
+- **The selected node keeps its numbers.** The selection overlay replaced
+  the row with other facts, hiding the selected node's rx/tx/procs/conns/
+  top talker — exactly the row you selected. The overlay now draws the row
+  itself and puts the extra facts on a second line.
+- **Popups scroll instead of running off the screen.** The detail popup
+  listed every interface (25+ on a Mac, most of them idle) and overflowed
+  the terminal; interfaces are now sorted by traffic with idle ones folded
+  into a count, and both popups scroll with a ↓/↑ marker and clamp their
+  scroll position to the content.
+- **Narrow terminals stay readable.** Table columns are kept whole (no
+  half-cut headers; the last column shrinks first) and free text is cut
+  with an ellipsis instead of running into the border mid-word.
 - **`q` no longer waits for the in-flight round.** The stop flag rides
   into the ssh wait loop and kills the child immediately; an interrupted
   round is discarded instead of applied (its error samples would have

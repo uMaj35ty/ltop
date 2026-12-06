@@ -47,29 +47,50 @@ ssh session has no PATH additions, so give the full path there
 ## Run it
 
 On a terminal, `ltop fleet` opens its own TUI (independent of the six-box
-local monitor):
+local monitor) built from the same visual vocabulary: rounded boxes with
+`┐…┌` title pieces, braille graphs, a two-line selection overlay and the
+same `[key] label` footer. Three boxes:
 
-- **↑/↓** select a node (selection follows the node through re-sorts)
-- **enter** node detail — per-interface rates with the selected interface
-  marked, LAN/disk/conns counts, top-5 processes by network activity,
-  rebuilt live from the node's last good snapshot
+- **¹fleet** — Σ rx / Σ tx braille graphs for the whole fleet with damped
+  peaks (instant rise, slow decay, so one burst does not flatten the
+  history) and a status strip, one `▲` (up) / `▼` (failed) / `…` (first
+  round pending) per node
+- **²nodes** — the node table. The selected row keeps its own numbers
+  under their headers and gains a second line with what the table cannot
+  hold (hostname, OS, ltop version, interface, LAN/disk counts)
+- **³alerts** — the active alerts, one rule-and-node line each; the box
+  turns alert-red while any is active
+
+Two layouts, switched with **Tab**: *classic* (graphs left, table right)
+and *wide* (graphs across the top). Box keys follow the main TUI's
+habits: **1/2/3** show or hide a box, **←/→** move the focus between
+boxes, **z** zoom the focused box.
+
+- **↑/↓** select a node (selection follows the node through re-sorts);
+  with ³alerts focused they scroll the alert list
+- **enter** node detail — per-interface rates (busiest first, idle
+  interfaces folded into a count), LAN/disk numbers and the top-5
+  processes by network activity, rebuilt live from the node's last good
+  snapshot
 - **s** cycle sort: config order → rx → tx → procs → conns (descending,
   failed nodes sink)
-- **p** pause / resume background polling
-- **r** pull one round now
+- **space** pause / resume background polling, **r** pull one round now
+- **- / +** poll interval: shorter / longer (stepped 1 s … 60 s)
 - **c** copy `ssh <node> 'kill <pid>'` for the selected node's most active
   process to the clipboard (OSC 52) — ltop only *copies* the command, your
   terminal executes it
-- **a** list the active alerts (rule and node per line)
-- **h** help, **esc** close popups, **q** quit
+- **h** / **?** help, **esc** close popups / leave zoom, **q** quit
 
-Above the table, `Σ rx` / `Σ tx` sparklines show the fleet total with
-damped peaks (instant rise, slow decay) so one burst does not flatten the
-history. Nodes appear in the table from the first frame (`…` until their
-first round lands). A failed row blanks the numbers and explains itself
-in place ("no SSH key configured — run `ltop fleet setup …`"); the
-detail popup (**enter**) still rebuilds from the node's last good
-snapshot, so one dead node never blanks the view.
+Nodes appear in the table from the first frame (`…` until their first
+round lands). A failed row blanks its numbers and explains itself in
+place — the reason plus the next step ("no SSH key configured — run
+`ltop fleet setup nas`"); selecting it adds the raw detail and how long
+ago the node last answered. The detail popup (**enter**) still rebuilds
+from the node's last good snapshot, so one dead node never blanks the
+view.
+
+The TUI starts in the theme saved by the main ltop view; `--theme <file>`
+loads another one for the session.
 
 Non-interactive runs (`--once`, or stdout not a terminal) print one table
 per round instead — the same output a headless deployment (cron/systemd
@@ -85,6 +106,13 @@ air      4.5KiB  8.9KiB          4    53  2075  ZCode Helper (2.1KiB/s)
 `net procs` counts the processes that had network I/O in this round's
 sampling window (the ledger ltop tracks per-process accounting with) —
 not the node's total process count.
+
+A round finishes when every node has answered or timed out, so one slow
+node holds the whole round: the graph then advances at that node's pace
+rather than at `interval`. ssh's connect timeout does not bound name
+resolution — a retired machine whose mDNS name no longer resolves can
+cost ~10 s per round until its name fails. Keep `--timeout` close to
+what you need and drop nodes you retired.
 
 ## Alerts
 
@@ -111,8 +139,8 @@ down node cannot crowd new alerts out of the budget; while a node is
 unreachable its snapshot rules freeze (no stale-data refires or clears).
 `alert new-device` is deliberately instant (first sight seeds the
 baseline, so your existing LAN never alarms) and its notification names
-the device. The TUI header shows `⚠ N` while alerts are active, the `a`
-popup lists them, and non-tty runs print `⚠ …`/`✓ resolved …` lines. See
+the device. The ¹fleet title shows `⚠ N` while alerts are active, the
+³alerts box lists them, and non-tty runs print `⚠ …`/`✓ resolved …` lines. See
 [Security → Fleet](security.md#fleet-ssh-aggregation-030-beta) for why
 notifications never carry raw remote stderr.
 
@@ -126,6 +154,7 @@ notifications never carry raw remote stderr.
 | `--once` | one round, non-interactive, exit |
 | `--interval <S>` | seconds between rounds (default 5, min 1) |
 | `--timeout <S>` | per-node pull timeout (default 15) |
+| `--theme <FILE>` | theme file for the TUI (default: the theme saved by the main ltop view) |
 | `setup <TARGET> [--cmd <COMMAND>]` | key doctor: install, verify, print hardening line; `--cmd` overrides the remote command used to verify (macOS full paths) |
 
 Security boundaries — key-only pulls, no credential storage, the

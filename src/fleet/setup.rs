@@ -171,7 +171,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let fetch = pull_raw(&target, &cmd, SETUP_TIMEOUT, master);
     let text = match fetch {
         Fetch::Ok { text } => text,
-        Fetch::Fail { msg, .. } => bail!("{}", msg),
+        Fetch::Fail { fail } => bail!("{}", fail.text()),
     };
     let snap: crate::snapshot::Snapshot = match serde_json::from_str(&text) {
         Ok(s) => s,

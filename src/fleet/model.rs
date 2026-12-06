@@ -19,8 +19,8 @@ pub struct NodeSample {
     pub top: Option<TopProc>,
     /// 本轮拉取耗时(管理机侧口径,含 ssh 握手)
     pub latency_ms: Option<u64>,
-    /// 拉取/解析失败的一行话(已本地化、已 sanitize;该节点本轮缺席)
-    pub error: Option<String>,
+    /// 拉取/解析失败(分类短语 + 可操作提示;该节点本轮缺席)
+    pub error: Option<NodeFail>,
 }
 
 /// 最活跃进程(name/bps 已 sanitize 由渲染侧把关;pid 给控制命令拼装)
@@ -91,10 +91,29 @@ pub fn classify(stderr: &str, exit: Option<i32>) -> FailKind {
     FailKind::Other
 }
 
-/// 分类 → 一句可操作的本地化提示。`detail` 是原始 stderr 首行;这里
+/// 拉取/解析失败:`head` 是分类短语(表格一列放得下),`hint` 是可操作的
+/// 下一步或远端首行 detail(选中行浮层第二行、CLI 整行展示)。两者都已
+/// 本地化、已 sanitize
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeFail {
+    pub head: String,
+    pub hint: Option<String>,
+}
+
+impl NodeFail {
+    /// 整行话术(CLI 表、setup 报错、通知用)
+    pub fn text(&self) -> String {
+        match &self.hint {
+            Some(h) => format!("{} — {}", self.head, h),
+            None => self.head.clone(),
+        }
+    }
+}
+
+/// 分类 → 分类短语 + 可操作提示。`detail` 是原始 stderr 首行;这里
 /// 统一 sanitize(剥控制符)+ 截断,纵深防御不依赖调用方,让懂行的
 /// 用户看得到根因又不给控制符留通道。
-pub fn fail_text(zh: bool, kind: FailKind, target: &str, detail: &str) -> String {
+pub fn fail_parts(zh: bool, kind: FailKind, target: &str, detail: &str) -> NodeFail {
     let detail = truncate(&crate::sanitize_text(detail), 80);
     let head = match kind {
         FailKind::NeedKey => crate::pick_s(zh, "no SSH key configured", "未配置 SSH 密钥"),
@@ -108,39 +127,69 @@ pub fn fail_text(zh: bool, kind: FailKind, target: &str, detail: &str) -> String
         ),
         FailKind::Resolve => crate::pick_s(zh, "cannot resolve hostname", "主机名解析失败"),
         FailKind::Unreachable => crate::pick_s(zh, "network unreachable", "网络不可达"),
-        FailKind::RemoteCmd => crate::pick_s(
-            zh,
-            "remote ltop missing/too old (need >= 0.2.3; try --cmd with full path)",
-            "节点 ltop 缺失或过旧(需 >= 0.2.3;试试 --cmd 给全路径)",
-        ),
+        FailKind::RemoteCmd => {
+            crate::pick_s(zh, "remote ltop missing/too old", "节点 ltop 缺失或过旧")
+        }
         FailKind::BadSnapshot => {
             crate::pick_s(zh, "not a schema-v1 snapshot", "不是 schema v1 快照")
         }
         FailKind::Timeout => crate::pick_s(zh, "pull timed out", "拉取超时"),
         FailKind::Other => crate::pick_s(zh, "pull failed", "拉取失败"),
     };
-    match kind {
-        FailKind::NeedKey => format!(
-            "{head} — {} `ltop fleet setup {target}` {}",
+    let hint = match kind {
+        FailKind::NeedKey => Some(format!(
+            "{} `ltop fleet setup {target}` {}",
             crate::pick_s(zh, "run", "运行"),
             crate::pick_s(zh, "to install a key", "配置公钥"),
-        ),
-        FailKind::HostKey => format!(
-            "{head} — {} `ssh {target}` {}",
+        )),
+        FailKind::HostKey => Some(format!(
+            "{} `ssh {target}` {}",
             crate::pick_s(zh, "connect once manually with", "先手动跑一次"),
             crate::pick_s(zh, "and confirm the fingerprint", "确认指纹"),
-        ),
-        FailKind::KeyPerms => format!(
-            "{head} — {}",
-            crate::pick_s(zh, "chmod 600 the private key", "对私钥 chmod 600"),
-        ),
-        _ if detail.is_empty() => head,
-        _ => format!("{head}: {detail}"),
-    }
+        )),
+        FailKind::KeyPerms => Some(crate::pick_s(
+            zh,
+            "chmod 600 the private key",
+            "对私钥 chmod 600",
+        )),
+        FailKind::RemoteCmd => Some(if detail.is_empty() {
+            crate::pick_s(
+                zh,
+                "need >= 0.2.3; use --cmd with a full path",
+                "需 >= 0.2.3;用 --cmd 给全路径",
+            )
+        } else {
+            crate::pick_s(
+                zh,
+                &format!("need >= 0.2.3; use --cmd with a full path ({detail})"),
+                &format!("需 >= 0.2.3;用 --cmd 给全路径({detail})"),
+            )
+        }),
+        _ if detail.is_empty() => None,
+        _ => Some(detail),
+    };
+    NodeFail { head, hint }
 }
 
-/// 失败样本(该节点本轮缺席)
+/// 分类 → 一句可操作的本地化提示(`fail_parts` 的整行形态)
+pub fn fail_text(zh: bool, kind: FailKind, target: &str, detail: &str) -> String {
+    fail_parts(zh, kind, target, detail).text()
+}
+
+/// 失败样本(只有分类短语、没有提示——测试与简单路径用)
+#[cfg(test)]
 pub fn failed(target: &str, error: String) -> NodeSample {
+    failed_parts(
+        target,
+        NodeFail {
+            head: error,
+            hint: None,
+        },
+    )
+}
+
+/// 带分类 + 提示的失败样本(轮询主路径)
+pub fn failed_parts(target: &str, fail: NodeFail) -> NodeSample {
     NodeSample {
         target: target.to_string(),
         hostname: String::new(),
@@ -150,7 +199,7 @@ pub fn failed(target: &str, error: String) -> NodeSample {
         conns: 0,
         top: None,
         latency_ms: None,
-        error: Some(error),
+        error: Some(fail),
     }
 }
 

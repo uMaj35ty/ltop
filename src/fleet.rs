@@ -17,7 +17,7 @@ mod ui;
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,13 +78,13 @@ impl FleetShared {
         }
     }
 
-    /// UI 每帧取的小视图:raws 只带详情弹窗正打开的那个(避免整帧克隆
-    /// 全部快照)
-    fn view(&self, detail: Option<&str>) -> ui::UiView {
+    /// UI 每帧取的小视图:raws 只带本帧要展开的那几个节点(选中行与
+    /// 详情弹窗),避免整帧克隆全部快照
+    fn view(&self, want: &[String], now: u64, interval: u64) -> ui::UiView {
         let mut raws = HashMap::new();
-        if let Some(t) = detail {
+        for t in want {
             if let Some(r) = self.raws.get(t) {
-                raws.insert(t.to_string(), r.clone());
+                raws.insert(t.clone(), r.clone());
             }
         }
         ui::UiView {
@@ -94,6 +94,9 @@ impl FleetShared {
             round: self.round,
             sum_hist: self.sum_hist.clone(),
             alerts: self.alerts.clone(),
+            last_ok: self.last_ok.clone(),
+            now,
+            interval,
         }
     }
 }
@@ -137,19 +140,16 @@ fn apply_round(
     evs
 }
 
-/// 事件 → 双语通知话术(TUI/CLI 共用)。键 = "{规则}@{target}",
-/// target 是 @ 后段(rsplit:target 自身可含 @,如 user@host)
+/// 事件 → 双语通知话术(TUI/CLI 共用)。键 = "{规则}@{target}",按第一个
+/// @ 切开(见 ui::split_key:target 自身可含 @,如 user@host)
 fn alert_notice(ev: alerts::AlertEvent, zh: bool) -> (String, String) {
     match ev {
         alerts::AlertEvent::Fire(_, m) | alerts::AlertEvent::ReFire(_, m) => {
             ("⚠ ltop fleet".to_string(), m)
         }
         alerts::AlertEvent::Clear(k) => {
-            // 旧实现 split('@').next() 取到的是规则原文,解除通知
-            // 一直没说是哪台节点恢复了;键 = "{规则}@{target}",规则
-            // 永不含 @,取第一个 @ 之后 = 完整 target(可含 @,如
-            // user@host)——rsplit 反而会把 target 砍半
-            let target = k.split_once('@').map(|(_, t)| t).unwrap_or("");
+            // 只取到规则原文的话,解除通知就没说是哪台节点恢复了
+            let target = ui::split_key(&k).1;
             (
                 "✓ ltop fleet".to_string(),
                 crate::pick_s(
@@ -190,14 +190,14 @@ struct PollerCtl {
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     refresh: Arc<AtomicBool>,
+    /// 当前轮询间隔(秒):- / + 键在运行中改,每轮睡眠前重读
+    interval: Arc<AtomicU64>,
 }
 
 /// 后台轮询线程:每轮 apply 进共享态;stop 置位后本轮结束即退出;
 /// pause 期间整轮跳过(保持睡眠),refresh 立刻打断睡眠拉一轮
-#[allow(clippy::too_many_arguments)]
 fn spawn_poller(
     nodes: Vec<(String, String)>,
-    interval: u64,
     timeout: u64,
     master: bool,
     zh: bool,
@@ -226,10 +226,7 @@ fn spawn_poller(
             if ctl.stop.load(Ordering::Relaxed) {
                 return;
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let now = unix_now();
             let events = {
                 let mut s = match shared.lock() {
                     Ok(g) => g,
@@ -243,7 +240,8 @@ fn spawn_poller(
                 notify::send(&title, &body);
             }
             // 分片睡眠:stop / refresh / pause 一到即响应,不等满 interval
-            for _ in 0..interval * 5 {
+            let ticks = ctl.interval.load(Ordering::Relaxed).saturating_mul(5);
+            for _ in 0..ticks {
                 if ctl.stop.load(Ordering::Relaxed) {
                     return;
                 }
@@ -278,6 +276,8 @@ OPTIONS:
                       loop)
     --interval <S>    seconds between rounds (default 5, min 1)
     --timeout <S>     per-node pull timeout (default 15)
+    --theme <FILE>    theme file for the TUI (default: the theme saved by the
+                      main ltop view)
     -h, --help        this help";
 
 pub struct FleetOpts {
@@ -324,6 +324,16 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     Some(h) => h.1 = v,
                     None => cmd = v,
                 }
+                i += 1;
+            }
+            // --theme <file> 由 theme::init() 自己从进程参数里取(与主 TUI
+            // 同一入口);这里只认下这个选项并跳过它的值
+            "--theme" => {
+                args.get(i + 1).context(crate::pick_s(
+                    zh,
+                    "--theme needs a file",
+                    "--theme 需要一个文件",
+                ))?;
                 i += 1;
             }
             "--save" => save = true,
@@ -493,10 +503,7 @@ fn run_cli(
     let mut miss: HashMap<String, u32> = HashMap::new();
     loop {
         let rounds = poll_round(&nodes, poll, master, zh, None);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = unix_now();
         let events = apply_round(&mut state, &mut engine, &mut miss, rounds, now);
         for ev in events {
             let (title, body) = alert_notice(ev, zh);
@@ -528,16 +535,24 @@ fn render_alerts(state: &FleetShared, zh: bool) -> String {
     let label = crate::pick_s(zh, "active alerts", "活跃告警");
     out.push_str(&format!("{label}: {}\n", state.alerts.len()));
     for (k, _) in &state.alerts {
-        let (rule, target) = k.split_once('@').unwrap_or((k.as_str(), ""));
+        let (rule, target) = ui::split_key(k);
         out.push_str(&format!("  ⚠ {rule} — {target}\n"));
     }
     out
 }
 
+/// 当前 unix 秒:告警时钟与"上次成功距今"共用同一口径
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// TUI 前端:poller 后台线程 + 自有事件循环(AlternateScreen)。
-/// 键位:↑↓ 选择 / enter 详情 / s 排序 / p 暂停 / r 立即刷新 /
-/// c 复制 ssh kill 命令(OSC52,只复制不执行)/ h 帮助 / q 退出。
-#[allow(clippy::too_many_arguments)]
+/// 键位沿用主 TUI 的习惯:↑↓ 选择 / ←→ 换焦点盒 / enter 详情 / s 排序 /
+/// space 暂停 / r 立即刷新 / - + 轮询间隔 / Tab 布局 / 1-3 显隐盒子 /
+/// z 放大 / c 复制 ssh kill 命令(OSC52,只复制不执行)/ h 帮助 / q 退出。
 fn run_tui(
     nodes: Vec<(String, String)>,
     interval: u64,
@@ -557,6 +572,11 @@ fn run_tui(
     use ratatui::{backend::CrosstermBackend, Terminal};
 
     crate::theme::init(); // fleet 路径不经过主 TUI 的初始化,这里补上
+                          // 与主 TUI 同样恢复上次选定的内嵌主题;--theme 直载时以命令行为准
+    let boot = crate::config::Config::load();
+    if !std::env::args().any(|a| a == "--theme") && boot.theme != "omarchy" {
+        let _ = crate::theme::apply_by_name(&boot.theme);
+    }
 
     type Tui = Terminal<CrosstermBackend<std::io::Stdout>>;
     fn setup() -> Result<Tui> {
@@ -590,10 +610,12 @@ fn run_tui(
     let mut terminal = setup()?;
 
     let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
-    let ctl = PollerCtl::default();
+    let ctl = PollerCtl {
+        interval: Arc::new(AtomicU64::new(interval)),
+        ..PollerCtl::default()
+    };
     let poller = spawn_poller(
         nodes,
-        interval,
         timeout,
         master,
         zh,
@@ -601,92 +623,113 @@ fn run_tui(
         ctl.clone(),
         alert_rules,
     );
+    // - / + 走间隔档位;poller 每轮睡前重读,改完下一轮生效
+    let step_poll = |delta: i32| {
+        let cur = ctl.interval.load(Ordering::Relaxed);
+        ctl.interval
+            .store(ui::step_interval(cur, delta), Ordering::Relaxed);
+    };
 
     let mut ui = ui::UiState::new();
     let res = (|| -> Result<()> {
         loop {
-            let detail = ui.detail.clone();
-            let view = shared
-                .lock()
-                .map(|s| s.view(detail.as_deref()))
-                .unwrap_or(ui::UiView {
-                    order: Vec::new(),
-                    samples: HashMap::new(),
-                    raws: HashMap::new(),
-                    round: 0,
-                    sum_hist: Vec::new(),
-                    alerts: Vec::new(),
-                });
+            // 每帧只带出要展开的节点快照(选中行 + 详情弹窗的那一两个)
+            let now = unix_now();
+            let view = {
+                let want = [ui.sel_target.clone(), ui.detail.clone().unwrap_or_default()];
+                shared
+                    .lock()
+                    .map(|s| s.view(&want, now, ctl.interval.load(Ordering::Relaxed)))
+                    .unwrap_or_else(|_| ui::UiView::empty())
+            };
             // 展示序按当前排序模式算;选中/移动都锚定 target 字符串
             let displayed = ui::sorted_order(&view.order, &view.samples, ui.sort);
-            if ui.sel_target.is_empty() {
-                if let Some(first) = displayed.first() {
-                    ui.sel_target = first.clone();
-                }
-            }
             terminal.draw(|f| ui::draw(f, &view, &mut ui, zh))?;
 
-            if crossterm::event::poll(Duration::from_millis(250))? {
-                let ev = crossterm::event::read()?;
-                if let Event::Key(k) = ev {
-                    if k.kind != KeyEventKind::Press {
-                        continue;
+            if !crossterm::event::poll(Duration::from_millis(250))? {
+                continue;
+            }
+            // Resize 等非按键事件:回到循环头按新尺寸重画
+            let Event::Key(k) = crossterm::event::read()? else {
+                continue;
+            };
+            if k.kind != KeyEventKind::Press {
+                continue;
+            }
+            // ssh 下 esc 序列可能被解析成带 ALT 修饰的幽灵字符键(主 TUI
+            // 同款防护):数字键只响应无 ALT/CTRL 的
+            let ghost = k
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+            match k.code {
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                // 帮助弹窗:只收关闭键与上下滚动
+                _ if ui.help => match k.code {
+                    KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => {
+                        ui.help = false
                     }
-                    match k.code {
-                        KeyCode::Char('q') => return Ok(()),
-                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                            return Ok(())
-                        }
-                        KeyCode::Char('h') | KeyCode::Char('?') => ui.help = !ui.help,
-                        KeyCode::Char('a') => ui.alerts_popup = !ui.alerts_popup,
-                        KeyCode::Char('s') if !ui.help => ui.sort = ui.sort.next(),
-                        KeyCode::Char('p') if !ui.help => {
-                            ui.paused = !ui.paused;
-                            ctl.pause.store(ui.paused, Ordering::Relaxed);
-                        }
-                        KeyCode::Char('r') if !ui.help => {
-                            ctl.refresh.store(true, Ordering::Relaxed)
-                        }
-                        // 决策在 fleet,动手在用户终端:只复制,永不执行
-                        KeyCode::Char('c') if !ui.help && ui.detail.is_none() => {
-                            let pid = view
-                                .samples
-                                .get(&ui.sel_target)
-                                .and_then(|s| s.top.as_ref())
-                                .and_then(|t| t.pid);
-                            if let Some(cmd) = ui::kill_cmd(&ui.sel_target, pid) {
-                                crate::osc52_copy(&cmd);
-                            }
-                        }
-                        KeyCode::Esc => {
-                            ui.help = false;
-                            ui.alerts_popup = false;
-                            ui.detail = None;
-                            ui.detail_scroll = 0;
-                        }
-                        KeyCode::Down if ui.help || ui.alerts_popup => {}
-                        KeyCode::Down if ui.detail.is_some() => {
-                            ui.detail_scroll = ui.detail_scroll.saturating_add(1)
-                        }
-                        KeyCode::Down => ui.move_selection(&displayed, 1),
-                        KeyCode::Up if ui.help || ui.alerts_popup => {}
-                        KeyCode::Up if ui.detail.is_some() => {
-                            ui.detail_scroll = ui.detail_scroll.saturating_sub(1)
-                        }
-                        KeyCode::Up => ui.move_selection(&displayed, -1),
-                        KeyCode::Enter if !ui.help && !ui.alerts_popup => match &ui.detail {
-                            Some(open) if *open == ui.sel_target => {
-                                ui.detail = None;
-                                ui.detail_scroll = 0;
-                            }
-                            _ => {
-                                ui.detail = Some(ui.sel_target.clone());
-                                ui.detail_scroll = 0;
-                            }
-                        },
-                        _ => {}
+                    KeyCode::Up => ui.help_scroll = ui.help_scroll.saturating_sub(1),
+                    KeyCode::Down => ui.help_scroll = ui.help_scroll.saturating_add(1),
+                    _ => {}
+                },
+                // 详情弹窗:esc / enter 关,↑↓ 滚动;其余按键不透传到背后的表
+                _ if ui.detail.is_some() => match k.code {
+                    KeyCode::Esc | KeyCode::Enter => {
+                        ui.detail = None;
+                        ui.detail_scroll = 0;
+                    }
+                    KeyCode::Up => ui.detail_scroll = ui.detail_scroll.saturating_sub(1),
+                    KeyCode::Down => ui.detail_scroll = ui.detail_scroll.saturating_add(1),
+                    _ => {}
+                },
+                KeyCode::Esc => ui.zoom = None,
+                KeyCode::Char('h') | KeyCode::Char('?') => {
+                    ui.help = true;
+                    ui.help_scroll = 0;
+                }
+                KeyCode::Char('s') => ui.sort = ui.sort.next(),
+                KeyCode::Char(' ') => {
+                    ui.paused = !ui.paused;
+                    ctl.pause.store(ui.paused, Ordering::Relaxed);
+                }
+                KeyCode::Char('r') => ctl.refresh.store(true, Ordering::Relaxed),
+                // 决策在 fleet,动手在用户终端:只复制,永不执行
+                KeyCode::Char('c') => {
+                    let pid = view
+                        .samples
+                        .get(&ui.sel_target)
+                        .and_then(|s| s.top.as_ref())
+                        .and_then(|t| t.pid);
+                    if let Some(cmd) = ui::kill_cmd(&ui.sel_target, pid) {
+                        crate::osc52_copy(&cmd);
                     }
                 }
+                // 与主 TUI 同向:+ 把间隔调大、- 调小
+                KeyCode::Char('+') | KeyCode::Char('=') => step_poll(1),
+                KeyCode::Char('-') | KeyCode::Char('_') => step_poll(-1),
+                KeyCode::Tab => ui.layout = ui.layout.next(),
+                KeyCode::Char(c @ '1'..='3') if !ghost => ui.toggle_box(c as usize - '1' as usize),
+                KeyCode::Char('z') => ui.toggle_zoom(),
+                KeyCode::Left => ui.move_focus(-1),
+                KeyCode::Right => ui.move_focus(1),
+                // ³alerts 持焦 → 滚告警列表;其余盒子持焦 → 移动节点选中
+                // (走线盒的状态条也高亮选中节点,焦点在 ¹fleet 时照样跟动)
+                KeyCode::Up | KeyCode::Down => {
+                    let d = if k.code == KeyCode::Down { 1 } else { -1 };
+                    if ui.is_focused(ui::BOX_ALERTS) {
+                        ui.scroll[ui::BOX_ALERTS] =
+                            (ui.scroll[ui::BOX_ALERTS] as i32 + d).max(0) as usize;
+                    } else {
+                        ui.move_selection(&displayed, d);
+                    }
+                }
+                // 详情跟着选中行走;弹窗开着时的 enter = 关闭(见上面的分支)
+                KeyCode::Enter => {
+                    ui.detail = Some(ui.sel_target.clone());
+                    ui.detail_scroll = 0;
+                }
+                _ => {}
             }
         }
     })();
@@ -712,7 +755,7 @@ fn render(state: &FleetShared, zh: bool) -> String {
             continue;
         };
         match &r.error {
-            Some(e) => out.push_str(&format!("{:<24} ⚠ {}\n", r.target, e)),
+            Some(e) => out.push_str(&format!("{:<24} ⚠ {}\n", r.target, e.text())),
             None => {
                 let (tn, tv) = r
                     .top
@@ -765,6 +808,8 @@ mod tests {
             "9",
             "--save",
             "--once",
+            "--theme",
+            "/tmp/t.theme",
         ]))
         .unwrap()
         .unwrap();
@@ -782,6 +827,7 @@ mod tests {
         assert_eq!(o.timeout, Some(9));
         assert!(o.save);
         assert!(o.once);
+        assert!(parse_args(&arglist(&["--theme"])).is_err(), "--theme 缺值");
     }
 
     #[test]
@@ -832,7 +878,7 @@ mod tests {
         let (t, b) = alert_notice(alerts::AlertEvent::Fire("r@a".into(), "boom".into()), false);
         assert_eq!(t, "⚠ ltop fleet");
         assert_eq!(b, "boom");
-        // target = 键里最后一个 @ 之后的部分(target 可含 @,如 user@host)
+        // target = 第一个 @ 之后的整段(target 可含 @,如 user@host)
         let (t, b) = alert_notice(
             alerts::AlertEvent::Clear("alert node-down@user@host".into()),
             true,
@@ -866,7 +912,7 @@ mod tests {
             raw: None,
         };
         sh.apply(vec![bad], 2);
-        let view = sh.view(Some("a"));
+        let view = sh.view(&["a".to_string()], 2, 5);
         assert!(view.samples.get("a").unwrap().error.is_some());
         assert!(view.raws.contains_key("a"), "raw 保留");
         assert_eq!(sh.last_ok.get("a"), Some(&1), "last_ok 不被失败轮覆盖");
