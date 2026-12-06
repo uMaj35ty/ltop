@@ -98,21 +98,22 @@ impl FleetShared {
     }
 }
 
-/// 一轮:逐节点并发拉取(每节点一个线程),按节点表顺序返回
+/// 一轮:逐节点并发拉取(每节点一个线程),按节点表顺序返回。
+/// stop 透传给每次 ssh:q 退出时在飞轮次立即收刀。
 fn poll_round(
     nodes: &[(String, String)],
     poll: Duration,
     master: bool,
     zh: bool,
+    stop: Option<&AtomicBool>,
 ) -> Vec<poll::NodeRound> {
-    let mut handles = Vec::new();
-    for (t, c) in nodes {
-        let (t, c, poll) = (t.clone(), c.clone(), poll);
-        handles.push(std::thread::spawn(move || {
-            poll::pull(&t, &c, poll, master, zh)
-        }));
-    }
-    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    std::thread::scope(|s| {
+        let handles: Vec<_> = nodes
+            .iter()
+            .map(|(t, c)| s.spawn(move || poll::pull(t, c, poll, master, zh, stop)))
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
 }
 
 /// poller 控制信号(TUI 事件循环写):三个独立布尔。
@@ -155,7 +156,12 @@ fn spawn_poller(
             if ctl.stop.load(Ordering::Relaxed) {
                 return;
             }
-            let rounds = poll_round(&nodes, poll, master, zh);
+            let rounds = poll_round(&nodes, poll, master, zh, Some(&ctl.stop));
+            // 被退出打断的轮次不进共享态:截断的错误样本会伪造
+            // node-down 连击,还可能在退出路上发出一轮告警通知
+            if ctl.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -456,7 +462,7 @@ fn run_cli(
     let mut engine = alerts::AlertEngine::new(alert_rules.clone(), zh);
     let mut miss: HashMap<String, u32> = HashMap::new();
     loop {
-        let rounds = poll_round(&nodes, poll, master, zh);
+        let rounds = poll_round(&nodes, poll, master, zh, None);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())

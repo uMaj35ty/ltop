@@ -11,6 +11,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -36,10 +37,19 @@ pub struct NodeRound {
     pub raw: Option<Snapshot>,
 }
 
-/// 拉取并聚合成样本(轮询主路径;延迟 = 管理机侧从发起到收到输出)
-pub fn pull(target: &str, cmd: &str, timeout: Duration, master: bool, zh: bool) -> NodeRound {
+/// 拉取并聚合成样本(轮询主路径;延迟 = 管理机侧从发起到收到输出)。
+/// `stop` = UI 退出旗标:置位即 kill 子进程立刻收刀,不等这一轮跑满
+/// (否则按 q 后画面冻到本轮结束,实测节点可达挂住时最长到 timeout)。
+pub fn pull(
+    target: &str,
+    cmd: &str,
+    timeout: Duration,
+    master: bool,
+    zh: bool,
+    stop: Option<&AtomicBool>,
+) -> NodeRound {
     let start = Instant::now();
-    match run_ssh(target, cmd, timeout, master) {
+    match run_ssh(target, cmd, timeout, master, stop) {
         Fetch::Ok { text } => {
             let latency_ms = start.elapsed().as_millis() as u64;
             match serde_json::from_str::<Snapshot>(&text) {
@@ -101,8 +111,15 @@ pub fn control_path(target: &str) -> String {
     base.join(format!("ltop-fleet-{h:x}")).display().to_string()
 }
 
-/// 真正跑一轮 ssh:spawn → 并发读管道 → 带截止时间的等待,超时 kill
-fn run_ssh(target: &str, cmd: &str, timeout: Duration, master: bool) -> Fetch {
+/// 真正跑一轮 ssh:spawn → 并发读管道 → 带截止时间的等待,超时或
+/// stop 置位即 kill
+fn run_ssh(
+    target: &str,
+    cmd: &str,
+    timeout: Duration,
+    master: bool,
+    stop: Option<&AtomicBool>,
+) -> Fetch {
     let args = ssh_args(target, cmd, master, &control_path(target));
     let child = Command::new("ssh")
         .args(&args)
@@ -123,7 +140,7 @@ fn run_ssh(target: &str, cmd: &str, timeout: Duration, master: bool) -> Fetch {
             }
         }
     };
-    let (status, timed_out, out, err) = wait_capped(&mut child, timeout);
+    let (status, timed_out, out, err) = wait_capped(&mut child, timeout, stop);
     let stdout = String::from_utf8_lossy(&out).into_owned();
     let stderr = String::from_utf8_lossy(&err).into_owned();
     let zh = crate::cli_lang_zh();
@@ -160,11 +177,12 @@ fn run_ssh(target: &str, cmd: &str, timeout: Duration, master: bool) -> Fetch {
 }
 
 /// 带截止时间的子进程等待:两个读线程吃管道,主线程轮询 try_wait,
-/// 到点 kill + wait(子进程死了管道自然 EOF,读线程随即收尾)。
-/// 返回 (退出状态, 是否超时, stdout, stderr)。
+/// 到点或 stop 置位即 kill + wait(子进程死了管道自然 EOF,读线程
+/// 随即收尾)。返回 (退出状态, 是否超时, stdout, stderr)。
 fn wait_capped(
     child: &mut Child,
     timeout: Duration,
+    stop: Option<&AtomicBool>,
 ) -> (Option<ExitStatus>, bool, Vec<u8>, Vec<u8>) {
     let (tx_out, rx_out) = mpsc::channel();
     let (tx_err, rx_err) = mpsc::channel();
@@ -187,7 +205,10 @@ fn wait_capped(
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None)
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                    || Instant::now() >= deadline =>
+            {
                 timed_out = true;
                 let _ = child.kill();
                 break child.wait().ok();
@@ -206,9 +227,9 @@ fn wait_capped(
     (status, timed_out, out, err)
 }
 
-/// setup doctor 需要拿一次原始文本(不走聚合)
+/// setup doctor 需要拿一次原始文本(不走聚合;setup 没有 UI,无 stop)
 pub fn pull_raw(target: &str, cmd: &str, timeout: Duration, master: bool) -> Fetch {
-    run_ssh(target, cmd, timeout, master)
+    run_ssh(target, cmd, timeout, master, None)
 }
 
 #[cfg(test)]
@@ -256,9 +277,32 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn sleep");
-        let (status, timed_out, _, _) = wait_capped(&mut c, Duration::from_millis(300));
+        let (status, timed_out, _, _) = wait_capped(&mut c, Duration::from_millis(300), None);
         assert!(timed_out);
         assert!(status.is_some(), "kill 后要收回退出状态,不留僵尸");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_capped_returns_immediately_when_stop_is_set() {
+        use std::sync::atomic::AtomicBool;
+        let stop = AtomicBool::new(false);
+        let mut c = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        stop.store(true, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let (status, timed_out, _, _) =
+            wait_capped(&mut c, Duration::from_secs(30), Some(&stop));
+        assert!(timed_out, "stop 置位走 kill 路径");
+        assert!(status.is_some(), "kill 后收回退出状态");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "stop 置位必须立刻返回,不等到 deadline"
+        );
     }
 
     #[cfg(unix)]
@@ -270,7 +314,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn sh");
-        let (status, timed_out, out, _) = wait_capped(&mut c, Duration::from_secs(5));
+        let (status, timed_out, out, _) = wait_capped(&mut c, Duration::from_secs(5), None);
         assert!(!timed_out);
         assert_eq!(status.and_then(|s| s.code()), Some(0));
         assert_eq!(String::from_utf8_lossy(&out).trim(), "hello");
