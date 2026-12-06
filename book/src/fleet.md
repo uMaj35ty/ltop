@@ -62,9 +62,12 @@ same `[key] label` footer. Three boxes:
   turns alert-red while any is active
 
 Two layouts, switched with **Tab**: *classic* (graphs left, table right)
-and *wide* (graphs across the top). Box keys follow the main TUI's
-habits: **1/2/3** show or hide a box, **←/→** move the focus between
-boxes, **z** zoom the focused box.
+and *wide* (graphs across the top). The boxes abut into a lattice the way
+the main monitor's six do: ³alerts is a full-width strip along the bottom
+and ¹fleet / ²nodes share the space above it, so every frame line runs
+from one window edge to the other. Box keys follow the main TUI's habits:
+**1/2/3** show or hide a box, **←/→** move the focus between boxes, **z**
+zoom the focused box.
 
 - **↑/↓** select a node (selection follows the node through re-sorts);
   with ³alerts focused they scroll the alert list

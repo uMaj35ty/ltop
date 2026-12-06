@@ -359,10 +359,11 @@ fn band_h(h: u16) -> u16 {
     want.max(5).min(h.saturating_sub(3))
 }
 
-/// 本帧三个盒子的矩形(不可见 → None)。单盒独占;有 ¹fleet 时 classic =
-/// 走线在左列、其余在右列纵排,wide = 走线横贯在上、其余纵排在下;
-/// ²nodes 与 ³alerts 同列时 alerts 只占内容所需的高度(细条),余量全给
-/// nodes。
+/// 本帧三个盒子的矩形(不可见 → None)。分割线一律贯穿整个窗口:横线从
+/// 左边一直画到右边,竖线从顶边画到底边与横线相接,不在窗口中段断掉
+/// (单机版的盒子也是这样对齐成格的)。单盒独占;³alerts 永远是贴底的
+/// 通栏细条,只占内容所需的高度;classic = ¹fleet 在左列、²nodes 在右列,
+/// wide = ¹fleet 横贯在上、²nodes 在下。
 fn place(area: Rect, ui: &UiState, n_alerts: usize) -> [Option<Rect>; BOX_COUNT] {
     let mut r: [Option<Rect>; BOX_COUNT] = [None; BOX_COUNT];
     let vis: Vec<usize> = (0..BOX_COUNT).filter(|&i| ui.visible[i]).collect();
@@ -377,39 +378,51 @@ fn place(area: Rect, ui: &UiState, n_alerts: usize) -> [Option<Rect>; BOX_COUNT]
         r[vis[0]] = Some(area);
         return r;
     }
-    // nodes + alerts 纵排;alerts 的理想高度 = 边框两行 + 内容(封顶 8 行),
-    // nodes 至少留 3 行(边框 + 表头)
-    let stack = |a: Rect| -> (Option<Rect>, Option<Rect>) {
-        match (ui.visible[BOX_NODES], ui.visible[BOX_ALERTS]) {
-            (true, true) => {
-                let want = (2 + n_alerts.clamp(1, 8)) as u16;
-                let h = want.min(a.height.saturating_sub(3));
-                let p = Layout::vertical([Constraint::Min(0), Constraint::Length(h)]).split(a);
-                (Some(p[0]), Some(p[1]))
-            }
-            (true, false) => (Some(a), None),
-            _ => (None, Some(a)),
-        }
+    // 贴底通栏的 alerts 细条:边框两行 + 内容(封顶 8 行),给上方至少留 3 行
+    let strip_h = |h: u16| (2 + n_alerts.clamp(1, 8) as u16).min(h.saturating_sub(3));
+    // ¹fleet 与 ²nodes 的分法:classic 左右分列(表先拿 76 列,走线最窄让到
+    // 40 列),wide 走线带横贯在上
+    let split_main = |a: Rect| -> (Rect, Rect) {
+        let p = if ui.layout == FleetLayout::Classic {
+            let (gw, _) = split_horizontal(a.width, 76, 40);
+            Layout::horizontal([Constraint::Length(gw), Constraint::Min(0)]).split(a)
+        } else {
+            Layout::vertical([Constraint::Length(band_h(a.height)), Constraint::Min(0)]).split(a)
+        };
+        (p[0], p[1])
     };
-    if !ui.visible[BOX_FLEET] {
-        let (n, al) = stack(area);
-        r[BOX_NODES] = n;
-        r[BOX_ALERTS] = al;
-    } else if ui.layout == FleetLayout::Classic {
-        // 与主 TUI 同款:表先拿 76 列,走线最窄让到 40 列
-        let (gw, _) = split_horizontal(area.width, 76, 40);
-        let p = Layout::horizontal([Constraint::Length(gw), Constraint::Min(0)]).split(area);
-        r[BOX_FLEET] = Some(p[0]);
-        let (n, al) = stack(p[1]);
-        r[BOX_NODES] = n;
-        r[BOX_ALERTS] = al;
-    } else {
-        let p = Layout::vertical([Constraint::Length(band_h(area.height)), Constraint::Min(0)])
-            .split(area);
-        r[BOX_FLEET] = Some(p[0]);
-        let (n, al) = stack(p[1]);
-        r[BOX_NODES] = n;
-        r[BOX_ALERTS] = al;
+    let (fleet, nodes, alerts) = (
+        ui.visible[BOX_FLEET],
+        ui.visible[BOX_NODES],
+        ui.visible[BOX_ALERTS],
+    );
+    match (fleet, nodes, alerts) {
+        (true, true, false) => {
+            let (g, n) = split_main(area);
+            r[BOX_FLEET] = Some(g);
+            r[BOX_NODES] = Some(n);
+        }
+        (true, false, false) => r[BOX_FLEET] = Some(area),
+        (false, true, false) => r[BOX_NODES] = Some(area),
+        (_, _, true) => {
+            // alerts 通栏贴底,横线贯通;上方整块再分给 fleet / nodes
+            let p =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(strip_h(area.height))])
+                    .split(area);
+            r[BOX_ALERTS] = Some(p[1]);
+            match (fleet, nodes) {
+                (true, true) => {
+                    let (g, n) = split_main(p[0]);
+                    r[BOX_FLEET] = Some(g);
+                    r[BOX_NODES] = Some(n);
+                }
+                (true, false) => r[BOX_FLEET] = Some(p[0]),
+                (false, true) => r[BOX_NODES] = Some(p[0]),
+                _ => {}
+            }
+        }
+        // 走到这里时至少有两个盒子可见
+        (false, false, false) => {}
     }
     r
 }
@@ -488,6 +501,28 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     }
 }
 
+/// 盒子标题:标题件放不下时从最后一件起整件丢弃。fleet 的标题件随节点数、
+/// 告警数变长,窄终端里放不下时 ratatui 按边框内宽硬切——两角还在,但
+/// `┌─┐-poll 2s+` 会剩下 `┌─┐-p`;这里保证留下的每一件都是完整的
+fn box_title(
+    area: Rect,
+    badge: usize,
+    word: &'static str,
+    mut pieces: Vec<Vec<Span<'static>>>,
+    border: Color,
+    focused: bool,
+) -> Line<'static> {
+    // 至少给收尾的 `─╮` 留两列
+    let room = usize::from(area.width).saturating_sub(2);
+    loop {
+        let t = title_line(badge, word, '\0', pieces.clone(), border, focused);
+        if pieces.is_empty() || line_w(&t) <= room {
+            return t;
+        }
+        pieces.pop();
+    }
+}
+
 /// ¹fleet:Σ rx/tx 盲文走线(与主 TUI 的 net 盒同款两段图)
 fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     let focused = ui.is_focused(BOX_FLEET);
@@ -510,7 +545,7 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     let inner = box_frame(
         f,
         area,
-        title_line(BOX_FLEET + 1, "fleet", '\0', rest, border_net(), focused),
+        box_title(area, BOX_FLEET + 1, "fleet", rest, border_net(), focused),
         border_net(),
         focused,
     );
@@ -957,9 +992,10 @@ fn selected_lines(
             Span::styled(format!(" {}", fmt_speed(t.bps)), dim()),
         ]);
     }
+    // 事实行末尾留两格空白:最后一段刚好填满时也不贴着右边的框线
     vec![
         clip_groups(table_groups(cells, &overlay_cols), width),
-        fit_groups(groups, width),
+        fit_groups(groups, width.saturating_sub(2)),
     ]
 }
 
@@ -985,7 +1021,7 @@ fn draw_nodes(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bo
     let inner = box_frame(
         f,
         area,
-        title_line(BOX_NODES + 1, "nodes", '\0', rest, border_lan(), focused),
+        box_title(area, BOX_NODES + 1, "nodes", rest, border_lan(), focused),
         border_lan(),
         focused,
     );
@@ -1063,10 +1099,10 @@ fn draw_alerts(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: b
     let inner = box_frame(
         f,
         area,
-        title_line(
+        box_title(
+            area,
             BOX_ALERTS + 1,
             "alerts",
-            '\0',
             vec![vec![count]],
             border,
             focused,
@@ -1129,7 +1165,10 @@ fn draw_footer(f: &mut Frame, area: Rect, ui: &UiState, zh: bool) {
         return;
     }
     let cols = Layout::horizontal([Constraint::Min(0), Constraint::Length(9)]).split(area);
-    f.render_widget(Paragraph::new(Line::from(footer_spans(ui, zh))), cols[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(footer_spans(ui, zh, cols[0].width as usize))),
+        cols[0],
+    );
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!("{} ", local_time_str()),
@@ -1139,13 +1178,14 @@ fn draw_footer(f: &mut Frame, area: Rect, ui: &UiState, zh: bool) {
     );
 }
 
-/// footer:主 TUI 同款 `[键] 标签`。窄终端从右边裁,最常用的键排前面
-pub fn footer_spans(ui: &UiState, zh: bool) -> Vec<Span<'static>> {
+/// footer:主 TUI 同款 `[键] 标签`。窄终端放不下时从右边起整键丢弃(标签
+/// 不留半截),最常用的键排前面
+pub fn footer_spans(ui: &UiState, zh: bool, max_w: usize) -> Vec<Span<'static>> {
     let tr = |en: &str, zhs: &str| crate::pick_s(zh, en, zhs);
     let key = |k: &str, label: &str| footer_key(k, label);
-    let mut spans: Vec<Span> = vec![Span::styled(" ", dim())];
+    let mut head: Vec<Span> = vec![Span::styled(" ", dim())];
     if ui.paused {
-        spans.push(Span::styled(
+        head.push(Span::styled(
             format!(" ⏸ {} ", tr("paused", "已暂停")),
             Style::new()
                 .fg(bg().unwrap_or(Color::Reset))
@@ -1153,29 +1193,30 @@ pub fn footer_spans(ui: &UiState, zh: bool) -> Vec<Span<'static>> {
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if ui.zoom.is_some() {
-        spans.extend(key("z", &tr("exit zoom", "退出放大")));
-        spans.extend(key("esc", &tr("back", "返回")));
-        spans.extend(key("↑↓", &tr("select", "选择")));
-        spans.extend(key("enter", &tr("detail", "详情")));
+    let keys: Vec<Vec<Span>> = if ui.zoom.is_some() {
+        vec![
+            key("z", &tr("exit zoom", "退出放大")),
+            key("esc", &tr("back", "返回")),
+            key("↑↓", &tr("select", "选择")),
+            key("enter", &tr("detail", "详情")),
+        ]
     } else {
-        spans.extend(key("↑↓", &tr("select", "选择")));
-        spans.extend(key("enter", &tr("detail", "详情")));
-        spans.extend(key(
-            "s",
-            &format!("{}:{}", tr("order", "排序"), ui.sort.label()),
-        ));
-        spans.extend(key("space", &tr("pause", "暂停")));
-        spans.extend(key("Tab", ui.layout.label()));
-        spans.extend(key("q", &tr("quit", "退出")));
-        spans.extend(key("h", &tr("help", "帮助")));
-        spans.extend(key("1-3", &tr("boxes", "盒子")));
-        spans.extend(key("z", &tr("zoom", "放大")));
-        spans.extend(key("r", &tr("refresh", "刷新")));
-        spans.extend(key("←→", &tr("box", "换盒")));
-        spans.extend(key("c", &tr("copy kill", "复制 kill")));
-    }
-    spans
+        vec![
+            key("↑↓", &tr("select", "选择")),
+            key("enter", &tr("detail", "详情")),
+            key("s", &format!("{}:{}", tr("order", "排序"), ui.sort.label())),
+            key("space", &tr("pause", "暂停")),
+            key("Tab", ui.layout.label()),
+            key("q", &tr("quit", "退出")),
+            key("h", &tr("help", "帮助")),
+            key("1-3", &tr("boxes", "盒子")),
+            key("z", &tr("zoom", "放大")),
+            key("r", &tr("refresh", "刷新")),
+            key("←→", &tr("box", "换盒")),
+            key("c", &tr("copy kill", "复制 kill")),
+        ]
+    };
+    fit_groups(std::iter::once(head).chain(keys).collect(), max_w).spans
 }
 
 /// 帮助弹窗的键位表:(键, 说明)
@@ -1701,8 +1742,12 @@ mod tests {
     }
 
     fn draw_at(w: u16, h: u16, view: &UiView, ui: &mut UiState) -> Vec<String> {
+        draw_at_lang(w, h, view, ui, false)
+    }
+
+    fn draw_at_lang(w: u16, h: u16, view: &UiView, ui: &mut UiState, zh: bool) -> Vec<String> {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw(f, view, ui, false)).unwrap();
+        term.draw(|f| draw(f, view, ui, zh)).unwrap();
         let buf = term.backend().buffer();
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
@@ -1874,20 +1919,43 @@ mod tests {
         let area = Rect::new(0, 0, 120, 40);
         let r = place(area, &UiState::new(), 2);
         let (fl, no, al) = (r[0].unwrap(), r[1].unwrap(), r[2].unwrap());
-        assert_eq!(fl.x, 0);
+        // 顶排:走线在左、表在右,两盒齐顶齐底——竖线从顶边贯通到 alerts 的横线
+        assert_eq!((fl.x, fl.y), (0, 0));
         assert_eq!(no.x, fl.right(), "classic:走线在左,表在右");
-        assert_eq!(fl.height, area.height, "走线盒通高");
-        assert_eq!(al.bottom(), area.bottom(), "alerts 细条贴底");
+        assert_eq!((no.y, no.bottom()), (fl.y, fl.bottom()), "顶排两盒齐高");
+        // alerts:贴底通栏,横线从窗口左缘画到右缘
+        assert_eq!((al.x, al.width), (0, area.width), "通栏");
+        assert_eq!(al.y, fl.bottom(), "紧贴顶排之下,线不留缝");
+        assert_eq!(al.bottom(), area.bottom(), "贴底");
         assert_eq!(al.height, 4, "两条告警 = 边框两行 + 两行内容");
-        assert_eq!(no.bottom(), al.y, "nodes 占其余高度");
 
+        // wide:走线带横贯在上、表通栏居中,alerts 仍贴底通栏
         let mut wide = UiState::new();
         wide.layout = FleetLayout::Wide;
         let r = place(area, &wide, 0);
-        assert_eq!(r[0].unwrap().y, 0);
-        assert_eq!(r[0].unwrap().width, area.width, "wide:走线横贯");
-        assert_eq!(r[1].unwrap().y, r[0].unwrap().bottom(), "表在走线下方");
+        let (fl, no, al) = (r[0].unwrap(), r[1].unwrap(), r[2].unwrap());
+        assert_eq!((fl.x, fl.y, fl.width), (0, 0, area.width), "走线带通栏");
+        assert_eq!(
+            (no.y, no.width),
+            (fl.bottom(), area.width),
+            "表在走线下方,通栏"
+        );
+        assert_eq!(
+            (al.y, al.bottom(), al.width),
+            (no.bottom(), area.bottom(), area.width)
+        );
+        assert_eq!(al.height, 3, "没有告警 = 边框两行 + 一行说明");
 
+        // 藏掉 alerts:走线 | 表 两列,竖线从顶贯到底
+        let mut two = UiState::new();
+        two.toggle_box(BOX_ALERTS);
+        let r = place(area, &two, 0);
+        assert_eq!(r[2], None);
+        let (fl, no) = (r[0].unwrap(), r[1].unwrap());
+        assert_eq!((fl.height, no.height), (area.height, area.height));
+        assert_eq!(no.x, fl.right());
+
+        // 单盒独占
         let mut one = UiState::new();
         one.toggle_box(BOX_NODES);
         one.toggle_box(BOX_ALERTS);
@@ -1900,6 +1968,83 @@ mod tests {
         assert_eq!(place(area, &z, 3)[0], Some(area), "放大:独占主区");
         assert_eq!(place(area, &z, 3)[1], None);
         assert!(z.is_focused(BOX_FLEET) && !z.is_focused(BOX_NODES));
+    }
+
+    /// 渲染后逐格核对:每个可见盒子的四条边都是完整的线(四角 + 边框
+    /// 字符),通栏的 alerts 横线从窗口左缘画到右缘
+    fn assert_frames_closed(w: u16, h: u16, rows: &[String], ui: &UiState, n_alerts: usize) {
+        // 与 draw 同一块主区:最后一行是 footer
+        let area = Rect::new(0, 0, w, h.saturating_sub(1));
+        for r in place(area, ui, n_alerts).into_iter().flatten() {
+            if r.width < 2 || r.height < 2 {
+                continue; // 太小画不下框
+            }
+            let cell = |x: u16, y: u16| rows[y as usize].chars().nth(x as usize).unwrap();
+            let (x0, y0) = (r.x, r.y);
+            let (x1, y1) = (r.right() - 1, r.bottom() - 1);
+            let show = format!("{w}x{h} {:?} rect {r:?}\n{}", ui.layout, rows.join("\n"));
+            assert_eq!(cell(x0, y0), '╭', "左上角:{show}");
+            assert_eq!(cell(x1, y0), '╮', "右上角:{show}");
+            assert_eq!(cell(x0, y1), '╰', "左下角:{show}");
+            assert_eq!(cell(x1, y1), '╯', "右下角:{show}");
+            for y in r.y + 1..r.bottom() - 1 {
+                assert_eq!(cell(x0, y), '│', "左边框:{show}");
+                assert_eq!(cell(x1, y), '│', "右边框:{show}");
+            }
+            for x in r.x + 1..r.right() - 1 {
+                assert_eq!(cell(x, y1), '─', "底边框要是一条不断的线:{show}");
+            }
+        }
+    }
+
+    #[test]
+    fn frames_are_closed_lines_at_every_size() {
+        for w in (8..=40u16).chain([44, 60, 100]).step_by(2) {
+            for h in (3..=10u16).chain([14, 24]).step_by(2) {
+                for vis in VIS {
+                    for (layout, zh) in [
+                        (FleetLayout::Classic, false),
+                        (FleetLayout::Classic, true),
+                        (FleetLayout::Wide, false),
+                        (FleetLayout::Wide, true),
+                    ] {
+                        // 两位数的节点数与告警数:标题件最长、告警条最高
+                        let n = 12;
+                        let view = mk_view(12, n);
+                        let mut ui = UiState::new();
+                        ui.visible = vis;
+                        ui.layout = layout;
+                        ui.focus = (0..BOX_COUNT).find(|&i| vis[i]).unwrap();
+                        let rows = draw_at_lang(w, h, &view, &mut ui, zh);
+                        assert_frames_closed(w, h, &rows, &ui, n);
+                        // 通栏的 alerts:横线贯穿整个窗口
+                        if ui.visible[BOX_ALERTS]
+                            && vis.iter().filter(|v| **v).count() >= 2
+                            && h >= 7
+                        {
+                            let al = place(Rect::new(0, 0, w, h - 1), &ui, n)[BOX_ALERTS].unwrap();
+                            assert_eq!((al.x, al.width, al.bottom()), (0, w, h - 1), "{w}x{h}");
+                        }
+                    }
+                }
+            }
+        }
+        // 没有告警(说明行)、弹窗关着、最常见的尺寸再过一遍
+        for (w, h) in [(80u16, 24u16), (120, 30), (200, 50)] {
+            let mut ui = UiState::new();
+            let rows = draw_at_lang(w, h, &mk_view(3, 0), &mut ui, true);
+            assert_frames_closed(w, h, &rows, &ui, 0);
+        }
+        // 放大态:单盒独占主区,框同样闭合
+        for (w, h) in [(30u16, 8u16), (80, 24), (200, 50)] {
+            for z in 0..BOX_COUNT {
+                let mut ui = UiState::new();
+                ui.focus = z;
+                ui.toggle_zoom();
+                let rows = draw_at(w, h, &mk_view(5, 2), &mut ui);
+                assert_frames_closed(w, h, &rows, &ui, 2);
+            }
+        }
     }
 
     #[test]
@@ -1973,12 +2118,9 @@ mod tests {
 
     #[test]
     fn footer_leads_with_the_keys_that_matter() {
-        let all = |ui: &UiState| -> String {
-            footer_spans(ui, false)
-                .iter()
-                .map(|x| x.content.to_string())
-                .collect()
-        };
+        let text =
+            |spans: Vec<Span>| -> String { spans.iter().map(|x| x.content.to_string()).collect() };
+        let all = |ui: &UiState| text(footer_spans(ui, false, usize::MAX));
         let s = all(&UiState::new());
         let pos = |needle: &str| s.find(needle).unwrap_or(usize::MAX);
         assert!(pos("[↑↓] select") < pos("[enter] detail"));
@@ -1986,6 +2128,33 @@ mod tests {
             pos("[q] quit") < pos("[1-3] boxes"),
             "窄终端从右裁,quit 排在冷门键前面"
         );
+        // 窄终端:放不下的键整键丢弃,标签不留半截;暂停徽标永远在最前。
+        // spans = 前导空格、徽标,此后每两段是一把键([键]、标签)
+        let mut ui = UiState::new();
+        ui.paused = true;
+        let spans = footer_spans(&ui, false, usize::MAX);
+        let keys = spans.len() / 2 - 1;
+        let expect = |n: usize| -> String {
+            spans
+                .iter()
+                .take(2 + 2 * n)
+                .map(|x| x.content.to_string())
+                .collect()
+        };
+        for n in 0..keys {
+            let w: usize = spans
+                .iter()
+                .take(2 + 2 * n)
+                .map(|x| disp_w(&x.content))
+                .sum();
+            assert_eq!(text(footer_spans(&ui, false, w)), expect(n), "余量 {w} 列");
+            assert_eq!(
+                text(footer_spans(&ui, false, w + 1)),
+                expect(n),
+                "余量 {} 列:下一把键放不下,整键掉",
+                w + 1
+            );
+        }
         assert!(s.contains("[space] pause") && s.contains("classic") && !s.contains("paused"));
         let mut ui = UiState::new();
         ui.paused = true;

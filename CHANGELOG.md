@@ -27,7 +27,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   on nodes beyond the read-only snapshot command). The TUI reuses the theme
   saved by the main view; `--theme <file>` overrides it for one session.
   `--once` and non-tty stdout keep a one-line-per-round CLI output (the
-  future headless daemon shape).
+  future headless daemon shape). The three boxes abut into a lattice like
+  the main monitor's (³alerts is a full-width strip along the bottom), so
+  every frame line runs from one window edge to the other; on narrow
+  terminals the footer drops whole keys instead of cutting a label.
 - **`ltop fleet setup <target>` key doctor**: finds a local pubkey, hands
   the one-time authorization to `ssh-copy-id` (ltop never touches
   passwords), verifies `--json` + version on the node, resolves the remote
