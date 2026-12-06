@@ -99,6 +99,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   prints "Operation timed out"; it fell through to the generic
   "pull failed" hint. The top-level `--help` also lists the `fleet`
   subcommand now.
+- **Resolved notifications name the node.** The message was built from
+  the part of the alert key *before* the `@` — the rule text — so a
+  clear said which rule resolved but never which node.
+- **Hardening sweep (P3):** notifier processes are spawned and reaped
+  asynchronously, so a hung `notify-send`/`osascript` can no longer
+  stall the poll loop; per-node stdout is capped at 8 MiB (a mis-set
+  `--cmd` cannot balloon memory); `fleet.conf`'s atomic write gives its
+  temp file a per-process unique name (two saves in one run used to
+  collide on `create_new`) and its 0600/preserve-permissions behavior is
+  now actually tested; the TUI no longer panics on tiny terminals
+  (≤ 5 columns tripped out-of-bounds buffer writes — a 1..=60 × 1..=15
+  sweep over all popup states guards it).
 
 ## [0.2.13] - 2026-10-31
 

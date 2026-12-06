@@ -248,11 +248,14 @@ fn strip_inline_comment(v: &str) -> &str {
 }
 
 /// 原子写;新文件显式 0600(节点表是内网拓扑),既有文件权限存续
-#[cfg_attr(test, allow(dead_code))]
 fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    // tmp 名带进程内序号:同一进程连写两次不再撞 create_new(旧名字
+    // 只含 pid,第二次保存直接报 AlreadyExists)
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let existing = fs::metadata(path).ok().map(|m| m.permissions());
     {
         let mut f = fs::OpenOptions::new()
@@ -361,5 +364,33 @@ mod tests {
         }
         let c = FleetConf::parse(&text);
         assert_eq!(c.nodes.len(), MAX_NODES);
+    }
+
+    /// 真实落盘(不走 test 版 no-op save):0600 语义 + 权限存续 +
+    /// 同进程连写不撞 tmp 名
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_is_0600_and_preserves_existing_perms() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ltop-cfg-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("fleet.conf");
+        let _ = fs::remove_file(&p);
+
+        write_atomic_0600(&p, "node = a\n").unwrap();
+        let mode = fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "新文件显式 0600");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "node = a\n");
+
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_0600(&p, "node = b\n").unwrap();
+        let mode = fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "既有文件权限存续");
+
+        // 同一进程第三次写:tmp 名带序号,不再撞 create_new
+        write_atomic_0600(&p, "node = c\n").unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "node = c\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

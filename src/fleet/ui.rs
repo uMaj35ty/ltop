@@ -286,7 +286,9 @@ pub fn alerts_lines(alerts: &[(String, String)], zh: bool) -> Vec<String> {
         &format!("活跃告警:{}", alerts.len()),
     )];
     for (k, _) in alerts {
-        let (rule, target) = k.rsplit_once('@').unwrap_or((k.as_str(), ""));
+        // 键 = "{规则}@{target}",规则永不含 @:取第一个 @ 的后段才是
+        // 完整 target(rsplit 会把 user@host 这类 target 砍半)
+        let (rule, target) = k.split_once('@').unwrap_or((k.as_str(), ""));
         v.push(format!(
             "⚠ {} — {}",
             crate::sanitize_text(rule),
@@ -452,6 +454,21 @@ pub fn pending_cells(target: &str, selected: bool) -> (Vec<String>, bool) {
     )
 }
 
+/// 把 rect 夹进 `bounds`(纯函数):极小终端下硬编码几何会伸出
+/// buffer,ratatui 的 Buffer 索引越界直接 panic——每段渲染前先裁
+fn clip_to(bounds: Rect, r: Rect) -> Rect {
+    let right = r.x.saturating_add(r.width).min(bounds.right());
+    let bottom = r.y.saturating_add(r.height).min(bounds.bottom());
+    let x = r.x.max(bounds.x).min(right);
+    let y = r.y.max(bounds.y).min(bottom);
+    Rect {
+        x,
+        y,
+        width: right.saturating_sub(x),
+        height: bottom.saturating_sub(y),
+    }
+}
+
 /// 每帧绘制。调用方已持主题(palette 全局)。
 pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     let area = f.area();
@@ -495,7 +512,9 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     }
     Paragraph::new(Line::from(header_spans)).render(chunks[0], f.buffer_mut());
 
-    // Σ 两行走线:label + sparkline + 当前值;峰值归一到 0..=100
+    // Σ 两行走线:label + sparkline + 当前值;峰值归一到 0..=100。
+    // 三段 rect 都是硬编码几何,窄终端下会越界(ratatui Buffer 索引
+    // 直接 panic),逐段裁进所在行
     ui.update_peaks(
         view.round,
         view.sum_hist.last().map(|s| s.0).unwrap_or(0.0),
@@ -510,22 +529,29 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
         };
         let peak = if idx == 0 { ui.peak.0 } else { ui.peak.1 };
         let bars = spark_bars(&view.sum_hist, idx, peak, spark_w);
+        let row_r = chunks[row];
         Paragraph::new(Line::from(Span::styled(label.to_string(), dim))).render(
-            Rect {
-                x: chunks[row].x,
-                y: chunks[row].y,
-                width: 5,
-                height: 1,
-            },
+            clip_to(
+                row_r,
+                Rect {
+                    x: row_r.x,
+                    y: row_r.y,
+                    width: 5,
+                    height: 1,
+                },
+            ),
             f.buffer_mut(),
         );
         // sparkline 画在中段:用内嵌 rect
-        let inner = Rect {
-            x: chunks[row].x + 5,
-            y: chunks[row].y,
-            width: spark_w as u16,
-            height: 1,
-        };
+        let inner = clip_to(
+            row_r,
+            Rect {
+                x: row_r.x + 5,
+                y: row_r.y,
+                width: spark_w as u16,
+                height: 1,
+            },
+        );
         Sparkline::default()
             .data(&bars)
             .style(Style::new().fg(grad))
@@ -536,14 +562,15 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
             if idx == 0 { accent_st } else { hi_st },
         );
         Paragraph::new(Line::from(val)).render(
-            Rect {
-                x: val_x,
-                y: chunks[row].y,
-                width: chunks[row]
-                    .width
-                    .saturating_sub((val_x - chunks[row].x) + 1),
-                height: 1,
-            },
+            clip_to(
+                row_r,
+                Rect {
+                    x: val_x,
+                    y: row_r.y,
+                    width: row_r.width.saturating_sub((val_x - row_r.x) + 1),
+                    height: 1,
+                },
+            ),
             f.buffer_mut(),
         );
     }
@@ -782,6 +809,56 @@ mod tests {
     fn footer_carries_alerts_key() {
         assert!(footer_text(false, SortMode::Cfg, false).contains("[a] alerts"));
         assert!(footer_text(true, SortMode::Cfg, false).contains("[a] 告警"));
+    }
+
+    #[test]
+    fn clip_to_bounds_math() {
+        let bounds = Rect::new(0, 0, 10, 1);
+        let r = clip_to(bounds, Rect::new(8, 0, 5, 1));
+        assert_eq!(r, Rect::new(8, 0, 2, 1), "右侧裁进界内");
+        let r = clip_to(bounds, Rect::new(20, 0, 5, 1));
+        assert_eq!(r.width, 0, "完全出界 → 空 rect");
+        let r = clip_to(Rect::new(5, 0, 5, 1), Rect::new(0, 0, 3, 1));
+        assert_eq!(r.width, 0, "在界左侧之外 → 空 rect");
+        let r = clip_to(bounds, Rect::new(2, 0, 5, 1));
+        assert_eq!(r, Rect::new(2, 0, 5, 1), "界内原样保留");
+    }
+
+    /// 极小终端不许 panic(实测宽 ≤5 列必炸):裸表 + 三个弹窗
+    /// 状态全组合,宽 1..=60 × 高 1..=15 逐格扫
+    #[test]
+    fn draw_survives_tiny_terminals() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let snap = super::super::model::fixture::snap("host-a", 10.0, 5.0);
+        let s = super::super::model::aggregate("a", &snap, 7);
+        let mut samples = HashMap::new();
+        samples.insert("a".to_string(), s.clone());
+        let v = UiView {
+            order: vec!["a".to_string()],
+            samples,
+            raws: HashMap::new(),
+            round: 1,
+            sum_hist: vec![(10.0, 5.0)],
+            alerts: vec![("r@a".to_string(), "r".to_string())],
+        };
+        for w in 1..=60u16 {
+            for h in 1..=15u16 {
+                for (help, popup, detail) in [
+                    (false, false, None),
+                    (true, false, None),
+                    (false, true, None),
+                    (false, false, Some("a".to_string())),
+                ] {
+                    let mut ui = UiState::new();
+                    ui.help = help;
+                    ui.alerts_popup = popup;
+                    ui.detail = detail.clone();
+                    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    let _ = term.draw(|f| draw(f, &v, &mut ui, false)).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

@@ -86,14 +86,24 @@ characters dropped), and the CLI output paths sanitize them explicitly.
   `ssh <node> 'kill <pid>'` line to the clipboard (OSC 52). ltop itself
   never executes anything on a node beyond the read-only snapshot
   command. Decide in fleet, act in your own terminal.
+- **ControlMaster persistence is bounded and visible.** With `master =
+  on` (the default), fleet keeps one authenticated connection per node
+  alive for up to **10 minutes** (`ControlPersist=600`) so later rounds
+  reuse it — that connection outlives an exited `ltop fleet` session by
+  up to ten minutes, and it is still an authenticated session to the
+  node (albeit one that can only run the node's own command line, which
+  under the force-command hardening is exactly `ltop --json`). Turn it
+  off with `master = off` in `fleet.conf`; close a socket immediately
+  with `ssh -O exit <target>` (or delete it). The sockets live in
+  `XDG_RUNTIME_DIR` (0700 on systemd hosts), falling back to the
+  system temp dir on macOS/elsewhere, with ssh's own 0600 socket
+  permissions.
 - **Untrusted data everywhere.** Hostnames, process names and ssh stderr
   come from remote machines and are treated as adversarial: everything
   is sanitized (control characters stripped) and truncated before it can
   reach the terminal; stderr is classified by substring match and never
   echoed raw. The `fleet.conf` node table is written **0600** (it
-  reveals LAN topology); ControlMaster sockets live in
-  `XDG_RUNTIME_DIR` (0700 on systemd hosts) with ssh's own 0600 socket
-  permissions.
+  reveals LAN topology).
 - Node count is capped at 64 so a typo'd config cannot become a fork
   bomb.
 

@@ -176,6 +176,10 @@ fn run_ssh(
     }
 }
 
+/// 单路输出上限(对齐仓库其他读端的 8MB 口径):快照实际 ~30KB,
+/// --cmd 配错时多大输出都不许灌爆内存
+const MAX_PULL_BYTES: u64 = 8 * 1024 * 1024;
+
 /// 带截止时间的子进程等待:两个读线程吃管道,主线程轮询 try_wait,
 /// 到点或 stop 置位即 kill + wait(子进程死了管道自然 EOF,读线程
 /// 随即收尾)。返回 (退出状态, 是否超时, stdout, stderr)。
@@ -186,15 +190,17 @@ fn wait_capped(
 ) -> (Option<ExitStatus>, bool, Vec<u8>, Vec<u8>) {
     let (tx_out, rx_out) = mpsc::channel();
     let (tx_err, rx_err) = mpsc::channel();
-    if let Some(mut s) = child.stdout.take() {
+    if let Some(s) = child.stdout.take() {
         std::thread::spawn(move || {
+            let mut s = s.take(MAX_PULL_BYTES);
             let mut buf = Vec::new();
             let _ = s.read_to_end(&mut buf);
             let _ = tx_out.send(buf);
         });
     }
-    if let Some(mut s) = child.stderr.take() {
+    if let Some(s) = child.stderr.take() {
         std::thread::spawn(move || {
+            let mut s = s.take(MAX_PULL_BYTES);
             let mut buf = Vec::new();
             let _ = s.read_to_end(&mut buf);
             let _ = tx_err.send(buf);
@@ -317,5 +323,29 @@ mod tests {
         assert!(!timed_out);
         assert_eq!(status.and_then(|s| s.code()), Some(0));
         assert_eq!(String::from_utf8_lossy(&out).trim(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_capped_caps_runaway_output() {
+        // 20MB 的子进程:读端在 8MiB 封顶停止读取;读端一关,写端
+        // 收 SIGPIPE 退出(或到点被 kill)——两条路都不许吃超内存
+        let mut c = Command::new("sh")
+            .args(["-c", "head -c 20000000 /dev/zero"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn head");
+        let start = Instant::now();
+        let (_status, _timed_out, out, _) = wait_capped(&mut c, Duration::from_secs(2), None);
+        assert!(
+            (out.len() as u64) <= MAX_PULL_BYTES,
+            "输出必须封顶 8MiB,实得 {}",
+            out.len()
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "不许在 deadline 之后才返回"
+        );
     }
 }

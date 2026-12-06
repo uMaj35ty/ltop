@@ -98,6 +98,70 @@ impl FleetShared {
     }
 }
 
+/// 一轮的账本(两个前端共用):入库 → 失联连击 → 告警评估,
+/// 返回待发事件。曾经 poller(TUI)与 CLI 各抄一份,改一处漏一处。
+fn apply_round(
+    shared: &mut FleetShared,
+    engine: &mut alerts::AlertEngine,
+    miss: &mut HashMap<String, u32>,
+    rounds: Vec<poll::NodeRound>,
+    now: u64,
+) -> Vec<alerts::AlertEvent> {
+    shared.apply(rounds, now);
+    // 逐节点失败连击计数(node-down 用;成功归零)
+    for t in &shared.order {
+        let e = shared
+            .samples
+            .get(t)
+            .map(|x| x.error.is_some())
+            .unwrap_or(true);
+        let m = miss.entry(t.clone()).or_insert(0);
+        if e {
+            *m += 1;
+        } else {
+            *m = 0;
+        }
+    }
+    let evals: Vec<alerts::NodeEval> = shared
+        .order
+        .iter()
+        .map(|t| alerts::NodeEval {
+            target: t,
+            sample: shared.samples.get(t),
+            snap: shared.raws.get(t),
+            miss: miss.get(t).copied().unwrap_or(0),
+        })
+        .collect();
+    let evs = engine.evaluate(&evals, now);
+    shared.alerts = engine.active();
+    evs
+}
+
+/// 事件 → 双语通知话术(TUI/CLI 共用)。键 = "{规则}@{target}",
+/// target 是 @ 后段(rsplit:target 自身可含 @,如 user@host)
+fn alert_notice(ev: alerts::AlertEvent, zh: bool) -> (String, String) {
+    match ev {
+        alerts::AlertEvent::Fire(_, m) | alerts::AlertEvent::ReFire(_, m) => {
+            ("⚠ ltop fleet".to_string(), m)
+        }
+        alerts::AlertEvent::Clear(k) => {
+            // 旧实现 split('@').next() 取到的是规则原文,解除通知
+            // 一直没说是哪台节点恢复了;键 = "{规则}@{target}",规则
+            // 永不含 @,取第一个 @ 之后 = 完整 target(可含 @,如
+            // user@host)——rsplit 反而会把 target 砍半
+            let target = k.split_once('@').map(|(_, t)| t).unwrap_or("");
+            (
+                "✓ ltop fleet".to_string(),
+                crate::pick_s(
+                    zh,
+                    &format!("resolved: {target}"),
+                    &format!("已解除:{target}"),
+                ),
+            )
+        }
+    }
+}
+
 /// 一轮:逐节点并发拉取(每节点一个线程),按节点表顺序返回。
 /// stop 透传给每次 ssh:q 退出时在飞轮次立即收刀。
 fn poll_round(
@@ -171,46 +235,11 @@ fn spawn_poller(
                     Ok(g) => g,
                     Err(_) => return,
                 };
-                s.apply(rounds, now);
-                // 逐节点失败连击计数(node-down 用;成功归零)
-                for t in &s.order {
-                    let e = s.samples.get(t).map(|x| x.error.is_some()).unwrap_or(true);
-                    let m = miss.entry(t.clone()).or_insert(0);
-                    if e {
-                        *m += 1;
-                    } else {
-                        *m = 0;
-                    }
-                }
-                let evals: Vec<alerts::NodeEval> = s
-                    .order
-                    .iter()
-                    .map(|t| alerts::NodeEval {
-                        target: t,
-                        sample: s.samples.get(t),
-                        snap: s.raws.get(t),
-                        miss: miss.get(t).copied().unwrap_or(0),
-                    })
-                    .collect();
-                let evs = engine.evaluate(&evals, now);
-                s.alerts = engine.active();
-                evs
+                apply_round(&mut s, &mut engine, &mut miss, rounds, now)
             };
             // 通知在锁外发:notify-send/osascript 是子进程,不占共享态
             for ev in events {
-                let (title, body) = match ev {
-                    alerts::AlertEvent::Fire(_, m) | alerts::AlertEvent::ReFire(_, m) => {
-                        ("⚠ ltop fleet".to_string(), m)
-                    }
-                    alerts::AlertEvent::Clear(k) => (
-                        "✓ ltop fleet".to_string(),
-                        crate::pick_s(
-                            zh,
-                            &format!("resolved: {}", k.split('@').next().unwrap_or("")),
-                            &format!("已解除:{}", k.split('@').next().unwrap_or("")),
-                        ),
-                    ),
-                };
+                let (title, body) = alert_notice(ev, zh);
                 notify::send(&title, &body);
             }
             // 分片睡眠:stop / refresh / pause 一到即响应,不等满 interval
@@ -468,51 +497,13 @@ fn run_cli(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let events = {
-            state.apply(rounds, now);
-            for t in &state.order {
-                let e = state
-                    .samples
-                    .get(t)
-                    .map(|x| x.error.is_some())
-                    .unwrap_or(true);
-                let m = miss.entry(t.clone()).or_insert(0);
-                if e {
-                    *m += 1;
-                } else {
-                    *m = 0;
-                }
-            }
-            let evals: Vec<alerts::NodeEval> = state
-                .order
-                .iter()
-                .map(|t| alerts::NodeEval {
-                    target: t,
-                    sample: state.samples.get(t),
-                    snap: state.raws.get(t),
-                    miss: miss.get(t).copied().unwrap_or(0),
-                })
-                .collect();
-            let evs = engine.evaluate(&evals, now);
-            state.alerts = engine.active();
-            evs
-        };
+        let events = apply_round(&mut state, &mut engine, &mut miss, rounds, now);
         for ev in events {
-            match ev {
-                alerts::AlertEvent::Fire(_, m) | alerts::AlertEvent::ReFire(_, m) => {
-                    notify::send("⚠ ltop fleet", &m);
-                    println!("⚠ {m}");
-                }
-                alerts::AlertEvent::Clear(k) => {
-                    let m = crate::pick_s(
-                        zh,
-                        &format!("resolved: {}", k.split('@').next().unwrap_or("")),
-                        &format!("已解除:{}", k.split('@').next().unwrap_or("")),
-                    );
-                    notify::send("✓ ltop fleet", &m);
-                    println!("✓ {m}");
-                }
-            }
+            let (title, body) = alert_notice(ev, zh);
+            notify::send(&title, &body);
+            // CLI 行保持旧形态:符号 + 正文(正文已带 "fleet: " 前缀)
+            let sym = title.chars().next().unwrap_or('⚠');
+            println!("{sym} {body}");
         }
         print!(
             "\n[t+{now}] round {}\n{}{}",
@@ -537,7 +528,7 @@ fn render_alerts(state: &FleetShared, zh: bool) -> String {
     let label = crate::pick_s(zh, "active alerts", "活跃告警");
     out.push_str(&format!("{label}: {}\n", state.alerts.len()));
     for (k, _) in &state.alerts {
-        let (rule, target) = k.rsplit_once('@').unwrap_or((k.as_str(), ""));
+        let (rule, target) = k.split_once('@').unwrap_or((k.as_str(), ""));
         out.push_str(&format!("  ⚠ {rule} — {target}\n"));
     }
     out
@@ -810,6 +801,50 @@ mod tests {
     fn help_short_circuits() {
         let o = parse_args(&arglist(&["-h"])).unwrap();
         assert!(o.is_none(), "help 打印后返回 None");
+    }
+
+    #[test]
+    fn apply_round_bookkeeps_misses_and_events() {
+        let nodes = vec![("a".to_string(), "c".to_string())];
+        let mut sh = FleetShared::new(&nodes);
+        let mut eng = alerts::AlertEngine::new(Vec::new(), false);
+        let mut miss: HashMap<String, u32> = HashMap::new();
+        let ok = poll::NodeRound {
+            sample: model::aggregate("a", &model::fixture::snap("h", 1.0, 2.0), 3),
+            raw: Some(model::fixture::snap("h", 1.0, 2.0)),
+        };
+        let ev = apply_round(&mut sh, &mut eng, &mut miss, vec![ok], 10);
+        assert!(ev.is_empty(), "无规则无事件");
+        assert_eq!(sh.round, 1);
+        assert_eq!(miss["a"], 0, "成功轮归零");
+        assert_eq!(sh.alerts.len(), 0);
+        let bad = poll::NodeRound {
+            sample: model::failed("a", "x".into()),
+            raw: None,
+        };
+        apply_round(&mut sh, &mut eng, &mut miss, vec![bad], 20);
+        assert_eq!(miss["a"], 1, "失败轮连击 +1");
+        assert_eq!(sh.last_ok.get("a"), Some(&10), "last_ok 不被失败轮覆盖");
+    }
+
+    #[test]
+    fn alert_notice_maps_events_bilingually() {
+        let (t, b) = alert_notice(alerts::AlertEvent::Fire("r@a".into(), "boom".into()), false);
+        assert_eq!(t, "⚠ ltop fleet");
+        assert_eq!(b, "boom");
+        // target = 键里最后一个 @ 之后的部分(target 可含 @,如 user@host)
+        let (t, b) = alert_notice(
+            alerts::AlertEvent::Clear("alert node-down@user@host".into()),
+            true,
+        );
+        assert_eq!(t, "✓ ltop fleet");
+        assert_eq!(b, "已解除:user@host", "解除通知要报节点");
+        let (t, b) = alert_notice(
+            alerts::AlertEvent::ReFire("r@a".into(), "still".into()),
+            false,
+        );
+        assert_eq!(t, "⚠ ltop fleet");
+        assert_eq!(b, "still");
     }
 
     #[test]

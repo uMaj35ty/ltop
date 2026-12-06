@@ -41,19 +41,30 @@ pub fn osascript_script(title: &str, body: &str) -> String {
     format!("display notification \"{b}\" with title \"{t}\"")
 }
 
-/// 平台缺省发送器:Linux notify-send / macOS osascript,都不在 PATH
-/// 就放弃
+/// 平台缺省发送器:Linux notify-send / macOS osascript,不在 PATH 就
+/// 放弃。spawn 后由一次性线程异步收尸:发送速率有每小时上限,线程
+/// 开销可忽略;通知程序挂死也只占一个线程,**绝不阻塞 poller**——
+/// 旧实现同步 `.output()`,notifier 卡住 = 轮询卡住,违背"发送失败
+/// 绝不拖累轮询"的纪律
 pub fn platform_send(bin: &str, args: &[String]) -> bool {
-    let out = Command::new(bin)
+    let child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .output();
-    matches!(out, Ok(o) if o.status.success())
+        .spawn();
+    match child {
+        Ok(mut c) => {
+            std::thread::spawn(move || {
+                let _ = c.wait(); // 收尸,不留僵尸
+            });
+            true
+        }
+        Err(_) => false,
+    }
 }
 
-/// 按当前平台发一条系统通知;true = 已交给平台(或发送成功)
+/// 按当前平台发一条系统通知;true = 已交给平台(spawn 成功)
 pub fn send(title: &str, body: &str) -> bool {
     let t = crate::sanitize_text(title);
     let b = crate::sanitize_text(body);
@@ -100,5 +111,14 @@ mod tests {
     fn send_survives_missing_binary() {
         // 一个必不存在的可执行名:发送失败返回 false 而非 panic
         assert!(!platform_send("definitely-not-a-binary-xyz", &["x".into()]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn platform_send_spawns_without_blocking() {
+        // spawn 即返回 true,收尸在后台线程;子进程立即退出也不留僵尸
+        let ok = platform_send("/bin/sh", &["-c".into(), "exit 0".into()]);
+        assert!(ok, "spawn 成功即 true");
+        std::thread::sleep(std::time::Duration::from_millis(100)); // 给收尸线程机会
     }
 }
