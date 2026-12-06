@@ -100,6 +100,20 @@ pub fn damp(old: f64, new: f64) -> f64 {
     }
 }
 
+/// Σ 走线数据(纯函数):只取最近 `width` 个样本按峰值归一。
+/// Sparkline 只渲染数据的前 width 个点,240 轮全量喂进去会把最新
+/// 样本截在屏外(120 列终端缺最新 144 轮 ≈ 12 分钟)。
+pub fn spark_bars(hist: &[(f64, f64)], idx: usize, peak: f64, width: usize) -> Vec<u64> {
+    let start = hist.len().saturating_sub(width);
+    hist[start..]
+        .iter()
+        .map(|s| {
+            let v = if idx == 0 { s.0 } else { s.1 };
+            ((v / peak.max(1.0)) * 100.0).clamp(0.0, 100.0) as u64
+        })
+        .collect()
+}
+
 /// 表排序模式:s 键循环;Cfg = fleet.conf/CLI 的声明序
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortMode {
@@ -438,12 +452,7 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
             ("Σ tx ", view.sum_hist.last().map(|s| s.1).unwrap_or(0.0))
         };
         let peak = if idx == 0 { ui.peak.0 } else { ui.peak.1 };
-        let bars: Vec<u64> = view
-            .sum_hist
-            .iter()
-            .map(|s| if idx == 0 { s.0 } else { s.1 })
-            .map(|v| ((v / peak) * 100.0).clamp(0.0, 100.0) as u64)
-            .collect();
+        let bars = spark_bars(&view.sum_hist, idx, peak, spark_w);
         Paragraph::new(Line::from(Span::styled(label.to_string(), dim))).render(
             Rect {
                 x: chunks[row].x,
@@ -667,6 +676,23 @@ mod tests {
         assert!(r.x > 0 && r.width < area.width);
         assert!(r.y > 0 && r.height < area.height);
         assert!(r.right() <= area.right());
+    }
+
+    #[test]
+    fn spark_bars_carry_the_newest_samples() {
+        // 300 轮逐轮涨到峰值:走线只吃最后 width 个,最新样本必须在末端
+        let hist: Vec<(f64, f64)> = (0..300).map(|i| (i as f64, 0.0)).collect();
+        let bars = spark_bars(&hist, 0, 299.0, 100);
+        assert_eq!(bars.len(), 100);
+        assert_eq!(bars[99], 100, "最新样本(峰值)必须在窗口末端");
+        assert_eq!(bars[0], ((200.0 / 299.0) * 100.0) as u64, "窗口头是第 200 轮");
+        // 终端比历史还宽:全量保留,不丢样本
+        let bars = spark_bars(&hist, 0, 299.0, 10_000);
+        assert_eq!(bars.len(), 300);
+        assert_eq!(bars[299], 100);
+        // 峰值下限:peak=0(空窗)时归一不炸
+        let bars = spark_bars(&[(0.0, 0.0)], 1, 0.0, 8);
+        assert_eq!(bars, vec![0]);
     }
 
     #[test]
