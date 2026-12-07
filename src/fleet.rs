@@ -3,8 +3,9 @@
 //! 管理机通过 SSH 周期拉取各节点的 `ltop --json`(schema v1),聚合为
 //! 一张总览表;节点只需已装 ltop(任意 ≥0.2.3 版本),零新增软件。
 //! 模块分工:`model` 纯函数(聚合/错误分类)、`poll` ssh 拉取、
-//! `cfg` fleet.conf、`setup` 密钥 doctor、`ui` TUI 渲染;本文件是
-//! 入口、共享态与两个前端的调度。凭据红线:BatchMode 密钥专用,不存
+//! `sched` 轮询调度(每节点独立节奏,走线与告警按节拍推进)、`cfg`
+//! fleet.conf、`setup` 密钥 doctor、`ui` TUI 渲染;本文件是入口、
+//! 共享态与两个前端的接线。凭据红线:BatchMode 密钥专用,不存
 //! 不问密码(见 SECURITY.md fleet 段)。
 
 mod alerts;
@@ -12,6 +13,7 @@ mod cfg;
 mod model;
 mod notify;
 mod poll;
+mod sched;
 mod setup;
 mod ui;
 
@@ -35,10 +37,13 @@ struct FleetShared {
     samples: HashMap<String, NodeSample>,
     raws: HashMap<String, Snapshot>,
     last_ok: HashMap<String, u64>,
-    /// Σ(非错误节点)rx/tx 走线,每轮一个样本(TUI 走线用)
+    /// 每个节点的入库序号:节拍据此分辨"这一拍有没有新样本"
+    ver: HashMap<String, u64>,
+    /// Σ(非错误节点)rx/tx 走线,每个节拍一个样本(TUI 走线用)
     sum_hist: Vec<(f64, f64)>,
-    /// 当前活跃告警(引擎 active():键+规则原文,poller 每轮更新)
+    /// 当前活跃告警(引擎 active():键+规则原文,每个节拍更新)
     pub alerts: Vec<(String, String)>,
+    /// 已推进的节拍数
     round: u64,
 }
 
@@ -51,31 +56,49 @@ impl FleetShared {
             samples: HashMap::new(),
             raws: HashMap::new(),
             last_ok: HashMap::new(),
+            ver: HashMap::new(),
             sum_hist: Vec::new(),
             alerts: Vec::new(),
             round: 0,
         }
     }
 
-    fn apply(&mut self, rounds: Vec<poll::NodeRound>, now: u64) {
-        let mut sum = (0.0f64, 0.0f64);
-        for r in rounds {
-            let ok = r.sample.error.is_none();
-            if ok {
-                sum.0 += r.sample.rx;
-                sum.1 += r.sample.tx;
-                if let Some(raw) = r.raw {
-                    self.raws.insert(r.sample.target.clone(), raw);
-                }
-                self.last_ok.insert(r.sample.target.clone(), now);
+    /// 一个节点的一次拉取落地:谁先拉完谁先入库,不等别的节点。
+    /// 成功才更新 raw/last_ok
+    fn commit(&mut self, r: poll::NodeRound, now: u64) {
+        if r.sample.error.is_none() {
+            if let Some(raw) = r.raw {
+                self.raws.insert(r.sample.target.clone(), raw);
             }
-            self.samples.insert(r.sample.target.clone(), r.sample);
+            self.last_ok.insert(r.sample.target.clone(), now);
+        }
+        *self.ver.entry(r.sample.target.clone()).or_insert(0) += 1;
+        self.samples.insert(r.sample.target.clone(), r.sample);
+    }
+
+    /// Σ 走线推进一步:合计当前所有非错误节点的最新样本
+    fn push_sum(&mut self) {
+        let mut sum = (0.0f64, 0.0f64);
+        for t in &self.order {
+            if let Some(s) = self.samples.get(t).filter(|s| s.error.is_none()) {
+                sum.0 += s.rx;
+                sum.1 += s.tx;
+            }
         }
         self.round += 1;
         self.sum_hist.push(sum);
         if self.sum_hist.len() > SUM_HIST_CAP {
             self.sum_hist.remove(0);
         }
+    }
+
+    /// 一组拉取一起落地再推进一步(测试的直连路径)
+    #[cfg(test)]
+    fn apply(&mut self, rounds: Vec<poll::NodeRound>, now: u64) {
+        for r in rounds {
+            self.commit(r, now);
+        }
+        self.push_sum();
     }
 
     /// UI 每帧取的小视图:raws 只带本帧要展开的那几个节点(选中行与
@@ -101,8 +124,60 @@ impl FleetShared {
     }
 }
 
-/// 一轮的账本(两个前端共用):入库 → 失联连击 → 告警评估,
-/// 返回待发事件。曾经 poller(TUI)与 CLI 各抄一份,改一处漏一处。
+/// 一个节拍的账本(TUI/CLI 共用):失联连击 → 告警评估 → Σ 走线 →
+/// 活跃告警,返回待发事件。速率类规则只拿"这一拍有新样本"的节点评估:
+/// 同一份样本被连续两拍看到,迟滞会把一次测量算成两次(慢节点、小间隔
+/// 下必然发生);node-down 例外,它数的是节拍不是测量
+fn evaluate(
+    shared: &mut FleetShared,
+    engine: &mut alerts::AlertEngine,
+    miss: &mut HashMap<String, u32>,
+    seen: &mut HashMap<String, u64>,
+    now: u64,
+) -> Vec<alerts::AlertEvent> {
+    // 逐节点失败节拍连击(node-down 用;成功归零)。还没有样本的节点
+    // (首次拉取在飞)不算失联
+    for t in &shared.order {
+        match shared.samples.get(t).map(|x| x.error.is_some()) {
+            Some(true) => *miss.entry(t.clone()).or_insert(0) += 1,
+            Some(false) => {
+                miss.insert(t.clone(), 0);
+            }
+            None => {}
+        }
+    }
+    let evals: Vec<alerts::NodeEval> = shared
+        .order
+        .iter()
+        .map(|t| {
+            let ver = shared.ver.get(t).copied().unwrap_or(0);
+            let fresh = ver > 0 && seen.insert(t.clone(), ver).is_none_or(|old| old != ver);
+            let m = miss.get(t).copied().unwrap_or(0);
+            if fresh {
+                alerts::NodeEval {
+                    target: t,
+                    sample: shared.samples.get(t),
+                    snap: shared.raws.get(t),
+                    miss: m,
+                }
+            } else {
+                alerts::NodeEval {
+                    target: t,
+                    sample: None,
+                    snap: None,
+                    miss: m,
+                }
+            }
+        })
+        .collect();
+    let evs = engine.evaluate(&evals, now);
+    shared.push_sum();
+    shared.alerts = engine.active();
+    evs
+}
+
+/// --once:所有节点同步各拉一次后一起评估(脚本语义)。每一份都是新
+/// 样本,所以不经过"只评估新样本"的闸门
 fn apply_round(
     shared: &mut FleetShared,
     engine: &mut alerts::AlertEngine,
@@ -110,34 +185,10 @@ fn apply_round(
     rounds: Vec<poll::NodeRound>,
     now: u64,
 ) -> Vec<alerts::AlertEvent> {
-    shared.apply(rounds, now);
-    // 逐节点失败连击计数(node-down 用;成功归零)
-    for t in &shared.order {
-        let e = shared
-            .samples
-            .get(t)
-            .map(|x| x.error.is_some())
-            .unwrap_or(true);
-        let m = miss.entry(t.clone()).or_insert(0);
-        if e {
-            *m += 1;
-        } else {
-            *m = 0;
-        }
+    for r in rounds {
+        shared.commit(r, now);
     }
-    let evals: Vec<alerts::NodeEval> = shared
-        .order
-        .iter()
-        .map(|t| alerts::NodeEval {
-            target: t,
-            sample: shared.samples.get(t),
-            snap: shared.raws.get(t),
-            miss: miss.get(t).copied().unwrap_or(0),
-        })
-        .collect();
-    let evs = engine.evaluate(&evals, now);
-    shared.alerts = engine.active();
-    evs
+    evaluate(shared, engine, miss, &mut HashMap::new(), now)
 }
 
 /// 事件 → 双语通知话术(TUI/CLI 共用)。键 = "{规则}@{target}",按第一个
@@ -162,8 +213,7 @@ fn alert_notice(ev: alerts::AlertEvent, zh: bool) -> (String, String) {
     }
 }
 
-/// 一轮:逐节点并发拉取(每节点一个线程),按节点表顺序返回。
-/// stop 透传给每次 ssh:q 退出时在飞轮次立即收刀。
+/// --once 用的一轮:逐节点并发拉取(每节点一个线程),按节点表顺序返回
 fn poll_round(
     nodes: &[(String, String)],
     poll: Duration,
@@ -190,12 +240,17 @@ struct PollerCtl {
     stop: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     refresh: Arc<AtomicBool>,
-    /// 当前轮询间隔(秒):- / + 键在运行中改,每轮睡眠前重读
+    /// 当前轮询间隔(秒):- / + 键在运行中改,下一个节拍生效
     interval: Arc<AtomicU64>,
 }
 
-/// 后台轮询线程:每轮 apply 进共享态;stop 置位后本轮结束即退出;
-/// pause 期间整轮跳过(保持睡眠),refresh 立刻打断睡眠拉一轮
+/// 真拉取:每节点一个 ssh 子进程(调度器到点调用,各在各的线程里)
+fn ssh_fetch(timeout: u64, master: bool, zh: bool) -> sched::FetchFn {
+    Arc::new(move |t, c, stop| poll::pull(t, c, Duration::from_secs(timeout), master, zh, stop))
+}
+
+/// 后台轮询线程(TUI):调度器按真实时钟推进,每个节拍把告警事件发出去。
+/// 通知在锁外发:notify-send/osascript 是子进程,不占共享态
 fn spawn_poller(
     nodes: Vec<(String, String)>,
     timeout: u64,
@@ -206,55 +261,14 @@ fn spawn_poller(
     rules: Vec<alerts::AlertRule>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let poll = Duration::from_secs(timeout);
-        let mut engine = alerts::AlertEngine::new(rules, zh);
-        let mut miss: HashMap<String, u32> = HashMap::new();
-        loop {
-            // 暂停:整轮跳过,200ms 粒度盯 stop(电平信号,可反复进出)
-            while ctl.pause.load(Ordering::Relaxed) {
-                if ctl.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            if ctl.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let rounds = poll_round(&nodes, poll, master, zh, Some(&ctl.stop));
-            // 被退出打断的轮次不进共享态:截断的错误样本会伪造
-            // node-down 连击,还可能在退出路上发出一轮告警通知
-            if ctl.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let now = unix_now();
-            let events = {
-                let mut s = match shared.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                apply_round(&mut s, &mut engine, &mut miss, rounds, now)
-            };
-            // 通知在锁外发:notify-send/osascript 是子进程,不占共享态
+        let on_tick = |events: Vec<alerts::AlertEvent>| {
             for ev in events {
                 let (title, body) = alert_notice(ev, zh);
                 notify::send(&title, &body);
             }
-            // 分片睡眠:stop / refresh / pause 一到即响应,不等满 interval
-            let ticks = ctl.interval.load(Ordering::Relaxed).saturating_mul(5);
-            for _ in 0..ticks {
-                if ctl.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                // refresh 是一次性脉冲:唯一消费者,swap(false) 取走
-                if ctl.refresh.swap(false, Ordering::Relaxed) {
-                    break;
-                }
-                if ctl.pause.load(Ordering::Relaxed) {
-                    break; // 提前结束睡眠,外层 while 接管暂停
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
+        };
+        sched::Sched::new(nodes, ctl, rules, zh, ssh_fetch(timeout, master, zh))
+            .run(&shared, on_tick)
     })
 }
 
@@ -486,7 +500,17 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
-/// CLI 前端:逐轮打印(非 tty 的形态,也是将来无头 daemon 的雏形)
+/// CLI 的告警行:符号 + 正文(正文已带 "fleet: " 前缀);系统通知照发
+fn report_event(ev: alerts::AlertEvent, zh: bool) {
+    let (title, body) = alert_notice(ev, zh);
+    notify::send(&title, &body);
+    let sym = title.chars().next().unwrap_or('⚠');
+    println!("{sym} {body}");
+}
+
+/// CLI 前端:非 tty 的形态(也是将来无头 daemon 的雏形)。`--once` =
+/// 所有节点同步各拉一次后退出;否则常驻,每个节拍打印一张表——与 TUI
+/// 共用同一个调度器,慢节点同样拖不住打印的节奏
 #[allow(clippy::too_many_arguments)]
 fn run_cli(
     nodes: Vec<(String, String)>,
@@ -497,20 +521,13 @@ fn run_cli(
     once: bool,
     alert_rules: Vec<alerts::AlertRule>,
 ) -> Result<()> {
-    let poll = Duration::from_secs(timeout);
-    let mut state = FleetShared::new(&nodes);
-    let mut engine = alerts::AlertEngine::new(alert_rules.clone(), zh);
-    let mut miss: HashMap<String, u32> = HashMap::new();
-    loop {
-        let rounds = poll_round(&nodes, poll, master, zh, None);
+    if once {
+        let mut state = FleetShared::new(&nodes);
+        let mut engine = alerts::AlertEngine::new(alert_rules, zh);
+        let rounds = poll_round(&nodes, Duration::from_secs(timeout), master, zh, None);
         let now = unix_now();
-        let events = apply_round(&mut state, &mut engine, &mut miss, rounds, now);
-        for ev in events {
-            let (title, body) = alert_notice(ev, zh);
-            notify::send(&title, &body);
-            // CLI 行保持旧形态:符号 + 正文(正文已带 "fleet: " 前缀)
-            let sym = title.chars().next().unwrap_or('⚠');
-            println!("{sym} {body}");
+        for ev in apply_round(&mut state, &mut engine, &mut HashMap::new(), rounds, now) {
+            report_event(ev, zh);
         }
         print!(
             "\n[t+{now}] round {}\n{}{}",
@@ -519,11 +536,30 @@ fn run_cli(
             render_alerts(&state, zh)
         );
         std::io::stdout().flush().ok();
-        if once {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_secs(interval));
+        return Ok(());
     }
+    let shared = Mutex::new(FleetShared::new(&nodes));
+    let ctl = PollerCtl {
+        interval: Arc::new(AtomicU64::new(interval)),
+        ..PollerCtl::default()
+    };
+    let on_tick = |events: Vec<alerts::AlertEvent>| {
+        let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in events {
+            report_event(ev, zh);
+        }
+        print!(
+            "\n[t+{}] round {}\n{}{}",
+            unix_now(),
+            g.round,
+            render(&g, zh),
+            render_alerts(&g, zh)
+        );
+        std::io::stdout().flush().ok();
+    };
+    sched::Sched::new(nodes, ctl, alert_rules, zh, ssh_fetch(timeout, master, zh))
+        .run(&shared, on_tick);
+    Ok(())
 }
 
 /// CLI 尾部:活跃告警一行一条(纯展示)
@@ -945,5 +981,70 @@ mod tests {
         let sh = FleetShared::new(&nodes);
         let out = render(&sh, false);
         assert!(out.contains("nas"), "首帧前节点就要在表上: {out:?}");
+    }
+
+    #[test]
+    fn a_sample_is_evaluated_once_not_once_per_tick() {
+        // 迟滞要的是两次"测量":同一份样本跨两拍不能算两次,否则慢节点
+        // (或小间隔下)一次突发就能触发告警
+        let nodes = vec![("a".to_string(), "c".to_string())];
+        let mut sh = FleetShared::new(&nodes);
+        let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeRx(50.0)], false);
+        let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
+        let hot = || poll::NodeRound {
+            sample: model::aggregate("a", &model::fixture::snap("h", 100.0, 0.0), 1),
+            raw: None,
+        };
+        sh.commit(hot(), 1);
+        assert!(
+            evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 1).is_empty(),
+            "第 1 拍:迟滞未满"
+        );
+        assert!(
+            evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 2).is_empty(),
+            "旧样本不推进迟滞"
+        );
+        assert_eq!(sh.round, 2, "节拍照常推进");
+        sh.commit(hot(), 3);
+        let ev = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 3);
+        assert!(
+            matches!(ev.as_slice(), [alerts::AlertEvent::Fire(k, _)] if k.ends_with("@a")),
+            "第二次测量才触发:{ev:?}"
+        );
+    }
+
+    #[test]
+    fn a_node_still_on_its_first_pull_is_not_down() {
+        let nodes = vec![
+            ("fast".to_string(), "c".to_string()),
+            ("slow".to_string(), "c".to_string()),
+        ];
+        let mut sh = FleetShared::new(&nodes);
+        let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeDown], false);
+        let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
+        sh.commit(
+            poll::NodeRound {
+                sample: model::aggregate("fast", &model::fixture::snap("h", 1.0, 1.0), 1),
+                raw: None,
+            },
+            1,
+        );
+        // slow 的首次拉取还在飞:一连几拍没有样本 ≠ 失联
+        for now in 1..6 {
+            let ev = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, now);
+            assert!(ev.is_empty(), "没有样本不该报 node-down:{ev:?}");
+        }
+        assert_eq!(miss.get("slow"), None, "没有样本不记失联");
+        // 拉取失败落地之后才开始数
+        sh.commit(
+            poll::NodeRound {
+                sample: model::failed("slow", "boom".into()),
+                raw: None,
+            },
+            6,
+        );
+        evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 6);
+        assert_eq!(miss["slow"], 1);
+        assert_eq!(sh.sum_hist.len(), 6, "每一拍都有走线样本");
     }
 }

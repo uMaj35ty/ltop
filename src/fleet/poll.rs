@@ -78,6 +78,16 @@ pub fn ssh_args(target: &str, cmd: &str, master: bool, control_path: &str) -> Ve
         "BatchMode=yes".into(),
         "-o".into(),
         "ConnectTimeout=5".into(),
+        // 只读快照用不着的能力一律关掉,不吃用户 ssh 配置里的宽松项:
+        // 不转发 agent(节点被攻破也拿不到管理机上的其他身份)、不开任何
+        // 端口/X11 转发、不跑配置里的 LocalCommand、不要 TTY
+        "-o".into(),
+        "ForwardAgent=no".into(),
+        "-o".into(),
+        "ClearAllForwardings=yes".into(),
+        "-o".into(),
+        "PermitLocalCommand=no".into(),
+        "-T".into(),
     ];
     if master {
         v.extend([
@@ -226,12 +236,17 @@ fn wait_capped(
         }
     };
     // 子进程已死(或被杀),管道写端关闭,读线程必然很快返回
-    let out = rx_out
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap_or_default();
-    let err = rx_err
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap_or_default();
+    // 正常退出:数据要等全(EOF 很快);kill 收场(超时/stop):输出
+    // 本来就不要了,而 ssh 死后 stderr 的写端要等远端拆完通道才关
+    // (实测 ~0.7s),不能让它拖着收尾——短等一下就放弃。读线程最终
+    // 会随 EOF 自己结束,不占锁
+    let cap = if timed_out {
+        Duration::from_millis(150)
+    } else {
+        Duration::from_secs(5)
+    };
+    let out = rx_out.recv_timeout(cap).unwrap_or_default();
+    let err = rx_err.recv_timeout(cap).unwrap_or_default();
     (status, timed_out, out, err)
 }
 
@@ -266,10 +281,26 @@ mod tests {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=5",
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "PermitLocalCommand=no",
+                "-T",
                 "air",
                 "ltop --json"
             ]
         );
+        for must in [
+            "ForwardAgent=no",
+            "ClearAllForwardings=yes",
+            "PermitLocalCommand=no",
+            "-T",
+            "BatchMode=yes",
+        ] {
+            assert!(plain.contains(&must.to_string()), "ssh 参数缺 {must}");
+        }
         let m = ssh_args("a b", "ltop --json", true, "/x/s1");
         assert!(m.windows(2).any(|w| w == ["ControlMaster=auto", "-o"]));
         assert!(m.iter().any(|a| a == "ControlPath=/x/s1"));
@@ -321,6 +352,31 @@ mod tests {
         assert!(
             t0.elapsed() < Duration::from_secs(5),
             "stop 置位必须立刻返回,不等到 deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_pull_ignores_a_lingering_stderr_holder() {
+        // 现实对应:ssh 被杀后,远端拆通道要几百毫秒,stderr 的写端才关。
+        // 用一个攥着 stderr 不放的孙子进程模拟(sleep 继承了管道写端,
+        // 父进程被杀后 EOF 迟迟不来):kill 收场必须短等就返回,不能干等
+        let mut c = Command::new("sh")
+            .args(["-c", "sleep 5 2>&1 & kill $$"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let stop = AtomicBool::new(true);
+        let start = Instant::now();
+        let (_status, timed_out, out, _) =
+            wait_capped(&mut c, Duration::from_secs(30), Some(&stop));
+        assert!(timed_out);
+        assert!(out.is_empty(), "kill 收场不收数据:{out:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "kill 收场被拖着走:{:?}",
+            start.elapsed()
         );
     }
 

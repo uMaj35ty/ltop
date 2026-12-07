@@ -61,6 +61,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **Per-node polling with a fixed beat**: each node is pulled on its own
+  schedule and lands as soon as it answers — one slow or dead node (a
+  retired mDNS name can cost ~10 s per pull) no longer holds the round;
+  the graphs, the round counter and alert evaluation advance every
+  `interval` seconds regardless. Failed nodes retry with a growing
+  backoff (×2, ×4, … capped at 30 s) instead of hammering every beat;
+  **space** pauses polling (in-flight pulls still land), **r** pulls
+  every idle node at once, and `-` / `+` retune the beat live. Rate
+  rules only evaluate fresh samples, so a node answering slower than the
+  beat can neither fire on a stale spike nor clear on stale calm.
+  `--once` keeps the pull-all-in-parallel-then-exit semantics. Measured
+  against real nodes: with a 10 s stalling node in the list, the CLI now
+  prints exactly one table per `interval` (was ~12 s per round at
+  interval 2).
+- **Least-capability ssh argv**: every pull adds `ForwardAgent=no`,
+  `ClearAllForwardings=yes`, `PermitLocalCommand=no` and `-T`, so
+  nothing in the user's ssh config can hand the manager's agent, ports
+  or X11 to a node, and no `LocalCommand` runs on the manager.
+- **serde_json 1.0.157**: picks up the two `RawValue` deserialization
+  fixes (RUSTSEC-2026-0649 / RUSTSEC-2026-0650) — fleet parses snapshots
+  fetched over ssh, i.e. data from other machines.
+- **Quit no longer waits on dying ssh sessions**: after a timeout or
+  stop kill, the pull's pipes are drained with a 150 ms cap instead of
+  waiting for the remote side to tear the channel down (measured
+  ~0.7 s); quitting the TUI/CLI now takes ~0.2 s even with pulls in
+  flight (was ~0.75 s).
 - Poller hardening: per-node ssh children are killed on pull timeout (no
   orphan accumulation), pipes are read concurrently (a full pipe cannot
   stall the child), ControlMaster/ControlPersist reuses authenticated

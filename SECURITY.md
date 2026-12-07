@@ -72,6 +72,13 @@ characters dropped), and the CLI output paths sanitize them explicitly.
   the one-time key installation (`ltop fleet setup`) hands the terminal
   to `ssh-copy-id` and any password prompt belongs to ssh, not ltop.
   There is no `password =` field in `fleet.conf` and none will be added.
+- **Least-capability argv.** Every pull runs ssh with
+  `ForwardAgent=no`, `ClearAllForwardings=yes`, `PermitLocalCommand=no`
+  and `-T` (no TTY), so nothing in the user's ssh config can hand the
+  manager's agent, ports or X11 to a node, and no `LocalCommand` from
+  `~/.ssh/config` runs on the manager. A pulled snapshot is the only
+  thing that comes back; there is no channel back into the manager or
+  onward to other hosts.
 - **No credential library.** fleet shells out to the system `ssh` binary;
   there is no in-process SSH implementation. Host-key verification is
   never relaxed: there is no `StrictHostKeyChecking=no` convenience flag,

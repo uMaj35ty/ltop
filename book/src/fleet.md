@@ -110,12 +110,26 @@ air      4.5KiB  8.9KiB          4    53  2075  ZCode Helper (2.1KiB/s)
 sampling window (the ledger ltop tracks per-process accounting with) —
 not the node's total process count.
 
-A round finishes when every node has answered or timed out, so one slow
-node holds the whole round: the graph then advances at that node's pace
-rather than at `interval`. ssh's connect timeout does not bound name
-resolution — a retired machine whose mDNS name no longer resolves can
-cost ~10 s per round until its name fails. Keep `--timeout` close to
-what you need and drop nodes you retired.
+Polling is per-node: every node is pulled on its own schedule and its
+result lands as soon as it arrives, so one slow or dead node never holds
+the others. The graphs, the round counter and the alert evaluation
+advance on a fixed beat of `interval` seconds regardless of how long
+individual pulls take. A node that fails is retried with a growing
+backoff (interval ×2, ×4, … capped at 30 s) instead of hammering every
+beat, and picking itself back up within one beat once it answers again.
+**space** pauses polling entirely (in-flight pulls still land, the beat
+freezes), **r** pulls every idle node immediately. One consequence of
+the fixed beat: rate rules only count *fresh* samples, so a slow node
+that answers less often than once per beat neither triggers an alert on
+a stale spike nor resets one with stale calm. `--once` keeps the old
+all-nodes-in-parallel-then-exit semantics.
+
+ssh's connect timeout does not bound name resolution — a retired machine
+whose mDNS name no longer resolves can cost ~10 s per pull. With per-node
+scheduling that stall now hits only that node's own cadence (the others
+keep beating), and the failed node backs off instead of retrying every
+interval. Keep `--timeout` close to what you need and drop nodes you
+retired.
 
 ## Alerts
 
