@@ -763,14 +763,26 @@ pub(crate) fn scroll_hint(list_len: usize, off: usize, area: Rect) -> String {
 /// Returns the column rect (data rows only, header row excluded) or None
 /// when the list fits.
 pub(crate) fn scrollbar_col(inner: Rect, len: usize, visible: usize) -> Option<Rect> {
+    scrollbar_col_at(inner, len, visible, 1) // 数据行从表头下一行开始
+}
+
+/// 同 `scrollbar_col`,但数据区起点由调用方给:`header_rows` 是列表顶部的
+/// 非数据行数(有表头的表传 1,告警这类无表头盒传 0——否则整条滚动条
+/// 相对它代表的内容错一行)
+pub(crate) fn scrollbar_col_at(
+    inner: Rect,
+    len: usize,
+    visible: usize,
+    header_rows: u16,
+) -> Option<Rect> {
     if inner.width < 4 || inner.height < 4 || len <= visible.max(1) {
         return None;
     }
     Some(Rect {
         x: inner.right().saturating_sub(1),
-        y: inner.y + 1, // below the table header row
+        y: inner.y + header_rows,
         width: 1,
-        height: inner.height - 1,
+        height: inner.height.saturating_sub(header_rows),
     })
 }
 

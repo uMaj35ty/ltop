@@ -26,7 +26,8 @@ use crate::theme::*;
 use crate::ui::graph::braille_graph;
 use crate::ui::{
     box_frame, centered, disp_w, draw_scrollbar, draw_selected, footer_key, fword, key_span,
-    overlay_rect, scrollbar_col, split_horizontal, text_s, title_line, GraphMode, GRAPH_FLOOR,
+    overlay_rect, scrollbar_col, scrollbar_col_at, split_horizontal, text_s, title_line, GraphMode,
+    GRAPH_FLOOR,
 };
 
 /// 三个盒子的下标:数字键 1/2/3 = 显隐,标题左上角的上标同一个数
@@ -234,7 +235,8 @@ pub struct UiView {
 }
 
 impl UiView {
-    /// 共享态拿不到锁时的空视图(画空盒,不崩)
+    /// 共享态拿不到锁时的空视图(画空盒,不崩;测试也用它搭空视图)
+    #[cfg(test)]
     pub fn empty() -> Self {
         UiView {
             order: Vec::new(),
@@ -495,7 +497,8 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     draw_footer(f, outer[1], ui, zh);
 
     if ui.help {
-        draw_help(f, outer[0], ui, zh);
+        // 回写夹紧后的滚动量:否则一路 ↓ 攒出来的余量要按同样多次 ↑ 才退得回
+        ui.help_scroll = draw_help(f, outer[0], ui, zh);
     } else if let Some(t) = ui.detail.clone() {
         ui.detail_scroll = draw_detail(f, outer[0], view, ui, &t, zh);
     }
@@ -934,10 +937,10 @@ fn selected_lines(
     }
     let mut cells = node_cells(s, target);
     cells[0] = Span::styled(clean.clone(), bold(accent()));
-    // 浮层第一列是选中锚点竖条,整行右移一列:末列让出一列才不出省略号
+    // 浮层画在锚点竖条右侧(比表行右移一列):名称列让出一列,后面的
+    // 数字字段才能逐列对齐表头("数字留在各自的表头下面")
     let mut overlay_cols = *cols;
-    let last = overlay_cols.len() - 1;
-    overlay_cols[last] = overlay_cols[last].saturating_sub(1);
+    overlay_cols[0] = overlay_cols[0].saturating_sub(1);
     let mut groups: Vec<Vec<Span>> = Vec::new();
     let host = crate::sanitize_text(&s.hostname);
     if !host.is_empty() && host != clean {
@@ -1028,7 +1031,9 @@ fn draw_nodes(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bo
     if inner.width < 4 || inner.height < 2 {
         return;
     }
-    let visible = cap.max(1);
+    // 实际画出的行数(选中浮层占两行时比 cap 少一):滚动条据它判断溢出,
+    // len==cap 且浮层激活时 +N 提示与滚动条要同时出现
+    let visible = shown.saturating_sub(off).max(1);
     let bar = scrollbar_col(inner, len, visible);
     let table_w = inner.width - u16::from(bar.is_some());
     let cols = node_cols(table_w);
@@ -1129,7 +1134,7 @@ fn draw_alerts(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: b
     let vis = inner.height as usize;
     let off = ui.scroll[BOX_ALERTS].min(n.saturating_sub(vis));
     ui.scroll[BOX_ALERTS] = off;
-    let bar = scrollbar_col(inner, n, vis);
+    let bar = scrollbar_col_at(inner, n, vis, 0);
     let text_w = (inner.width - u16::from(bar.is_some())) as usize;
     let lines: Vec<Line> = sorted
         .iter()
@@ -2343,12 +2348,24 @@ mod tests {
         let t = text_of(&l[1]);
         assert!(t.contains("last ok 5s ago"), "{t}");
 
-        // 第一行仍是表格行本身:选中哪台,哪台的数字就还在各自的表头下
+        // 第一行仍是表格行本身:选中哪台,哪台的数字就还在各自的表头下。
+        // 对齐方式 = 浮层的名称列比表行窄 1(锚点竖条占掉内 x 那一格),
+        // 浮层整体画在 x+1 → 后续数字字段与表头逐列对齐
         let cols = node_cols(96);
         let l = selected_lines(&view, "node1", &cols, 96, false);
-        let row = text_of(&node_line(view.samples.get("node1"), "node1", &cols, 96));
+        let w0 = |ln: &Line| disp_w(&ln.spans[0].content);
+        let row = node_line(view.samples.get("node1"), "node1", &cols, 96);
+        assert_eq!(
+            w0(&l[0]) + 1,
+            w0(&row),
+            "浮层名称列窄 1(竖条占位),数字列才能落在表头下"
+        );
+        // 除宽度外,同一份数据、同一列序
         let over = text_of(&l[0]);
-        assert_eq!(over.trim_end(), row.trim_end(), "同一份数据,同列对齐");
+        let row_t = text_of(&row);
+        for f in over.split_whitespace() {
+            assert!(row_t.contains(f), "浮层字段 {f:?} 不在表行里");
+        }
         assert!(!over.contains('…'), "{over:?}");
         // 宽盒:表里放不下的事实全在
         let l = selected_lines(&view, "node1", &node_cols(200), 200, false);

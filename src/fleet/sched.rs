@@ -4,8 +4,8 @@
 //! 整个 fleet 的刷新拖到它的节奏上(实测一台名字解析不出来的退役机器
 //! 每轮白等 10 秒,interval=2 实际 12 秒一轮)。现在:
 //! - 拉取:每个节点一份排期,到点各起一个线程,拉完立刻入库,不等别人;
-//!   失败的节点按 间隔 ×2、×4 … 退避重试(封顶 30 秒),离线的机器
-//!   不再每个间隔都来撞一次;r 键 / 暂停恢复立刻拉一次;
+//!   失败的节点按 间隔 ×2、×4 … 退避重试(封顶 max(间隔, 30 秒)),离线
+//!   的机器不再每个间隔都来撞一次;r 键 / 暂停恢复立刻拉一次;
 //! - 节拍:Σ 走线与告警评估每 interval 推进一次,与节点快慢无关;
 //! - 对齐:正常节点在节拍前"上次耗时 + 余量"启动,新样本正好赶在节拍前
 //!   落地(等间隔盲拉会让每一拍用的都是一整个间隔前的旧数)。
@@ -182,16 +182,18 @@ impl Sched {
         }
         // 错过的节拍只补一次:机器刚从睡眠里醒不来一阵连拍
         self.next_tick = now + interval;
-        let events = match shared.lock() {
-            Ok(mut g) => evaluate(
-                &mut g,
-                &mut self.engine,
-                &mut self.miss,
-                &mut self.seen,
-                unix_now(),
-            ),
-            Err(_) => Vec::new(),
+        // 锁中毒(持锁线程曾 panic)不该瘫痪整个数据面:取回内部数据继续
+        let mut g = match shared.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
         };
+        let events = evaluate(
+            &mut g,
+            &mut self.engine,
+            &mut self.miss,
+            &mut self.seen,
+            unix_now(),
+        );
         Step {
             stopped: false,
             ticked: true,
@@ -245,9 +247,11 @@ impl Sched {
             let (ok, took) = match s.handle.take().and_then(|h| h.join().ok()) {
                 Some((round, took)) => {
                     let ok = round.sample.error.is_none();
-                    if let Ok(mut g) = shared.lock() {
-                        g.commit(round, unix_now());
-                    }
+                    let mut g = match shared.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    g.commit(round, unix_now());
                     (ok, Some(took))
                 }
                 // 线程 panic = 这次没拉到:按失败记(走退避),耗时沿用旧值
@@ -261,16 +265,18 @@ impl Sched {
 
     /// 到下一个事件(节拍或某节点到点)还有多久,封顶 SLICE
     fn next_wake(&self, now: Instant) -> Duration {
+        if self.paused {
+            // 暂停期间 next_tick 停在过去,不特判的话 wake=0 → 2ms 空转
+            return SLICE;
+        }
         let interval = Duration::from_secs(self.interval);
         let mut wake = self.next_tick.saturating_duration_since(now);
-        if !self.paused {
-            for s in &self.slots {
-                if s.handle.is_some() || s.kick {
-                    continue;
-                }
-                if let Some(d) = wait_left(s, self.next_tick, interval, now) {
-                    wake = wake.min(d);
-                }
+        for s in &self.slots {
+            if s.handle.is_some() || s.kick {
+                continue;
+            }
+            if let Some(d) = wait_left(s, self.next_tick, interval, now) {
+                wake = wake.min(d);
             }
         }
         wake.min(SLICE).max(Duration::from_millis(2))

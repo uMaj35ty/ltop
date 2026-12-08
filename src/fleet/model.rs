@@ -48,6 +48,8 @@ pub enum FailKind {
     RemoteCmd,
     /// 远端起来了但输出不是 schema v1 快照
     BadSnapshot,
+    /// 输出超过读端 8 MiB 上限(--cmd 在快照之外还打印了东西)
+    TooBig,
     /// 超过单节点拉取时限
     Timeout,
     /// 其余(本地 ssh 缺失等)
@@ -133,6 +135,7 @@ pub fn fail_parts(zh: bool, kind: FailKind, target: &str, detail: &str) -> NodeF
         FailKind::BadSnapshot => {
             crate::pick_s(zh, "not a schema-v1 snapshot", "不是 schema v1 快照")
         }
+        FailKind::TooBig => crate::pick_s(zh, "output over the 8 MiB cap", "输出超过 8 MiB 上限"),
         FailKind::Timeout => crate::pick_s(zh, "pull timed out", "拉取超时"),
         FailKind::Other => crate::pick_s(zh, "pull failed", "拉取失败"),
     };
@@ -207,12 +210,36 @@ pub fn failed_parts(target: &str, fail: NodeFail) -> NodeSample {
 pub fn aggregate(target: &str, snap: &Snapshot, latency_ms: u64) -> NodeSample {
     let mut rx = 0.0;
     let mut tx = 0.0;
+    // bond/bridge 的成员口与主口共享同一 MAC、上报同一份计数器(同一批
+    // 字节出现在 2-3 个接口上);schema v1 没有 slave 标记(节点可以低到
+    // 0.2.3),管理机侧只能按"同 MAC + 同速率"把镜像口去重。只对非零
+    // 速率生效:一堆闲置口的 0 互不影响本就为零的和
+    let mut counted: Vec<(&str, u64, u64)> = Vec::new();
     for i in &snap.net.interfaces {
         if i.name == "lo" {
             continue;
         }
+        if !i.rx_bps.is_finite() || !i.tx_bps.is_finite() {
+            continue;
+        }
+        let key = (i.rx_bps.to_bits(), i.tx_bps.to_bits());
+        if i.rx_bps > 0.0 && !i.mac.is_empty() {
+            let dup = counted
+                .iter()
+                .any(|(m, r, t)| *m == i.mac && (*r, *t) == key);
+            if dup {
+                continue;
+            }
+            counted.push((&i.mac, key.0, key.1));
+        }
         rx += i.rx_bps;
         tx += i.tx_bps;
+    }
+    if !rx.is_finite() {
+        rx = 0.0;
+    }
+    if !tx.is_finite() {
+        tx = 0.0;
     }
     let top = snap
         .procs
@@ -463,5 +490,58 @@ mod tests {
         assert!(t.ends_with('…'));
         assert_eq!(t.chars().count(), 6);
         assert_eq!(truncate("short", 10), "short");
+    }
+
+    #[test]
+    fn aggregate_dedupes_mirrored_interfaces_and_ignores_non_finite() {
+        let mut s = fixture::snap("n", 100.0, 50.0);
+        // bond/bridge 镜像口:同 MAC、同一份计数器 → 同一批字节不能算两遍
+        s.net.interfaces.push(crate::snapshot::IfaceSnapshot {
+            name: "bond0".into(),
+            operstate: "up".into(),
+            speed_mbps: None,
+            duplex: None,
+            mac: "aa:aa".into(),
+            addresses: vec![],
+            rx_bps: 100.0,
+            tx_bps: 50.0,
+            session_rx: 0,
+            session_tx: 0,
+            alive_rx: 0,
+            alive_tx: 0,
+        });
+        // 与 en0 无关的另一块网卡:照常计入
+        s.net.interfaces.push(crate::snapshot::IfaceSnapshot {
+            name: "eth1".into(),
+            operstate: "up".into(),
+            speed_mbps: None,
+            duplex: None,
+            mac: "bb:bb".into(),
+            addresses: vec![],
+            rx_bps: 7.0,
+            tx_bps: 3.0,
+            session_rx: 0,
+            session_tx: 0,
+            alive_rx: 0,
+            alive_tx: 0,
+        });
+        // 非有限值(理论可达):不进合计,inf 不许污染走线
+        s.net.interfaces.push(crate::snapshot::IfaceSnapshot {
+            name: "weird".into(),
+            operstate: "up".into(),
+            speed_mbps: None,
+            duplex: None,
+            mac: "cc:cc".into(),
+            addresses: vec![],
+            rx_bps: f64::INFINITY,
+            tx_bps: 0.0,
+            session_rx: 0,
+            session_tx: 0,
+            alive_rx: 0,
+            alive_tx: 0,
+        });
+        let n = aggregate("t", &s, 1);
+        assert_eq!(n.rx, 107.0, "镜像口去重后 = en0 + eth1");
+        assert_eq!(n.tx, 53.0);
     }
 }

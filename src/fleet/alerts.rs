@@ -112,6 +112,10 @@ pub fn parse_alert_line(line: &str) -> Option<AlertRule> {
         }
         "proc" => {
             let name = it.next()?;
+            if name.contains('@') {
+                // 名字里的 @ 会撞坏 "规则@节点" 状态键(见 ui::split_key)
+                return None;
+            }
             let metric = it.next()?;
             let dir = it.next()?;
             if dir != ">" || metric != "net" {
@@ -189,11 +193,16 @@ struct RuleState {
 }
 
 /// 告警引擎:规则集 + 每状态键的状态
+/// 基线预热拍数:新入表节点的前几份快照只建基线不报 new-device
+const BASELINE_WARMUP: u32 = 3;
+
 pub struct AlertEngine {
     pub rules: Vec<AlertRule>,
     states: HashMap<String, RuleState>,
     /// LAN 基线:target → 已见设备标识集(首轮全部入基线,不告警)
     known: HashMap<String, std::collections::HashSet<String>>,
+    /// 每节点已见快照数(NewDevice 基线预热用)
+    baseline_rounds: HashMap<String, u32>,
     pub hysteresis: u32,
     pub cooldown_s: u64,
     pub node_down_rounds: u32,
@@ -213,6 +222,7 @@ impl AlertEngine {
             node_down_rounds: 3,
             max_per_hour: 20,
             sent_win: std::collections::VecDeque::new(),
+            baseline_rounds: HashMap::new(),
             zh,
         }
     }
@@ -220,13 +230,16 @@ impl AlertEngine {
     /// 规则对单节点的本轮判定(纯函数)
     fn verdict(rule: &AlertRule, n: &NodeEval) -> Verdict {
         match rule {
+            // 速率类与 proc/conn 同一口径:错误样本携带的 0.0 不是测量
+            // (节点明明超阈值,失联两拍却被"解除")——按 NoData 冻结,
+            // 失联本身由 node-down 报告
             AlertRule::NodeRx(v) => match n.sample {
-                Some(s) => Verdict::Hold(s.rx > *v),
-                None => Verdict::NoData,
+                Some(s) if s.error.is_none() => Verdict::Hold(s.rx > *v),
+                _ => Verdict::NoData,
             },
             AlertRule::NodeTx(v) => match n.sample {
-                Some(s) => Verdict::Hold(s.tx > *v),
-                None => Verdict::NoData,
+                Some(s) if s.error.is_none() => Verdict::Hold(s.tx > *v),
+                _ => Verdict::NoData,
             },
             AlertRule::ProcNet(name, v) => match fresh_snap(n) {
                 Some(s) => {
@@ -287,24 +300,32 @@ impl AlertEngine {
                 // new-device 特例:基线增量判定
                 let mut fresh_ids: Vec<String> = Vec::new();
                 let v = if matches!(rule, AlertRule::NewDevice) {
-                    match n.snap {
+                    // 与 proc/conn 规则同一守门员:失联轮拿旧快照充数,会把
+                    // 活跃的 new-device 错误解除
+                    match fresh_snap(n) {
                         Some(s) => {
+                            // 基线预热:节点刚入表/刚重启时 ARP 表往往只有
+                            // 网关一台,后续邻居陆续浮现——前几份快照只入
+                            // 基线不告警,否则"老设备"逐个误报 new-device
+                            let rounds = self
+                                .baseline_rounds
+                                .entry(n.target.to_string())
+                                .or_insert(0);
+                            *rounds += 1;
+                            let warming = *rounds <= BASELINE_WARMUP;
                             let entry = self.known.entry(n.target.to_string()).or_default();
                             let mut fresh = 0;
                             for nb in &s.lan.neighbours {
                                 let id = Self::dev_id(nb);
                                 if !entry.contains(&id) {
                                     entry.insert(id.clone());
-                                    fresh_ids.push(id);
+                                    if !warming {
+                                        fresh_ids.push(id);
+                                    }
                                     fresh += 1;
                                 }
                             }
-                            if entry.len() as u32 == fresh as u32 && fresh > 0 {
-                                // 首轮全量入基线,不告警
-                                Verdict::Hold(false)
-                            } else {
-                                Verdict::Hold(fresh > 0)
-                            }
+                            Verdict::Hold(!warming && fresh > 0)
                         }
                         None => Verdict::NoData,
                     }
@@ -694,11 +715,19 @@ mod tests {
             is_self: false,
             tracked: false,
         });
-        {
-            let nodes = [node_eval("a", None, Some(&snap), 0)];
-            assert!(eng.evaluate(&nodes, 0).is_empty(), "首轮全量入基线");
+        // 基线预热:前 3 份快照只入基线不告警——刚入表的节点 ARP 常常
+        // 只有网关,邻居是陆续浮现的(老的"首轮全量"判定对"首轮只见
+        // 网关"的节点,会把后续每台老设备都误报成 new-device)。
+        // new-device 走 fresh_snap 守门:喂一份 ok 样本,像生产路径一样
+        let ok = sample(0.0, 0.0);
+        for now in [0u64, 1, 2] {
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+            assert!(
+                eng.evaluate(&nodes, now).is_empty(),
+                "第 {now} 拍在预热期,必须静默"
+            );
         }
-        // 新增一台:触发
+        // 预热结束,新增一台:触发
         snap.lan.neighbours.push(crate::snapshot::NeighborSnapshot {
             ip: "192.168.1.10".into(),
             mac: None,
@@ -709,7 +738,7 @@ mod tests {
             tracked: false,
         });
         {
-            let nodes = [node_eval("a", None, Some(&snap), 0)];
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
             let ev = eng.evaluate(&nodes, 5);
             let AlertEvent::Fire(_, m) = ev.first().expect("新设备瞬时触发") else {
                 panic!("应为 Fire: {ev:?}")
@@ -717,7 +746,7 @@ mod tests {
             // 通知必须报出设备(基线那台的 mac 已见过,这条是新见的 .10)
             assert!(m.contains("192.168.1.10@en0"), "通知带设备标识: {m}");
             // 同样的设备:解除(瞬时事件的天然收尾)
-            let nodes = [node_eval("a", None, Some(&snap), 0)];
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
             assert!(matches!(
                 eng.evaluate(&nodes, 10).first(),
                 Some(AlertEvent::Clear(_))
@@ -856,6 +885,36 @@ mod tests {
         assert!(
             matches!(ev.first(), Some(AlertEvent::Fire(_, _))),
             "ipv6 命中: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn an_outage_never_clears_an_active_rate_alert() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeRx(50.0)], false);
+        let hot = sample(100.0, 0.0);
+        // 两拍成立 → Fire
+        let nodes = [node_eval("a", Some(&hot), None, 0)];
+        assert!(eng.evaluate(&nodes, 0).is_empty());
+        assert!(matches!(
+            eng.evaluate(&nodes, 1).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        // 节点失联:错误样本携带的 rx=0.0 不是测量——冻结,不许"解除"
+        let dead = model::failed("a", "pull timed out".into());
+        for now in [2u64, 3, 4, 5] {
+            let nodes = [node_eval("a", Some(&dead), None, 0)];
+            let ev = eng.evaluate(&nodes, now);
+            assert!(
+                !ev.iter().any(|e| matches!(e, AlertEvent::Clear(_))),
+                "失联第 {now} 拍发出了 Clear: {ev:?}"
+            );
+        }
+        // 恢复且仍超阈值:重提(Fire→ReFire 语义),不是"新告警"
+        let nodes = [node_eval("a", Some(&hot), None, 0)];
+        let ev = eng.evaluate(&nodes, 6);
+        assert!(
+            ev.is_empty() || matches!(ev.first(), Some(AlertEvent::ReFire(_, _))),
+            "恢复轮: {ev:?}"
         );
     }
 }

@@ -156,6 +156,22 @@ fn run_ssh(
         }
     };
     let (status, timed_out, out, err) = wait_capped(&mut child, timeout, stop);
+    // 读端 8 MiB 封顶后截断的 JSON 必然解析失败,报"不是快照"会把人引去
+    // 查 schema——真正的原因是 --cmd 在快照之外还打印了东西
+    if out.len() as u64 >= MAX_PULL_BYTES {
+        return Fetch::Fail {
+            fail: fail_parts(
+                crate::cli_lang_zh(),
+                FailKind::TooBig,
+                target,
+                &crate::pick_s(
+                    crate::cli_lang_zh(),
+                    "is --cmd printing more than one JSON snapshot?",
+                    "--cmd 是不是在快照之外还打印了东西?",
+                ),
+            ),
+        };
+    }
     let stdout = String::from_utf8_lossy(&out).into_owned();
     let stderr = String::from_utf8_lossy(&err).into_owned();
     let zh = crate::cli_lang_zh();
@@ -195,7 +211,7 @@ const MAX_PULL_BYTES: u64 = 8 * 1024 * 1024;
 /// 带截止时间的子进程等待:两个读线程吃管道,主线程轮询 try_wait,
 /// 到点或 stop 置位即 kill + wait(子进程死了管道自然 EOF,读线程
 /// 随即收尾)。返回 (退出状态, 是否超时, stdout, stderr)。
-fn wait_capped(
+pub(crate) fn wait_capped(
     child: &mut Child,
     timeout: Duration,
     stop: Option<&AtomicBool>,

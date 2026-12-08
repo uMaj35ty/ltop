@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 
 use super::cfg::DEFAULT_CMD;
 use super::model::{fail_text, version_at_least, FailKind};
-use super::poll::{pull_raw, Fetch};
+use super::poll::{pull_raw, wait_capped, Fetch};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -115,11 +115,20 @@ pub fn run(args: &[String]) -> Result<()> {
     );
 
     // ② 一次性授权(TTY 原样交给 ssh-copy-id,密码只发生在 ssh 自己的提示符里)
-    let has_copy_id = Command::new("ssh-copy-id")
-        .arg("--help")
-        .output()
-        .map(|o| o.status.success() || !o.stdout.is_empty() || !o.stderr.is_empty())
-        .unwrap_or(false);
+    // 全模块其他子进程都有超时,这个探针也不例外(PATH 上挂住的
+    // ssh-copy-id 壳不许拖死 setup)
+    let has_copy_id = (|| {
+        let mut c = Command::new("ssh-copy-id")
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let (st, _timed_out, out, err) = wait_capped(&mut c, SETUP_TIMEOUT, None);
+        Some(st.is_some_and(|s| s.success()) || !out.is_empty() || !err.is_empty())
+    })()
+    .unwrap_or(false);
     if has_copy_id {
         println!(
             "{}",
@@ -220,21 +229,33 @@ pub fn run(args: &[String]) -> Result<()> {
     let pub_text = pub_text.trim();
     let remote_cmd = match &remote_path {
         Some(p) => format!("{p} --json"),
-        None => format!(
-            "{cmd} {}",
-            crate::pick_s(
-                zh,
-                "(PATH may not resolve here — replace with the full path)",
-                "(此处 PATH 可能解析不到 — 请换成全路径)"
-            )
-        ),
+        None => cmd.clone(),
     };
     println!("\n{}", crate::pick_s(
         zh,
         "[4/4] optional hardening — replace the bare pubkey in the node's ~/.ssh/authorized_keys with a line locked to exactly this command (even a leaked key can then only read metrics):",
         "[4/4] 可选硬化 — 把节点 ~/.ssh/authorized_keys 里刚装的裸公钥换成下面这行(锁死为单条命令,密钥泄漏也只能读指标):"
     ));
-    println!("command=\"{remote_cmd}\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding {pub_text}");
+    // authorized_keys 的 command= 是双引号字符串:值里的引号与反斜杠
+    // 必须转义,否则一行硬化被 sshd 解析成两截、静默失效
+    let cmd_escaped = remote_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    println!(
+        "command=\"{cmd_escaped}\",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty {pub_text}"
+    );
+    if remote_path.is_none() {
+        println!(
+            "{}",
+            crate::pick_s(
+                zh,
+                &format!(
+                    "      NOTE: the line above embeds {cmd:?} as-is — replace it with the full remote path (try: command -v {bin})"
+                ),
+                &format!(
+                    "      注意:上面这行里 {cmd:?} 是原样写入的——请换成远端全路径(可用: command -v {bin})"
+                )
+            )
+        );
+    }
     println!(
         "\n{}",
         crate::pick_s(

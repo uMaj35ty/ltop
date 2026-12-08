@@ -25,8 +25,18 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::ui::disp_w;
+
 use model::NodeSample;
 use snapshot::Snapshot;
+
+/// interval/timeout 的上界(秒):u64::MAX 会让 Instant + Duration 直接
+/// panic,而且 1 小时以上的轮询间隔没有现实意义
+const MAX_SECS: u64 = 3600;
+
+fn clamp_secs(v: u64) -> u64 {
+    v.clamp(1, MAX_SECS)
+}
 
 use crate::snapshot;
 
@@ -303,6 +313,27 @@ pub struct FleetOpts {
     pub save: bool,
 }
 
+/// --host/--cmd 会原样写进 fleet.conf:控制字符(换行/回车/NUL)能凭一次
+/// --save 注入任意行,解析期直接拒掉
+fn reject_control_chars(v: &str) -> Result<()> {
+    if v.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
+        bail!(
+            "{}",
+            crate::pick_s(
+                zh_lazy(),
+                "ltop fleet: --host/--cmd must not contain control characters (newline/CR/NUL)",
+                "ltop fleet: --host/--cmd 不能含控制字符(换行/回车/NUL)",
+            )
+        );
+    }
+    Ok(())
+}
+
+/// parse_args 还没拿到 zh,单独取一次
+fn zh_lazy() -> bool {
+    crate::cli_lang_zh()
+}
+
 /// None = 已打印 help(正常退出路径)
 pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
     let zh = crate::cli_lang_zh();
@@ -325,6 +356,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     "--host needs a target",
                     "--host 需要一个目标",
                 ))?;
+                reject_control_chars(v)?;
                 hosts.push((v.clone(), cmd.clone()));
                 i += 1;
             }
@@ -334,6 +366,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     .get(i + 1)
                     .context(crate::pick_s(zh, "--cmd needs a value", "--cmd 需要一个值"))?
                     .clone();
+                reject_control_chars(&v)?;
                 match hosts.last_mut() {
                     Some(h) => h.1 = v,
                     None => cmd = v,
@@ -361,7 +394,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                             "--interval needs a number of seconds",
                             "--interval 需要一个秒数",
                         ))?
-                        .max(1),
+                        .clamp(1, MAX_SECS),
                 );
                 i += 1;
             }
@@ -374,7 +407,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                             "--timeout needs a number of seconds",
                             "--timeout 需要一个秒数",
                         ))?
-                        .max(1),
+                        .clamp(1, MAX_SECS),
                 );
                 i += 1;
             }
@@ -475,8 +508,8 @@ pub fn run(args: &[String]) -> Result<()> {
             )
         );
     }
-    let interval = opts.interval.unwrap_or(conf.interval).max(1);
-    let timeout = opts.timeout.unwrap_or(conf.timeout).max(1);
+    let interval = clamp_secs(opts.interval.unwrap_or(conf.interval));
+    let timeout = clamp_secs(opts.timeout.unwrap_or(conf.timeout));
     let master = conf.master;
     let nodes: Vec<(String, String)> = conf
         .nodes
@@ -529,33 +562,57 @@ fn run_cli(
         for ev in apply_round(&mut state, &mut engine, &mut HashMap::new(), rounds, now) {
             report_event(ev, zh);
         }
-        print!(
+        let mut out = std::io::stdout().lock();
+        let ok = writeln!(
+            &mut out,
             "\n[t+{now}] round {}\n{}{}",
             state.round,
             render(&state, zh),
             render_alerts(&state, zh)
-        );
-        std::io::stdout().flush().ok();
+        )
+        .is_ok()
+            && out.flush().is_ok();
+        if !ok {
+            bail!(crate::pick_s(
+                zh,
+                "ltop fleet: stdout closed before the table was written",
+                "ltop fleet: 表还没写完 stdout 就关闭了",
+            ));
+        }
         return Ok(());
     }
-    let shared = Mutex::new(FleetShared::new(&nodes));
+    let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
     let ctl = PollerCtl {
         interval: Arc::new(AtomicU64::new(interval)),
         ..PollerCtl::default()
     };
-    let on_tick = |events: Vec<alerts::AlertEvent>| {
-        let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+    // Rust 忽略 SIGPIPE:下游(head)退出后 println! 会 panic。管道一断
+    // 就置 stop 安静收场,和 q 退出同一条路(drain 在飞的拉取)
+    let stop = Arc::clone(&ctl.stop);
+    let shared_for_tick = Arc::clone(&shared);
+    let on_tick = move |events: Vec<alerts::AlertEvent>| {
+        let (round, table, tail) = {
+            let g = shared_for_tick.lock().unwrap_or_else(|e| e.into_inner());
+            (g.round, render(&g, zh), render_alerts(&g, zh))
+        };
         for ev in events {
             report_event(ev, zh);
         }
-        print!(
+        let mut out = std::io::stdout().lock();
+        let ok = writeln!(
+            &mut out,
             "\n[t+{}] round {}\n{}{}",
             unix_now(),
-            g.round,
-            render(&g, zh),
-            render_alerts(&g, zh)
-        );
-        std::io::stdout().flush().ok();
+            round,
+            table,
+            tail
+        )
+        .is_ok()
+            && out.flush().is_ok();
+        drop(out);
+        if !ok {
+            stop.store(true, Ordering::Relaxed);
+        }
     };
     sched::Sched::new(nodes, ctl, alert_rules, zh, ssh_fetch(timeout, master, zh))
         .run(&shared, on_tick);
@@ -676,7 +733,10 @@ fn run_tui(
                 shared
                     .lock()
                     .map(|s| s.view(&want, now, ctl.interval.load(Ordering::Relaxed)))
-                    .unwrap_or_else(|_| ui::UiView::empty())
+                    .unwrap_or_else(|e| {
+                        let s = e.into_inner();
+                        s.view(&want, now, ctl.interval.load(Ordering::Relaxed))
+                    })
             };
             // 展示序按当前排序模式算;选中/移动都锚定 target 字符串
             let displayed = ui::sorted_order(&view.order, &view.samples, ui.sort);
@@ -771,27 +831,55 @@ fn run_tui(
     })();
 
     ctl.stop.store(true, Ordering::Relaxed);
-    let _ = poller.join();
+    let poller_gone = poller.join().is_err();
     drop(terminal);
     restore();
     std::io::stdout().flush().ok();
+    if poller_gone {
+        // TUI 里 poller 崩溃曾被 join() 静默吞掉:画面停在 …、退出码 0、
+        // 零诊断。panic 本身的报错已经在 stderr,这里补一条指引
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                "ltop fleet: the poller thread crashed — the panic details are above",
+                "ltop fleet: 轮询线程崩溃了——panic 详情见上方输出",
+            )
+        );
+    }
     res
+}
+
+/// 按显示宽度补齐(CJK 双宽,{:<24} 按字符数补会把表格挤歪)
+fn pad_w(s: &str, w: usize) -> String {
+    let dw = disp_w(s);
+    if dw >= w {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(w - dw))
+    }
 }
 
 /// CLI 总览表(非 tty 形态)。远端字符串全部 sanitize 后才落表。
 fn render(state: &FleetShared, zh: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<24} {:>10} {:>10} {:>10} {:>6} {:>6}  {}\n",
-        "node", "rx", "tx", "net procs", "conns", "ms", "top talker"
+        "{} {:>10} {:>10} {:>10} {:>6} {:>6}  {}\n",
+        pad_w("node", 24),
+        "rx",
+        "tx",
+        "net procs",
+        "conns",
+        "ms",
+        "top talker"
     ));
     for target in &state.order {
         let Some(r) = state.samples.get(target) else {
-            out.push_str(&format!("{target:<24} …\n"));
+            out.push_str(&format!("{} …\n", pad_w(target, 24)));
             continue;
         };
         match &r.error {
-            Some(e) => out.push_str(&format!("{:<24} ⚠ {}\n", r.target, e.text())),
+            Some(e) => out.push_str(&format!("{} ⚠ {}\n", pad_w(&r.target, 24), e.text())),
             None => {
                 let (tn, tv) = r
                     .top
@@ -804,8 +892,8 @@ fn render(state: &FleetShared, zh: bool) -> String {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into());
                 out.push_str(&format!(
-                    "{:<24} {:>10} {:>10} {:>10} {:>6} {:>6}  {} ({}/s)\n",
-                    host,
+                    "{} {:>10} {:>10} {:>10} {:>6} {:>6}  {} ({}/s)\n",
+                    pad_w(&host, 24),
                     crate::fmt_human(r.rx),
                     crate::fmt_human(r.tx),
                     r.procs,
@@ -864,6 +952,36 @@ mod tests {
         assert!(o.save);
         assert!(o.once);
         assert!(parse_args(&arglist(&["--theme"])).is_err(), "--theme 缺值");
+    }
+
+    #[test]
+    fn control_chars_in_host_or_cmd_are_rejected() {
+        // --host/--cmd 会原样写进 fleet.conf:换行 = 凭一次 --save 注入任意行
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            assert!(parse_args(&arglist(&["--host", bad])).is_err(), "{bad:?}");
+            assert!(
+                parse_args(&arglist(&["--host", "a", "--cmd", bad])).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(parse_args(&arglist(&["--host", "a b", "--cmd", "x y"])).is_ok());
+    }
+
+    #[test]
+    fn interval_and_timeout_are_clamped() {
+        assert_eq!(clamp_secs(0), 1);
+        assert_eq!(clamp_secs(5), 5);
+        assert_eq!(
+            clamp_secs(u64::MAX),
+            3600,
+            "Instant + Duration 会溢出 panic"
+        );
+        // 解析端同样钳住
+        let o = parse_args(&arglist(&["--interval", "999999999999", "--timeout", "0"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.interval, Some(3600));
+        assert_eq!(o.timeout, Some(1));
     }
 
     #[test]

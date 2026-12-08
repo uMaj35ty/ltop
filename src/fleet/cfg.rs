@@ -79,21 +79,28 @@ impl FleetConf {
 
     pub fn parse(text: &str) -> FleetConf {
         let mut conf = FleetConf::default();
-        let mut cmd_for: HashMap<String, String> = HashMap::new();
+        // target → (cmd 值, 原始行);node 行可以写在 cmd 行之后,解析完再挂接
+        let mut cmd_for: HashMap<String, (String, String)> = HashMap::new();
         for line in text.lines() {
             conf.apply_line(line, &mut cmd_for);
         }
-        // cmd 行与 node 行顺序无关:收尾统一挂接
         for n in &mut conf.nodes {
-            if let Some(c) = cmd_for.get(&n.target) {
+            if let Some((c, _)) = cmd_for.get(&n.target) {
                 n.cmd = Some(c.clone());
+            }
+        }
+        // 没挂上任何节点的 cmd 行(先写了 cmd、节点还没入表,或节点已删)
+        // 原样留在 extra——否则下一次 --save 会静默删掉用户的手写行
+        for (target, (_, raw)) in cmd_for {
+            if !conf.nodes.iter().any(|n| n.target == target) {
+                conf.extra.push(raw);
             }
         }
         conf
     }
 
     /// 单行消化;`cmd_for` 暂存 cmd 行,解析结束再按 target 挂接
-    fn apply_line(&mut self, line: &str, cmd_for: &mut HashMap<String, String>) {
+    fn apply_line(&mut self, line: &str, cmd_for: &mut HashMap<String, (String, String)>) {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             self.extra.push(line.to_string());
@@ -152,7 +159,7 @@ impl FleetConf {
             k if k.starts_with("cmd ") => {
                 let target = k[4..].trim().to_string();
                 if !target.is_empty() && !value.is_empty() {
-                    cmd_for.insert(target, value);
+                    cmd_for.insert(target, (value, line.to_string()));
                 } else {
                     self.extra.push(line.to_string());
                 }
@@ -256,7 +263,6 @@ fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<(
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let existing = fs::metadata(path).ok().map(|m| m.permissions());
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -264,14 +270,8 @@ fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<(
             .open(&tmp)?;
         f.write_all(content.as_bytes())?;
     }
-    match existing {
-        Some(p) => {
-            let _ = fs::set_permissions(&tmp, p);
-        }
-        None => {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-    }
+    // 永远 0600:继承既有权限会把历史上 world-readable 的文件一直留宽
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -382,15 +382,31 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, "新文件显式 0600");
         assert_eq!(fs::read_to_string(&p).unwrap(), "node = a\n");
 
+        // 既有文件的宽权限也收紧:节点表暴露内网拓扑,历史遗留的
+        // world-readable 不该永远留宽
         fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
         write_atomic_0600(&p, "node = b\n").unwrap();
         let mode = fs::metadata(&p).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644, "既有文件权限存续");
+        assert_eq!(mode & 0o777, 0o600, "既有文件也收到 0600");
 
         // 同一进程第三次写:tmp 名带序号,不再撞 create_new
         write_atomic_0600(&p, "node = c\n").unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "node = c\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_orphan_cmd_line_survives_a_save() {
+        // 先手写 cmd、节点还没入表(或节点已删):行原样进 extra,
+        // 下一次 --save 不许把它静默删掉
+        let c = FleetConf::parse("node = a\ncmd ghost = /opt/ltop --json\n");
+        let text = c.content();
+        assert!(text.contains("cmd ghost = /opt/ltop --json"), "{text}");
+        assert!(text.contains("node = a\n"));
+        // 节点后来入表了,cmd 正常挂接且不重复
+        let c = FleetConf::parse("cmd ghost = /opt/ltop --json\nnode = ghost\n");
+        assert_eq!(c.nodes[0].cmd.as_deref(), Some("/opt/ltop --json"));
+        assert_eq!(c.content().matches("cmd ghost").count(), 1);
     }
 }
