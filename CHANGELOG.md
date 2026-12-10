@@ -35,6 +35,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   the main monitor's (³alerts is a full-width strip along the bottom), so
   every frame line runs from one window edge to the other; on narrow
   terminals the footer drops whole keys instead of cutting a label.
+- **Alert details and mouse interaction**: ³alerts rows carry the
+  current measurement inline (`rx 318KiB > 100K` / `down 4 beats` —
+  refreshed every beat, the same caliber as the notifications) and
+  **enter** opens a per-alert detail: rule, node, fired-at and duration,
+  the live measurement, the refire count and cooldown tier, the last
+  notification time, with enter jumping to that node's detail. The
+  engine now exposes per-alert state (message/since/refires) instead of
+  discarding it after the notification. Mouse support (the main TUI's
+  habits): click to focus a box, click rows to select, double-click for
+  the detail, wheel to scroll, nodes-scrollbar track-click paging and
+  thumb dragging, popups close on outside click. The ³alerts ↑/↓ now
+  select rows instead of just scrolling.
 - **`ltop serve` — the second pull source**: a small read-only HTTP
   endpoint on a node that keeps the sampler warm and answers
   `GET /json` with the latest schema-v1 snapshot — fleet pulls return

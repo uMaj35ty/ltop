@@ -186,6 +186,10 @@ struct RuleState {
     /// Some(ts) = 已激活(迟滞跨过)
     active_since: Option<u64>,
     last_sent: Option<u64>,
+    /// 最新一次"成立拍"的现状话术(rx 318KiB > 100K / 4 拍失联 / 新设备
+    /// 列表):激活期间每拍刷新,失联冻结期保留旧值——详情弹窗与行内
+    /// 富化读它,而不是只在通知里出现一次就丢
+    last_message: String,
     /// 持续激活期间的重提次数:冷却逐次翻倍(封顶 16×),把小时预算
     /// 让给新告警——否则常离线节点的 node-down 每 10min 一提,一小
     /// 时就把 20 条预算吃光,新告警的通知被静默丢弃(实测复现)
@@ -334,12 +338,16 @@ impl AlertEngine {
                 } else {
                     Self::verdict(rule, n)
                 };
+                let holding = matches!(v, Verdict::Hold(true));
+                // tail 在 states 借用前算好(只对成立的拍有信息量)
+                let tail = self.state_tail(rule, n, &fresh_ids);
                 let st = self.states.entry(key.clone()).or_insert(RuleState {
                     hits: 0,
                     misses: 0,
                     active_since: None,
                     last_sent: None,
                     refires: 0,
+                    last_message: String::new(),
                 });
                 match v {
                     // 无数据整段冻结:不推进迟滞、不发事件——对着旧
@@ -365,6 +373,12 @@ impl AlertEngine {
                     st.active_since = Some(now);
                     st.last_sent = None;
                     st.refires = 0;
+                }
+                // 激活期间每个"成立拍"都刷新现状话术:详情弹窗/行内富化
+                // 显示的是当前测量,不是上次通知时刻的旧值;失联冻结期
+                // (NoData)不进这个分支,旧话术保留
+                if st.active_since.is_some() && holding {
+                    st.last_message = tail;
                 }
                 // 迟滞解除
                 if st.active_since.is_some() && st.misses >= hyst {
@@ -417,56 +431,28 @@ impl AlertEngine {
     /// 事件话术(双语,已 sanitize——数据源是远端/LAN 字符串)。
     /// `fresh_ids` = new-device 本轮新见设备的标识("m:mac"/"i:ip@iface"),
     /// 只在通知里报出设备,不然用户收到告警也不知道是谁
-    fn describe(
-        &self,
-        rule: &AlertRule,
-        n: &NodeEval,
-        _since: u64,
-        fresh_ids: &[String],
-    ) -> String {
-        let node = crate::sanitize_text(n.target);
+    /// 现状话术(不含规则短语与节点名):激活期间每拍刷新到
+    /// RuleState.last_message,详情弹窗/行内富化/通知共用一套口径
+    fn state_tail(&self, rule: &AlertRule, n: &NodeEval, fresh_ids: &[String]) -> String {
         let zh = self.zh;
-        let (head, tail) = match rule {
-            AlertRule::NodeRx(v) => (
-                crate::pick_s(zh, "rx over threshold", "收包超阈值"),
+        match rule {
+            AlertRule::NodeRx(_) | AlertRule::NodeTx(_) => {
+                let (kind, v) = match rule {
+                    AlertRule::NodeRx(_) => ("rx", n.sample.map(|s| s.rx).unwrap_or(0.0)),
+                    _ => ("tx", n.sample.map(|s| s.tx).unwrap_or(0.0)),
+                };
+                let thr = match rule {
+                    AlertRule::NodeRx(v) | AlertRule::NodeTx(v) => *v,
+                    _ => 0.0,
+                };
                 crate::pick_s(
                     zh,
-                    &format!(
-                        "rx {} > {}",
-                        crate::fmt_human(n.sample.map(|s| s.rx).unwrap_or(0.0)),
-                        rate_str(*v)
-                    ),
-                    &format!(
-                        "rx {} > {}",
-                        crate::fmt_human(n.sample.map(|s| s.rx).unwrap_or(0.0)),
-                        rate_str(*v)
-                    ),
-                ),
-            ),
-            AlertRule::NodeTx(v) => (
-                crate::pick_s(zh, "tx over threshold", "发包超阈值"),
-                crate::pick_s(
-                    zh,
-                    &format!(
-                        "tx {} > {}",
-                        crate::fmt_human(n.sample.map(|s| s.tx).unwrap_or(0.0)),
-                        rate_str(*v)
-                    ),
-                    &format!(
-                        "tx {} > {}",
-                        crate::fmt_human(n.sample.map(|s| s.tx).unwrap_or(0.0)),
-                        rate_str(*v)
-                    ),
-                ),
-            ),
-            AlertRule::ProcNet(name, v) => (
-                crate::pick_s(zh, "process network burst", "进程流量超阈值"),
-                format!("{name} > {}", rate_str(*v)),
-            ),
-            AlertRule::ConnIp(ip) => (
-                crate::pick_s(zh, "connection to watched IP", "出现到关注 IP 的连接"),
-                ip.clone(),
-            ),
+                    &format!("{kind} {} > {}", crate::fmt_human(v), rate_str(thr)),
+                    &format!("{kind} {} > {}", crate::fmt_human(v), rate_str(thr)),
+                )
+            }
+            AlertRule::ProcNet(name, v) => format!("{name} > {}", rate_str(*v)),
+            AlertRule::ConnIp(ip) => ip.clone(),
             AlertRule::NewDevice => {
                 // id = "m:<mac>" | "i:<ip>@<iface>":剥掉前缀再展示
                 let names: Vec<String> = fresh_ids
@@ -484,16 +470,41 @@ impl AlertEngine {
                 if names.len() > 3 {
                     shown.push(format!("+{}", names.len() - 3));
                 }
-                (
-                    crate::pick_s(zh, "new LAN device", "LAN 出现新设备"),
-                    shown.join(", "),
-                )
+                shown.join(", ")
             }
-            AlertRule::NodeDown => (
-                crate::pick_s(zh, "node unreachable", "节点持续失联"),
-                String::new(),
+            AlertRule::NodeDown => crate::pick_s(
+                zh,
+                &format!("down {} beats", n.miss),
+                &format!("{} 拍失联", n.miss),
             ),
-        };
+        }
+    }
+
+    fn describe(
+        &self,
+        rule: &AlertRule,
+        n: &NodeEval,
+        _since: u64,
+        fresh_ids: &[String],
+    ) -> String {
+        let node = crate::sanitize_text(n.target);
+        let zh = self.zh;
+        let head = match rule {
+            AlertRule::NodeRx(_) => (crate::pick_s(zh, "rx over threshold", "收包超阈值"),),
+            AlertRule::NodeTx(_) => (crate::pick_s(zh, "tx over threshold", "发包超阈值"),),
+            AlertRule::ProcNet(_, _) => {
+                (crate::pick_s(zh, "process network burst", "进程流量超阈值"),)
+            }
+            AlertRule::ConnIp(_) => (crate::pick_s(
+                zh,
+                "connection to watched IP",
+                "出现到关注 IP 的连接",
+            ),),
+            AlertRule::NewDevice => (crate::pick_s(zh, "new LAN device", "LAN 出现新设备"),),
+            AlertRule::NodeDown => (crate::pick_s(zh, "node unreachable", "节点持续失联"),),
+        }
+        .0;
+        let tail = self.state_tail(rule, n, fresh_ids);
         let prefix = crate::pick_s(zh, "fleet", "fleet");
         if tail.is_empty() {
             format!("{prefix}: {head} — {node}")
@@ -502,20 +513,44 @@ impl AlertEngine {
         }
     }
 
-    /// 当前活跃告警(UI/CLI 展示用):键与话术
-    pub fn active(&self) -> Vec<(String, String)> {
-        let mut v: Vec<(String, String)> = self
+    /// 当前活跃告警(UI/CLI 展示与详情弹窗用):键/规则/节点/现状话术/
+    /// 触发时刻/重提档位,按 (节点, 规则) 排序
+    pub fn active(&self) -> Vec<AlertActive> {
+        let mut v: Vec<AlertActive> = self
             .states
             .iter()
             .filter(|(_, s)| s.active_since.is_some())
-            .map(|(k, _)| {
-                let rule_txt = k.split('@').next().unwrap_or("").to_string();
-                (k.clone(), rule_txt)
+            .map(|(k, s)| {
+                let (rule, target) = crate::fleet::ui::split_key(k);
+                AlertActive {
+                    key: k.clone(),
+                    rule,
+                    target,
+                    message: s.last_message.clone(),
+                    since: s.active_since.unwrap_or(0),
+                    refires: s.refires,
+                    last_sent: s.last_sent,
+                }
             })
             .collect();
-        v.sort();
+        v.sort_by(|a, b| a.target.cmp(&b.target).then_with(|| a.rule.cmp(&b.rule)));
         v
     }
+}
+
+/// 一条活跃告警的完整状态(详情弹窗与行内富化的数据源)
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlertActive {
+    pub key: String,
+    pub rule: String,
+    pub target: String,
+    /// 最新现状话术(rx 318KiB > 100K / 4 拍失联 / 新设备列表)
+    pub message: String,
+    /// 触发时刻(unix 秒)
+    pub since: u64,
+    /// 激活期间的重提次数(冷却 = 600s << min(refires, 4))
+    pub refires: u32,
+    pub last_sent: Option<u64>,
 }
 
 #[cfg(test)]
@@ -886,6 +921,45 @@ mod tests {
             matches!(ev.first(), Some(AlertEvent::Fire(_, _))),
             "ipv6 命中: {ev:?}"
         );
+    }
+
+    #[test]
+    fn active_alerts_carry_state_for_the_detail_view() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeRx(50.0)], false);
+        let hot = sample(100.0, 0.0);
+        let nodes = [node_eval("a", Some(&hot), None, 0)];
+        assert!(eng.evaluate(&nodes, 100).is_empty());
+        let act = eng.evaluate(&nodes, 101);
+        assert!(matches!(act.first(), Some(AlertEvent::Fire(_, _))));
+        // active() 给出详情弹窗要的全套字段:现状话术每拍刷新、触发时刻、
+        // 重提档位;排序按 (节点, 规则)
+        let a = &eng.active()[0];
+        assert_eq!(a.target, "a");
+        assert_eq!(a.rule, "alert node rx > 50");
+        assert!(
+            a.message.contains("100") && a.message.contains("50"),
+            "现状话术: {}",
+            a.message
+        );
+        assert_eq!(a.since, 101);
+        assert_eq!(a.refires, 0);
+        // 继续成立:话术跟着新测量走
+        let hot2 = sample(200.0, 0.0);
+        let nodes = [node_eval("a", Some(&hot2), None, 0)];
+        eng.evaluate(&nodes, 102);
+        let a = &eng.active()[0];
+        assert!(a.message.contains("200"), "话术随测量刷新: {}", a.message);
+    }
+
+    #[test]
+    fn node_down_state_line_counts_beats() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeDown], false);
+        let dead = || node_eval("a", None, None, 3);
+        for now in 0..5u64 {
+            eng.evaluate(&[dead()], now);
+        }
+        let a = &eng.active()[0];
+        assert!(a.message.contains("3"), "失联拍数进现状话术: {}", a.message);
     }
 
     #[test]

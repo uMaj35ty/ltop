@@ -787,7 +787,7 @@ pub(crate) fn scrollbar_col_at(
 }
 
 /// thumb row inside the scrollbar column for a clamped offset
-fn scrollbar_thumb_row(col: Rect, len: usize, off: usize, visible: usize) -> u16 {
+pub(crate) fn scrollbar_thumb_row(col: Rect, len: usize, off: usize, visible: usize) -> u16 {
     let track = col.height.saturating_sub(2); // rows between the arrows
     if track == 0 {
         return col.y + 1;
@@ -2303,7 +2303,7 @@ pub(crate) fn overlay_rect(inner: Rect, y: u16) -> Option<Rect> {
 }
 
 /// selection wash for the current palette (see `selection_bg_over`)
-fn selection_bg() -> Color {
+pub(crate) fn selection_bg() -> Color {
     let pal = palette();
     selection_bg_over(download().at(0.12), pal.bg, pal.text)
 }

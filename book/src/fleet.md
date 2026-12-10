@@ -74,8 +74,12 @@ from one window edge to the other. Box keys follow the main TUI's habits:
 **1/2/3** show or hide a box, **←/→** move the focus between boxes, **z**
 zoom the focused box.
 
-- **↑/↓** select a node (selection follows the node through re-sorts);
-  with ³alerts focused they scroll the alert list
+- **↑/↓** select a node (selection follows the node through re-sorts) or,
+  with ³alerts focused, the alert row
+- **enter** with ³alerts focused opens the alert's detail: rule, node,
+  when it fired and for how long, the current measurement (refreshed
+  every beat), the refire count and cooldown tier, the last notification
+  time — and **enter** again jumps to that node's own detail
 - **enter** node detail — per-interface rates (busiest first, idle
   interfaces folded into a count), LAN/disk numbers and the top-5
   processes by network activity, rebuilt live from the node's last good
@@ -99,6 +103,13 @@ view.
 
 The TUI starts in the theme saved by the main ltop view; `--theme <file>`
 loads another one for the session.
+
+Mouse support mirrors the keyboard: click a box to focus it, click a row
+in ²nodes / ³alerts to select it, double-click to open the detail, wheel
+scrolls the focused box's content, and the nodes scrollbar supports
+track-click paging and thumb dragging. Inside popups, the wheel scrolls
+and a click outside closes them. (Under tmux, events only reach ltop
+when tmux's own mouse mode is off.)
 
 Non-interactive runs (`--once`, or stdout not a terminal) print one table
 per round instead — the same output a headless deployment (cron/systemd

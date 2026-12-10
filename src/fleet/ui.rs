@@ -19,16 +19,235 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthChar;
 
 use super::model::NodeSample;
-use crate::app::{fmt_dur, local_time_str};
+use crate::app::{fmt_dur, local_time_str, local_time_str_at};
 use crate::config::Config;
 use crate::snapshot::Snapshot;
 use crate::theme::*;
 use crate::ui::graph::braille_graph;
 use crate::ui::{
     box_frame, centered, disp_w, draw_scrollbar, draw_selected, footer_key, fword, key_span,
-    overlay_rect, scrollbar_col, scrollbar_col_at, split_horizontal, text_s, title_line, GraphMode,
-    GRAPH_FLOOR,
+    overlay_rect, scrollbar_col, scrollbar_col_at, scrollbar_thumb_row, selection_bg,
+    split_horizontal, text_s, title_line, GraphMode, GRAPH_FLOOR,
 };
+
+// ---- 鼠标 ----
+
+/// 弹窗内边距后的内容矩形(命中判断用)
+fn inner_of(r: Rect) -> Option<Rect> {
+    (r.width >= 3 && r.height >= 3).then(|| Rect {
+        x: r.x + 1,
+        y: r.y + 1,
+        width: r.width - 2,
+        height: r.height - 2,
+    })
+}
+
+/// nodes 表几何(绘制与鼠标命中共用):cap/off/visible 与滚动条列
+fn nodes_geom(ui: &UiState, view: &UiView, outer: Rect) -> (usize, usize, usize, Option<Rect>) {
+    let displayed = sorted_order(&view.order, &view.samples, ui.sort);
+    let len = displayed.len();
+    let cap = rows_capacity(outer.height);
+    let sel = displayed.iter().position(|t| *t == ui.sel_target);
+    let off = follow(ui.scroll[BOX_NODES], sel, len, cap);
+    let shown = rows_end(off, sel, len, cap);
+    let inner = inner_of(outer).unwrap_or(outer);
+    let visible = shown.saturating_sub(off).max(1);
+    (len, off, visible, scrollbar_col(inner, len, visible))
+}
+
+/// 屏幕行 → nodes 表里的节点(header 占一行,选中行占两行)
+fn node_at(ui: &UiState, view: &UiView, outer: Rect, row: u16) -> Option<String> {
+    let inner = inner_of(outer)?;
+    if row <= inner.y || row >= inner.bottom() {
+        return None;
+    }
+    let displayed = sorted_order(&view.order, &view.samples, ui.sort);
+    let cap = rows_capacity(outer.height);
+    let sel = displayed.iter().position(|t| *t == ui.sel_target);
+    let off = follow(ui.scroll[BOX_NODES], sel, displayed.len(), cap);
+    let shown = rows_end(off, sel, displayed.len(), cap);
+    let mut y = inner.y + 1;
+    for (i, t) in displayed.iter().enumerate().take(shown).skip(off) {
+        let h = if Some(i) == sel { 2 } else { 1 };
+        if row >= y && row < y + h {
+            return Some((*t).clone());
+        }
+        y += h;
+    }
+    None
+}
+
+/// 屏幕行 → ³alerts 里的告警 key(每行一行高,无表头)
+fn alert_at(ui: &UiState, view: &UiView, outer: Rect, row: u16) -> Option<String> {
+    let inner = inner_of(outer)?;
+    if row < inner.y || row >= inner.bottom() {
+        return None;
+    }
+    let rows = alert_rows(view);
+    let vis = inner.height as usize;
+    let off = ui.scroll[BOX_ALERTS].min(rows.len().saturating_sub(vis));
+    rows.get((row - inner.y) as usize + off)
+        .map(|a| a.key.clone())
+}
+
+/// 弹窗滚轮(帮助/节点详情/告警详情各自的味道)
+fn scroll_modal(ui: &mut UiState, d: i32) {
+    if ui.help {
+        ui.help_scroll = (ui.help_scroll as i32 + d).max(0) as u16;
+    } else if ui.detail.is_some() {
+        ui.detail_scroll = (ui.detail_scroll as i32 + d * 2).max(0) as u16;
+    } else if ui.alert_detail.is_some() {
+        ui.alert_detail_scroll = (ui.alert_detail_scroll as i32 + d * 2).max(0) as u16;
+    }
+}
+
+fn close_modal(ui: &mut UiState) {
+    ui.help = false;
+    ui.detail = None;
+    ui.alert_detail = None;
+    ui.popup_rect = None;
+}
+
+/// 鼠标事件入口(事件循环把所有 Mouse 事件交到这里)。优先级:弹窗
+/// (滚轮滚动 / 弹窗外点击关闭)> 滚动条拖拽 > 盒子命中(点击换焦点、
+/// 点行选中、双击行开详情、滚轮滚内容)
+pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEvent) {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (col, row) = (m.column, m.row);
+    let dbl = ui.last_click.is_some_and(|(t0, c0, r0)| {
+        t0.elapsed() < std::time::Duration::from_millis(400) && c0 == col && r0 == row
+    });
+    match m.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            ui.last_click = Some((std::time::Instant::now(), col, row));
+        }
+        MouseEventKind::Up(MouseButton::Left) => ui.sb_drag = None,
+        _ => {}
+    }
+    if let Some(rect) = ui.popup_rect {
+        let inside = col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom();
+        match m.kind {
+            MouseEventKind::ScrollUp => scroll_modal(ui, -1),
+            MouseEventKind::ScrollDown => scroll_modal(ui, 1),
+            MouseEventKind::Down(MouseButton::Left) if !inside => close_modal(ui),
+            _ => {}
+        }
+        return;
+    }
+    // nodes 滚动条拖拽(抓手在 Down 时记录,Drag 沿途映射回偏移)
+    if let MouseEventKind::Drag(MouseButton::Left) = m.kind {
+        if let Some(grab) = ui.sb_drag {
+            if let Some(outer) = ui.boxes[BOX_NODES].filter(|r| inner_of(*r).is_some()) {
+                let (len, _off, visible, bar) = nodes_geom(ui, view, outer);
+                if let Some(bar) = bar {
+                    let track = bar.height.saturating_sub(2);
+                    if track > 0 && len > visible {
+                        let row = row as i32;
+                        let grab = grab as i32;
+                        let thumb = (row + grab - bar.y as i32 - 1).max(0) as usize;
+                        let off = thumb * (len - visible) / usize::from(track.max(1));
+                        ui.scroll[BOX_NODES] = off.min(len - visible);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    match m.kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let d: i32 = if m.kind == MouseEventKind::ScrollUp {
+                -3
+            } else {
+                3
+            };
+            for (idx, box_r) in ui.boxes.iter().enumerate() {
+                let Some(r) = box_r else { continue };
+                let hit = col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
+                if !hit {
+                    continue;
+                }
+                match idx {
+                    BOX_NODES => {
+                        ui.scroll[BOX_NODES] = (ui.scroll[BOX_NODES] as i32 + d).max(0) as usize;
+                    }
+                    BOX_ALERTS => {
+                        ui.scroll[BOX_ALERTS] = (ui.scroll[BOX_ALERTS] as i32 + d).max(0) as usize;
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            // 命中的盒子优先级:alerts(条状,内嵌于下缘)> nodes > fleet
+            let hit_alerts = ui.boxes[BOX_ALERTS]
+                .filter(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom());
+            let hit_nodes = ui.boxes[BOX_NODES]
+                .filter(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom());
+            if let Some(outer) = hit_alerts {
+                ui.focus = BOX_ALERTS;
+                if let Some(inner) = inner_of(outer) {
+                    if col == inner.right() - 1 {
+                        // alerts 自己的滚动条(溢出时才有):暂不做拖拽,滚轮已覆盖
+                    } else if let Some(key) = alert_at(ui, view, outer, row) {
+                        let prev = ui.sel_alert.clone();
+                        ui.sel_alert = Some(key.clone());
+                        if dbl && prev == Some(key.clone()) {
+                            ui.alert_detail = Some(key);
+                            ui.alert_detail_scroll = 0;
+                        }
+                    }
+                }
+                return;
+            }
+            if let Some(outer) = hit_nodes {
+                ui.focus = BOX_NODES;
+                if inner_of(outer).is_none() {
+                    return;
+                }
+                {
+                    let (len, off, visible, bar) = nodes_geom(ui, view, outer);
+                    if let Some(bar) = bar {
+                        if col == bar.x {
+                            // 滚动条:点箭头/轨道翻页,点滑块进入拖拽
+                            let thumb = scrollbar_thumb_row(bar, len, off, visible);
+                            let track = bar.height.saturating_sub(2);
+                            if row == bar.y {
+                                ui.scroll[BOX_NODES] = off.saturating_sub(visible.max(1));
+                            } else if row >= bar.bottom() - 1 {
+                                ui.scroll[BOX_NODES] =
+                                    (off + visible.max(1)).min(len.saturating_sub(1));
+                            } else if row == thumb {
+                                ui.sb_drag = Some(thumb.saturating_sub(row));
+                            } else if row > bar.y && row < bar.bottom() - 1 && track > 0 {
+                                // 点轨道:直接跳到该位置
+                                let pos = (row - bar.y - 1) as usize;
+                                ui.scroll[BOX_NODES] =
+                                    (pos * (len - visible) / usize::from(track)).min(len - visible);
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(node) = node_at(ui, view, outer, row) {
+                        let prev = ui.sel_target.clone();
+                        ui.sel_target = node.clone();
+                        if dbl && prev == node {
+                            ui.detail = Some(node);
+                            ui.detail_scroll = 0;
+                        }
+                    }
+                }
+                return;
+            }
+            if let Some(r) = ui.boxes[BOX_FLEET] {
+                if col >= r.x && col < r.right() && row >= r.y && row < r.bottom() {
+                    ui.focus = BOX_FLEET;
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 /// 三个盒子的下标:数字键 1/2/3 = 显隐,标题左上角的上标同一个数
 pub const BOX_FLEET: usize = 0;
@@ -103,8 +322,21 @@ pub struct UiState {
     pub zoom: Option<usize>,
     /// Σ 走线的画法:跟随主 config 的 graph_net
     pub graph: GraphMode,
-    /// 各盒子的滚动偏移(nodes 的偏移跟着选中行走,alerts 由 ↑↓ 推)
+    /// 各盒子的滚动偏移(nodes 的偏移跟着选中行走,alerts 由 ↑↓/选中推)
     pub scroll: [usize; BOX_COUNT],
+    /// ³alerts 选中行(锚 key,与 sel_target 同款防跳行;None = 未选)
+    pub sel_alert: Option<String>,
+    /// 打开的告警详情弹窗(锚 key;None = 关闭)
+    pub alert_detail: Option<String>,
+    pub alert_detail_scroll: u16,
+    /// 各盒矩形(draw 每帧写入;鼠标命中用)
+    pub boxes: [Option<Rect>; BOX_COUNT],
+    /// 鼠标双击检测(上次左键按下时刻与位置)
+    pub last_click: Option<(std::time::Instant, u16, u16)>,
+    /// nodes 滚动条拖拽中的抓手偏移(滑块行 - 光标行)
+    pub sb_drag: Option<u16>,
+    /// 最近一次弹窗矩形(弹窗外点击关闭)
+    pub popup_rect: Option<Rect>,
 }
 
 impl UiState {
@@ -125,6 +357,13 @@ impl UiState {
             zoom: None,
             graph: Config::load().graph_net,
             scroll: [0; BOX_COUNT],
+            sel_alert: None,
+            alert_detail: None,
+            alert_detail_scroll: 0,
+            boxes: [None; BOX_COUNT],
+            last_click: None,
+            sb_drag: None,
+            popup_rect: None,
         }
     }
 
@@ -196,6 +435,30 @@ impl UiState {
         self.focus = self.next_visible(self.focus, step);
     }
 
+    /// ³alerts 选中行移动(↑↓;锚 key 防跳行;滚动的跟随在 draw 里做)
+    pub fn move_alert_sel(&mut self, view: &UiView, d: i32) {
+        let rows = alert_rows(view);
+        if rows.is_empty() {
+            self.sel_alert = None;
+            return;
+        }
+        let idx = self
+            .sel_alert
+            .as_deref()
+            .and_then(|k| rows.iter().position(|a| a.key == k));
+        let next = match idx {
+            None => {
+                if d < 0 {
+                    rows.len() - 1
+                } else {
+                    0
+                }
+            }
+            Some(i) => ((i as i32 + d).max(0) as usize).min(rows.len() - 1),
+        };
+        self.sel_alert = Some(rows[next].key.clone());
+    }
+
     /// z:放大/还原持有焦点的盒子
     pub fn toggle_zoom(&mut self) {
         self.zoom = if self.zoom == Some(self.focus) {
@@ -223,12 +486,12 @@ pub struct UiView {
     pub samples: HashMap<String, NodeSample>,
     /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线的数据源)
     pub node_hist: HashMap<String, Vec<(f64, f64)>>,
+    /// 活跃告警的完整状态(行内富化与详情弹窗的数据源)
+    pub alerts: Vec<crate::fleet::alerts::AlertActive>,
     /// 本帧要展开的节点快照(选中行与详情弹窗的那几个)
     pub raws: HashMap<String, Snapshot>,
     pub round: u64,
     pub sum_hist: Vec<(f64, f64)>,
-    /// 当前活跃告警(键 `{规则}@{target}` + 规则原文)
-    pub alerts: Vec<(String, String)>,
     /// 每节点最近一次成功的时刻(unix 秒)
     pub last_ok: HashMap<String, u64>,
     pub now: u64,
@@ -348,11 +611,9 @@ pub fn split_key(k: &str) -> (String, String) {
 }
 
 /// 活跃告警的展示序:先按节点再按规则,同一节点的告警挨在一起
-pub fn alert_rows(view: &UiView) -> Vec<(String, String)> {
-    // 排序键 = (target, rule):元组是 (rule, target),按后半段优先排
-    let mut v: Vec<(String, String)> = view.alerts.iter().map(|(k, _)| split_key(k)).collect();
-    v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    v
+pub fn alert_rows(view: &UiView) -> Vec<crate::fleet::alerts::AlertActive> {
+    // active() 已按 (target, rule) 排好序,这里只做克隆(单一排序点)
+    view.alerts.clone()
 }
 
 // ---- 布局几何(纯函数) ----
@@ -488,6 +749,7 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     }
 
     let rects = place(outer[0], ui, view.alerts.len());
+    ui.boxes = rects;
     for (idx, r) in rects.into_iter().enumerate() {
         if let Some(r) = r {
             match idx {
@@ -504,6 +766,8 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
         ui.help_scroll = draw_help(f, outer[0], ui, zh);
     } else if let Some(t) = ui.detail.clone() {
         ui.detail_scroll = draw_detail(f, outer[0], view, ui, &t, zh);
+    } else if let Some(k) = ui.alert_detail.clone() {
+        ui.alert_detail_scroll = draw_alert_detail(f, outer[0], view, ui, &k, zh);
     }
 }
 
@@ -1261,16 +1525,43 @@ fn draw_alerts(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: b
         f.render_widget(Paragraph::new(l), inner);
         return;
     }
+    // 选中模型:³alerts 持焦时 ↑↓ 选中行(锚 key 防跳行),enter 开详情;
+    // 未选时自动选第一行。行内富化 = 行尾 dim 现状话术(放不下整段丢)
+    let sel_key = if focused && ui.sel_alert.is_none() {
+        ui.sel_alert = sorted.first().map(|a| a.key.clone());
+        ui.sel_alert.clone()
+    } else {
+        ui.sel_alert.clone()
+    };
+    let sel_idx = sel_key.and_then(|k| sorted.iter().position(|a| a.key == k));
     let vis = inner.height as usize;
-    let off = ui.scroll[BOX_ALERTS].min(n.saturating_sub(vis));
+    let off = follow(ui.scroll[BOX_ALERTS], sel_idx, n, vis);
     ui.scroll[BOX_ALERTS] = off;
     let bar = scrollbar_col_at(inner, n, vis, 0);
     let text_w = (inner.width - u16::from(bar.is_some())) as usize;
     let lines: Vec<Line> = sorted
         .iter()
+        .enumerate()
         .skip(off)
         .take(vis)
-        .map(|(rule, t)| fit(alert_line(rule, t).spans, text_w))
+        .map(|(i, a)| {
+            let mut spans = alert_line(&a.rule, &a.target).spans;
+            if !a.message.is_empty() {
+                spans.push(Span::styled(
+                    format!(" ({})", crate::sanitize_text(&a.message)),
+                    dim(),
+                ));
+            }
+            let mut l = fit(spans, text_w);
+            if focused && sel_idx == Some(i) {
+                // 单行高亮(条状盒用两行浮层太占地):选中底 + 加粗
+                let hl = Style::new().bg(selection_bg()).add_modifier(Modifier::BOLD);
+                for sp in l.spans.iter_mut() {
+                    sp.style = sp.style.patch(hl);
+                }
+            }
+            l
+        })
         .collect();
     f.render_widget(
         Paragraph::new(lines),
@@ -1284,6 +1575,88 @@ fn draw_alerts(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: b
     if let Some(col) = bar {
         draw_scrollbar(f, col, n, off, vis);
     }
+}
+
+/// ³alerts 的告警详情弹窗:规则/节点/触发时刻与持续/现状话术/重提与
+/// 冷却档位,enter 跳该节点的详情。告警被解除后自动关闭(弹窗里的
+/// 事实必须还成立)
+fn draw_alert_detail(
+    f: &mut Frame,
+    area: Rect,
+    view: &UiView,
+    ui: &mut UiState,
+    key: &str,
+    zh: bool,
+) -> u16 {
+    let Some(a) = view.alerts.iter().find(|a| a.key == key) else {
+        ui.alert_detail = None;
+        return 0;
+    };
+    let since_str = local_time_str_at(a.since);
+    let held = view.now.saturating_sub(a.since);
+    let cooldown = 600u64 << a.refires.min(4);
+    let last_sent = a
+        .last_sent
+        .map(local_time_str_at)
+        .unwrap_or_else(|| crate::pick_s(zh, "—", "—"));
+    let label = |l: &str, v: String| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!(" {l:<6} "), dim()),
+            Span::styled(v, text()),
+        ])
+    };
+    let mut lines = vec![
+        label(
+            &crate::pick_s(zh, "rule", "规则"),
+            crate::sanitize_text(&a.rule),
+        ),
+        label(
+            &crate::pick_s(zh, "node", "节点"),
+            crate::sanitize_text(&a.target),
+        ),
+        label(
+            &crate::pick_s(zh, "fired", "触发"),
+            format!("{since_str} · {}", fmt_dur(held)),
+        ),
+    ];
+    if !a.message.is_empty() {
+        lines.push(label(
+            &crate::pick_s(zh, "now", "现状"),
+            crate::sanitize_text(&a.message),
+        ));
+    }
+    lines.push(label(
+        &crate::pick_s(zh, "notify", "通知"),
+        format!(
+            "{} × {} · {} {}",
+            crate::pick_s(zh, "refires", "重提"),
+            a.refires,
+            crate::pick_s(zh, "cooldown", "冷却"),
+            fmt_dur(cooldown)
+        ),
+    ));
+    lines.push(label(&crate::pick_s(zh, "last", "上次"), last_sent));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {}",
+            crate::pick_s(
+                zh,
+                "enter node detail · esc close",
+                "enter 节点详情 · esc 关闭"
+            )
+        ),
+        dim(),
+    )));
+    popup(
+        f,
+        area,
+        &crate::pick_s(zh, "alert", "告警"),
+        lines,
+        64,
+        ui.alert_detail_scroll,
+        ui,
+    )
 }
 
 fn alert_line(rule: &str, target: &str) -> Line<'static> {
@@ -1440,7 +1813,7 @@ pub fn help_notes(zh: bool) -> Vec<String> {
 
 /// 帮助弹窗:主 TUI 帮助同款——键位表在宽度够时排两列,下面是数据口径。
 /// 返回夹到内容范围内的滚动量(内容全露时归零)
-fn draw_help(f: &mut Frame, area: Rect, ui: &UiState, zh: bool) -> u16 {
+fn draw_help(f: &mut Frame, area: Rect, ui: &mut UiState, zh: bool) -> u16 {
     let tr = |en: &str, zhs: &str| crate::pick_s(zh, en, zhs);
     let rows = help_rows(zh);
     let kw = rows.iter().map(|(k, _)| disp_w(k)).max().unwrap_or(0);
@@ -1510,7 +1883,7 @@ fn draw_help(f: &mut Frame, area: Rect, ui: &UiState, zh: bool) -> u16 {
         tr("press esc / h to close", "按 esc / h 关闭"),
         dim(),
     )));
-    popup(f, area, "help", lines, 120, ui.help_scroll)
+    popup(f, area, "help", lines, 120, ui.help_scroll, ui)
 }
 
 /// 详情弹窗的一个分组:标题 + 若干 `标签  值` 行
@@ -1769,12 +2142,12 @@ fn draw_detail(
     f: &mut Frame,
     area: Rect,
     view: &UiView,
-    ui: &UiState,
+    ui: &mut UiState,
     target: &str,
     zh: bool,
 ) -> u16 {
     let lines = detail_lines(target, view.raws.get(target), view.samples.get(target), zh);
-    popup(f, area, "detail", lines, 78, ui.detail_scroll)
+    popup(f, area, "detail", lines, 78, ui.detail_scroll, ui)
 }
 
 fn line_w(l: &Line) -> usize {
@@ -1792,6 +2165,7 @@ fn popup(
     lines: Vec<Line<'static>>,
     max_w: u16,
     scroll: u16,
+    ui: &mut UiState,
 ) -> u16 {
     if area.width < 8 || area.height < 3 {
         return 0;
@@ -1802,6 +2176,7 @@ fn popup(
         .saturating_add(2)
         .min(area.height.saturating_sub(1));
     let pop = centered(area, w, h);
+    ui.popup_rect = Some(pop);
     let max_scroll = (lines.len() as u16).saturating_sub(h.saturating_sub(2));
     let scroll = scroll.min(max_scroll);
     let mark = if max_scroll == 0 {
@@ -1862,11 +2237,14 @@ mod tests {
             raws,
             last_ok,
             alerts: (0..alerts)
-                .map(|i| {
-                    (
-                        format!("alert node-down@node{i}"),
-                        "alert node-down".to_string(),
-                    )
+                .map(|i| crate::fleet::alerts::AlertActive {
+                    key: format!("alert node-down@node{i}"),
+                    rule: "alert node-down".to_string(),
+                    target: format!("node{i}"),
+                    message: "down 3 beats".to_string(),
+                    since: 1000,
+                    refires: 0,
+                    last_sent: None,
                 })
                 .collect(),
             sum_hist: (0..240).map(|i| (i as f64, (i % 7) as f64)).collect(),
@@ -1973,16 +2351,136 @@ mod tests {
 
     #[test]
     fn alert_rows_group_by_node_then_rule() {
+        let mk = |key: &str, rule: &str, target: &str| crate::fleet::alerts::AlertActive {
+            key: key.to_string(),
+            rule: rule.to_string(),
+            target: target.to_string(),
+            message: String::new(),
+            since: 0,
+            refires: 0,
+            last_sent: None,
+        };
         let mut view = UiView::empty();
+        // 生产路径 active() 已按 (target, rule) 排好序:夹具按同序放入
         view.alerts = vec![
-            ("alert node rx > 1@b".to_string(), String::new()),
-            ("alert node-down@a".to_string(), String::new()),
-            ("alert node tx > 2@b".to_string(), String::new()),
+            mk("alert node-down@a", "alert node-down", "a"),
+            mk("alert node rx > 1@b", "alert node rx > 1", "b"),
+            mk("alert node tx > 2@b", "alert node tx > 2", "b"),
         ];
         let rows = alert_rows(&view);
-        let targets: Vec<&str> = rows.iter().map(|(_, t)| t.as_str()).collect();
+        let targets: Vec<&str> = rows.iter().map(|a| a.target.as_str()).collect();
         assert_eq!(targets, ["a", "b", "b"], "同一节点的告警挨在一起");
-        assert!(rows[1].0 < rows[2].0, "节点内按规则排");
+        assert!(rows[1].rule < rows[2].rule, "节点内按规则排");
+    }
+
+    /// 构造鼠标事件(左键按下/滚轮)
+    fn mouse_down(col: u16, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        }
+    }
+
+    fn wheel(col: u16, row: u16, up: bool) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: if up {
+                crossterm::event::MouseEventKind::ScrollUp
+            } else {
+                crossterm::event::MouseEventKind::ScrollDown
+            },
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        }
+    }
+
+    #[test]
+    fn alert_row_shows_the_state_tail_and_selection_highlight() {
+        let view = mk_view(2, 2);
+        let mut ui = UiState::new();
+        ui.focus = BOX_ALERTS;
+        let rows = draw_at_lang(200, 50, &view, &mut ui, false);
+        let joined: String = rows.join("\n");
+        assert!(joined.contains("(down 3 beats)"), "行内现状话术: {joined}");
+        // 持焦时第一行自动选中(选中底 + 加粗)
+        assert_eq!(ui.sel_alert.as_deref(), Some("alert node-down@node0"));
+    }
+
+    #[test]
+    fn mouse_click_selects_rows_and_double_click_opens_details() {
+        let view = mk_view(3, 2);
+        let mut ui = UiState::new();
+        draw_at_lang(200, 50, &view, &mut ui, false);
+        // boxes 已由 draw 写入;classic 布局:nodes 在右列,alerts 贴底
+        let alerts_y = ui.boxes[BOX_ALERTS].unwrap().y + 1;
+        // 点 alerts 第一行:焦点与选中
+        on_mouse(&mut ui, &view, &mouse_down(6, alerts_y));
+        assert_eq!(ui.focus, BOX_ALERTS);
+        assert_eq!(ui.sel_alert.as_deref(), Some("alert node-down@node0"));
+        // 双击同一行:告警详情弹窗打开
+        on_mouse(&mut ui, &view, &mouse_down(6, alerts_y));
+        assert_eq!(ui.alert_detail.as_deref(), Some("alert node-down@node0"));
+        // 真实应用每帧重画:画一帧让弹窗矩形落进 UiState,弹窗外点击才
+        // 走"关闭"分支
+        draw_at_lang(200, 50, &view, &mut ui, false);
+        // 点弹窗外(第一击只关弹窗,不做盒子命中)
+        let nodes_x = ui.boxes[BOX_NODES].unwrap().x + 4;
+        let nodes_y = ui.boxes[BOX_NODES].unwrap().y + 2; // inner.y+1 = 首数据行
+        on_mouse(&mut ui, &view, &mouse_down(nodes_x, nodes_y));
+        assert!(ui.alert_detail.is_none(), "弹窗外点击关闭告警详情");
+        assert_eq!(ui.focus, BOX_ALERTS, "关弹窗的那一击不换焦点");
+        // 再点 nodes 表第一个数据行:焦点与选中
+        on_mouse(&mut ui, &view, &mouse_down(nodes_x, nodes_y));
+        assert_eq!(ui.focus, BOX_NODES);
+        assert_eq!(ui.sel_target, "node0");
+        // 双击:节点详情弹窗(告警弹窗先被关闭)
+        on_mouse(&mut ui, &view, &mouse_down(nodes_x, nodes_y));
+        assert!(ui.alert_detail.is_none());
+        assert_eq!(ui.detail.as_deref(), Some("node0"));
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_and_outside_click_closes_popups() {
+        let view = mk_view(3, 2);
+        let mut ui = UiState::new();
+        draw_at_lang(200, 50, &view, &mut ui, false);
+        // 滚轮在 nodes 盒上:偏移推进(3 行的表没有溢出,会被 follow 夹回)
+        let nodes_x = ui.boxes[BOX_NODES].unwrap().x + 4;
+        let nodes_y = ui.boxes[BOX_NODES].unwrap().y + 4;
+        on_mouse(&mut ui, &view, &wheel(nodes_x, nodes_y, false));
+        assert_eq!(
+            ui.scroll[BOX_NODES], 3,
+            "滚轮推进偏移(下一帧 follow 会夹回)"
+        );
+        // 打开告警详情 → 画一帧记录弹窗矩形 → 点外面关闭
+        ui.focus = BOX_ALERTS;
+        ui.sel_alert = view.alerts.first().map(|a| a.key.clone());
+        ui.alert_detail = ui.sel_alert.clone();
+        draw_at_lang(200, 50, &view, &mut ui, false);
+        assert!(ui.popup_rect.is_some(), "弹窗矩形已记录");
+        on_mouse(&mut ui, &view, &mouse_down(199, 49));
+        assert!(ui.alert_detail.is_none(), "弹窗外点击关闭");
+    }
+
+    #[test]
+    fn move_alert_sel_walks_rows_and_anchors_by_key() {
+        let view = mk_view(2, 2);
+        let mut ui = UiState::new();
+        assert_eq!(ui.sel_alert, None);
+        ui.move_alert_sel(&view, 1); // 未选:向下 = 选第一行
+        assert_eq!(ui.sel_alert.as_deref(), Some("alert node-down@node0"));
+        ui.move_alert_sel(&view, 1);
+        assert_eq!(ui.sel_alert.as_deref(), Some("alert node-down@node1"));
+        ui.move_alert_sel(&view, 1);
+        assert_eq!(
+            ui.sel_alert.as_deref(),
+            Some("alert node-down@node1"),
+            "到底不再动"
+        );
+        ui.move_alert_sel(&view, -5);
+        assert_eq!(ui.sel_alert.as_deref(), Some("alert node-down@node0"));
     }
 
     #[test]

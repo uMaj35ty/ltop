@@ -54,8 +54,8 @@ struct FleetShared {
     /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线用;失联拍推 0,
     /// 与 Σ 的"缺席即归零"口径一致)
     node_hist: HashMap<String, Vec<(f64, f64)>>,
-    /// 当前活跃告警(引擎 active():键+规则原文,每个节拍更新)
-    pub alerts: Vec<(String, String)>,
+    /// 当前活跃告警(引擎 active():完整状态,poller 每拍更新)
+    pub alerts: Vec<alerts::AlertActive>,
     /// 已推进的节拍数
     round: u64,
 }
@@ -710,9 +710,17 @@ fn render_alerts(state: &FleetShared, zh: bool) -> String {
     let mut out = String::new();
     let label = crate::pick_s(zh, "active alerts", "活跃告警");
     out.push_str(&format!("{label}: {}\n", state.alerts.len()));
-    for (k, _) in &state.alerts {
-        let (rule, target) = ui::split_key(k);
-        out.push_str(&format!("  ⚠ {rule} — {target}\n"));
+    for a in &state.alerts {
+        if a.message.is_empty() {
+            out.push_str(&format!("  ⚠ {} — {}\n", a.rule, a.target));
+        } else {
+            out.push_str(&format!(
+                "  ⚠ {} — {} ({})\n",
+                a.rule,
+                a.target,
+                crate::sanitize_text(&a.message)
+            ));
+        }
     }
     out
 }
@@ -738,8 +746,8 @@ fn run_tui(
     alert_rules: Vec<alerts::AlertRule>,
 ) -> Result<()> {
     use crossterm::event::{
-        Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     };
     use crossterm::execute;
     use crossterm::terminal::{
@@ -762,6 +770,7 @@ fn run_tui(
         execute!(
             std::io::stdout(),
             EnterAlternateScreen,
+            EnableMouseCapture,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
         Ok(Terminal::new(CrosstermBackend::new(std::io::stdout()))?)
@@ -770,6 +779,7 @@ fn run_tui(
         let _ = disable_raw_mode();
         let _ = execute!(
             std::io::stdout(),
+            DisableMouseCapture,
             PopKeyboardEnhancementFlags,
             LeaveAlternateScreen
         );
@@ -828,8 +838,13 @@ fn run_tui(
             if !crossterm::event::poll(Duration::from_millis(250))? {
                 continue;
             }
-            // Resize 等非按键事件:回到循环头按新尺寸重画
-            let Event::Key(k) = crossterm::event::read()? else {
+            // Mouse 全部交给 on_mouse(点盒聚焦/点行选中/双击详情/滚轮/
+            // 滚动条拖拽);Resize 等其他事件回到循环头按新尺寸重画
+            let ev = crossterm::event::read()?;
+            let Event::Key(k) = ev else {
+                if let Event::Mouse(m) = ev {
+                    ui::on_mouse(&mut ui, &view, &m);
+                }
                 continue;
             };
             if k.kind != KeyEventKind::Press {
@@ -862,6 +877,32 @@ fn run_tui(
                     KeyCode::Down => ui.detail_scroll = ui.detail_scroll.saturating_add(1),
                     _ => {}
                 },
+                // 告警详情弹窗:esc 关,enter 跳该节点详情,↑↓ 滚
+                _ if ui.alert_detail.is_some() => match k.code {
+                    KeyCode::Esc => {
+                        ui.alert_detail = None;
+                        ui.alert_detail_scroll = 0;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(a) = view
+                            .alerts
+                            .iter()
+                            .find(|a| ui.alert_detail.as_deref() == Some(a.key.as_str()))
+                        {
+                            ui.alert_detail = None;
+                            ui.sel_target = a.target.clone();
+                            ui.detail = Some(a.target.clone());
+                            ui.detail_scroll = 0;
+                        }
+                    }
+                    KeyCode::Up => {
+                        ui.alert_detail_scroll = ui.alert_detail_scroll.saturating_sub(1)
+                    }
+                    KeyCode::Down => {
+                        ui.alert_detail_scroll = ui.alert_detail_scroll.saturating_add(1)
+                    }
+                    _ => {}
+                },
                 KeyCode::Esc => ui.zoom = None,
                 KeyCode::Char('h') | KeyCode::Char('?') => {
                     ui.help = true;
@@ -892,21 +933,29 @@ fn run_tui(
                 KeyCode::Char('z') => ui.toggle_zoom(),
                 KeyCode::Left => ui.move_focus(-1),
                 KeyCode::Right => ui.move_focus(1),
-                // ³alerts 持焦 → 滚告警列表;其余盒子持焦 → 移动节点选中
-                // (走线盒的状态条也高亮选中节点,焦点在 ¹fleet 时照样跟动)
+                // ³alerts 持焦 → 选中告警行(滚动跟着选中走);其余盒子
+                // 持焦 → 移动节点选中(走线盒的状态条也高亮选中节点,
+                // 焦点在 ¹fleet 时照样跟动)
                 KeyCode::Up | KeyCode::Down => {
                     let d = if k.code == KeyCode::Down { 1 } else { -1 };
                     if ui.is_focused(ui::BOX_ALERTS) {
-                        ui.scroll[ui::BOX_ALERTS] =
-                            (ui.scroll[ui::BOX_ALERTS] as i32 + d).max(0) as usize;
+                        ui.move_alert_sel(&view, d);
                     } else {
                         ui.move_selection(&displayed, d);
                     }
                 }
-                // 详情跟着选中行走;弹窗开着时的 enter = 关闭(见上面的分支)
+                // ³alerts 持焦 → 开告警详情;其余盒子 → 节点详情;
+                // 弹窗开着时的 enter = 关闭(见上面的分支)
                 KeyCode::Enter => {
-                    ui.detail = Some(ui.sel_target.clone());
-                    ui.detail_scroll = 0;
+                    if ui.is_focused(ui::BOX_ALERTS) {
+                        if let Some(k) = ui.sel_alert.clone() {
+                            ui.alert_detail = Some(k);
+                            ui.alert_detail_scroll = 0;
+                        }
+                    } else {
+                        ui.detail = Some(ui.sel_target.clone());
+                        ui.detail_scroll = 0;
+                    }
                 }
                 _ => {}
             }

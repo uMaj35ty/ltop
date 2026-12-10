@@ -441,6 +441,12 @@ impl App {
 
 pub fn local_time_str() -> String {
     let t = unsafe { libc::time(std::ptr::null_mut()) };
+    local_time_str_at(t as u64)
+}
+
+/// unix 秒 → 本地 HH:MM:SS(告警详情的触发/上次通知时刻)
+pub fn local_time_str_at(ts: u64) -> String {
+    let t = ts as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
