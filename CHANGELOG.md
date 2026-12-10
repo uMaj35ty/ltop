@@ -31,6 +31,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   the main monitor's (³alerts is a full-width strip along the bottom), so
   every frame line runs from one window edge to the other; on narrow
   terminals the footer drops whole keys instead of cutting a label.
+- **`ltop serve` — the second pull source**: a small read-only HTTP
+  endpoint on a node that keeps the sampler warm and answers
+  `GET /json` with the latest schema-v1 snapshot — fleet pulls return
+  in milliseconds (no per-pull two-round sampling) and the beat can go
+  sub-second. Token-gated (128-bit OS-random, 0600 state file,
+  constant-time compare, printed once at generation), binds
+  `127.0.0.1` by default with a loud warning on other binds, SIGPIPE
+  ignored so one dead client can't kill the server. fleet.conf gains
+  `transport`/`port`/`token <node>` lines (and `--transport`/`--port`
+  /`--token` CLI flags); the manager reaches a loopback-bound serve
+  through `ssh -W` on the same hardened argv and ControlMaster
+  machinery — or `--bind` it onto a Tailnet/LAN address for direct
+  pulls. Ships with `deploy/ltop-serve.user.service`; per-node
+  transports can mix freely in one fleet. Zero new dependencies: the
+  one-endpoint HTTP wire is hand-rolled, bound-checked pure std, shared
+  by both ends.
 - **`ltop fleet setup <target>` key doctor**: finds a local pubkey, hands
   the one-time authorization to `ssh-copy-id` (ltop never touches
   passwords), verifies `--json` + version on the node, resolves the remote

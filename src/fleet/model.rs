@@ -50,6 +50,8 @@ pub enum FailKind {
     BadSnapshot,
     /// 输出超过读端 8 MiB 上限(--cmd 在快照之外还打印了东西)
     TooBig,
+    /// serve 端 401/403:fleet.conf 的 token 与节点 serve-token 不一致
+    Auth,
     /// 超过单节点拉取时限
     Timeout,
     /// 其余(本地 ssh 缺失等)
@@ -136,6 +138,7 @@ pub fn fail_parts(zh: bool, kind: FailKind, target: &str, detail: &str) -> NodeF
             crate::pick_s(zh, "not a schema-v1 snapshot", "不是 schema v1 快照")
         }
         FailKind::TooBig => crate::pick_s(zh, "output over the 8 MiB cap", "输出超过 8 MiB 上限"),
+        FailKind::Auth => crate::pick_s(zh, "serve token mismatch", "serve token 不一致"),
         FailKind::Timeout => crate::pick_s(zh, "pull timed out", "拉取超时"),
         FailKind::Other => crate::pick_s(zh, "pull failed", "拉取失败"),
     };
@@ -154,6 +157,11 @@ pub fn fail_parts(zh: bool, kind: FailKind, target: &str, detail: &str) -> NodeF
             zh,
             "chmod 600 the private key",
             "对私钥 chmod 600",
+        )),
+        FailKind::Auth => Some(crate::pick_s(
+            zh,
+            "compare `token <node>` in fleet.conf with the node's ~/.local/state/ltop/serve-token",
+            "核对 fleet.conf 的 `token <节点>` 与节点 ~/.local/state/ltop/serve-token",
         )),
         FailKind::RemoteCmd => Some(if detail.is_empty() {
             crate::pick_s(

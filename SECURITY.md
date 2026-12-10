@@ -93,6 +93,21 @@ characters dropped), and the CLI output paths sanitize them explicitly.
   `ssh <node> 'kill <pid>'` line to the clipboard (OSC 52). ltop itself
   never executes anything on a node beyond the read-only snapshot
   command. Decide in fleet, act in your own terminal.
+- **The HTTP second source (`ltop serve`) is token-gated and
+  loopback-first.** Nodes can expose the same snapshot over HTTP instead
+  of an ssh-pulled `ltop --json`: `ltop serve` binds `127.0.0.1` by
+  default and requires `Authorization: Bearer <token>` (constant-time
+  compare; the token is 128 bits of OS randomness, stored 0600 in the
+  node's state dir, printed once at generation). The manager reaches a
+  loopback-bound serve through `ssh -W` — the tunnel rides the same
+  hardened argv and host-key verification as command pulls. `--bind` may
+  expose serve on a Tailnet/LAN address for direct pulls; the token then
+  is the only gate (ltop warns on non-loopback binds). A force-command
+  `authorized_keys` line refuses the `direct-tcpip` channel `ssh -W`
+  needs, so tunnel and force-command hardening are mutually exclusive
+  for the same key — pick per node. Either way the endpoint is read-only
+  (`GET /json`), returns only what `ltop --json` already returns, and
+  never executes anything.
 - **ControlMaster persistence is bounded and visible.** With `master =
   on` (the default), fleet keeps one authenticated connection per node
   alive for up to **10 minutes** (`ControlPersist=600`) so later rounds

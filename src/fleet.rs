@@ -10,7 +10,7 @@
 
 mod alerts;
 mod cfg;
-mod model;
+pub(crate) mod model;
 mod notify;
 mod poll;
 mod sched;
@@ -60,9 +60,9 @@ struct FleetShared {
 const SUM_HIST_CAP: usize = 240;
 
 impl FleetShared {
-    fn new(nodes: &[(String, String)]) -> Self {
+    fn new(nodes: &[cfg::NodeCfg]) -> Self {
         FleetShared {
-            order: nodes.iter().map(|(t, _)| t.clone()).collect(),
+            order: nodes.iter().map(|n| n.target.clone()).collect(),
             samples: HashMap::new(),
             raws: HashMap::new(),
             last_ok: HashMap::new(),
@@ -225,7 +225,7 @@ fn alert_notice(ev: alerts::AlertEvent, zh: bool) -> (String, String) {
 
 /// --once 用的一轮:逐节点并发拉取(每节点一个线程),按节点表顺序返回
 fn poll_round(
-    nodes: &[(String, String)],
+    nodes: &[cfg::NodeCfg],
     poll: Duration,
     master: bool,
     zh: bool,
@@ -234,7 +234,7 @@ fn poll_round(
     std::thread::scope(|s| {
         let handles: Vec<_> = nodes
             .iter()
-            .map(|(t, c)| s.spawn(move || poll::pull(t, c, poll, master, zh, stop)))
+            .map(|n| s.spawn(move || poll::pull_node(n, poll, master, zh, stop)))
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     })
@@ -254,15 +254,15 @@ struct PollerCtl {
     interval: Arc<AtomicU64>,
 }
 
-/// 真拉取:每节点一个 ssh 子进程(调度器到点调用,各在各的线程里)
-fn ssh_fetch(timeout: u64, master: bool, zh: bool) -> sched::FetchFn {
-    Arc::new(move |t, c, stop| poll::pull(t, c, Duration::from_secs(timeout), master, zh, stop))
+/// 真拉取:按节点的传输方式分派(调度器到点调用,各在各的线程里)
+fn fetch_fn(timeout: u64, master: bool, zh: bool) -> sched::FetchFn {
+    Arc::new(move |n, stop| poll::pull_node(n, Duration::from_secs(timeout), master, zh, stop))
 }
 
 /// 后台轮询线程(TUI):调度器按真实时钟推进,每个节拍把告警事件发出去。
 /// 通知在锁外发:notify-send/osascript 是子进程,不占共享态
 fn spawn_poller(
-    nodes: Vec<(String, String)>,
+    nodes: Vec<cfg::NodeCfg>,
     timeout: u64,
     master: bool,
     zh: bool,
@@ -277,7 +277,7 @@ fn spawn_poller(
                 notify::send(&title, &body);
             }
         };
-        sched::Sched::new(nodes, ctl, rules, zh, ssh_fetch(timeout, master, zh))
+        sched::Sched::new(nodes, ctl, rules, zh, fetch_fn(timeout, master, zh))
             .run(&shared, on_tick)
     })
 }
@@ -293,7 +293,13 @@ OPTIONS:
     --cmd <COMMAND>   remote command for the most recent --host (or the
                       default for later ones). default: ltop --json — on
                       macOS give the full path, non-interactive ssh has no
-                      PATH additions
+                      PATH additions. ssh transport only
+    --transport <T>   ssh (default) or http for the most recent --host.
+                      http pulls the node's `ltop serve` endpoint through
+                      an `ssh -W` tunnel — the node must run `ltop serve`
+    --port <N>        serve port for the most recent http host (default 7777)
+    --token <HEX>     serve Bearer token for the most recent http host
+                      (required; node side: ~/.local/state/ltop/serve-token)
     --save            persist the effective node list to fleet.conf
     --once            one round and exit, non-interactive (default: TUI
                       when on a terminal, else the same one-line-per-round
@@ -306,7 +312,7 @@ OPTIONS:
 
 pub struct FleetOpts {
     /// None = 用 fleet.conf 的节点表
-    pub hosts: Option<Vec<(String, String)>>,
+    pub hosts: Option<Vec<cfg::NodeCfg>>,
     pub once: bool,
     pub interval: Option<u64>,
     pub timeout: Option<u64>,
@@ -337,8 +343,13 @@ fn zh_lazy() -> bool {
 /// None = 已打印 help(正常退出路径)
 pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
     let zh = crate::cli_lang_zh();
-    let mut hosts: Vec<(String, String)> = Vec::new();
+    let mut hosts: Vec<cfg::NodeCfg> = Vec::new();
     let mut cmd = cfg::DEFAULT_CMD.to_string();
+    // 最近一个 --host 的 http 侧属性(--transport/--port/--token 同 --cmd
+    // 的配对规则;其前则成为后续主机的默认)
+    let mut transport = cfg::Transport::Ssh;
+    let mut port = cfg::DEFAULT_PORT;
+    let mut token: Option<String> = None;
     let mut once = false;
     let mut interval = None;
     let mut timeout = None;
@@ -357,7 +368,13 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     "--host 需要一个目标",
                 ))?;
                 reject_control_chars(v)?;
-                hosts.push((v.clone(), cmd.clone()));
+                hosts.push(cfg::NodeCfg {
+                    target: v.clone(),
+                    cmd: Some(cmd.clone()).filter(|c| *c != cfg::DEFAULT_CMD),
+                    transport,
+                    port,
+                    token: token.clone(),
+                });
                 i += 1;
             }
             // --cmd 应用于最近一个 --host(其前则成为后续主机的默认)
@@ -368,8 +385,51 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     .clone();
                 reject_control_chars(&v)?;
                 match hosts.last_mut() {
-                    Some(h) => h.1 = v,
+                    Some(h) => h.cmd = Some(v),
                     None => cmd = v,
+                }
+                i += 1;
+            }
+            "--transport" => {
+                let v = args.get(i + 1).context(crate::pick_s(
+                    zh,
+                    "--transport needs ssh or http",
+                    "--transport 需要 ssh 或 http",
+                ))?;
+                transport = cfg::Transport::parse(v).context(crate::pick_s(
+                    zh,
+                    &format!("--transport must be ssh or http, got {v:?}"),
+                    &format!("--transport 只能是 ssh 或 http,实得 {v:?}"),
+                ))?;
+                if let Some(h) = hosts.last_mut() {
+                    h.transport = transport;
+                }
+                i += 1;
+            }
+            "--port" => {
+                port = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|p| *p > 0)
+                    .context(crate::pick_s(
+                        zh,
+                        "--port needs a TCP port number",
+                        "--port 需要一个 TCP 端口号",
+                    ))?;
+                if let Some(h) = hosts.last_mut() {
+                    h.port = port;
+                }
+                i += 1;
+            }
+            "--token" => {
+                let v = args
+                    .get(i + 1)
+                    .context(crate::pick_s(zh, "--token needs a value", "--token 需要一个值"))?
+                    .clone();
+                reject_control_chars(&v)?;
+                token = Some(v);
+                if let Some(h) = hosts.last_mut() {
+                    h.token = token.clone();
                 }
                 i += 1;
             }
@@ -511,18 +571,26 @@ pub fn run(args: &[String]) -> Result<()> {
     let interval = clamp_secs(opts.interval.unwrap_or(conf.interval));
     let timeout = clamp_secs(opts.timeout.unwrap_or(conf.timeout));
     let master = conf.master;
-    let nodes: Vec<(String, String)> = conf
-        .nodes
-        .iter()
-        .map(|n| {
-            (
-                n.target.clone(),
-                n.cmd
-                    .clone()
-                    .unwrap_or_else(|| cfg::DEFAULT_CMD.to_string()),
-            )
-        })
-        .collect();
+    // http 节点必须带 token(serve 的 Bearer 门禁没有免认证形态)
+    for n in &conf.nodes {
+        if n.transport == cfg::Transport::Http && n.token.is_none() {
+            bail!(
+                "{}",
+                crate::pick_s(
+                    zh,
+                    &format!(
+                        "ltop fleet: node {} uses transport http but has no token — put `token {} = <hex>` in fleet.conf (the token is in the node's ~/.local/state/ltop/serve-token)",
+                        n.target, n.target
+                    ),
+                    &format!(
+                        "ltop fleet: 节点 {} 用了 http 传输但没有 token——在 fleet.conf 写 `token {} = <hex>`(token 在节点 ~/.local/state/ltop/serve-token)",
+                        n.target, n.target
+                    ),
+                )
+            );
+        }
+    }
+    let nodes: Vec<cfg::NodeCfg> = conf.nodes.clone();
 
     // --once 永远走非交互(脚本/CI 语义);tty 上默认 TUI,否则逐轮打印
     let interactive = !opts.once && std::io::IsTerminal::is_terminal(&std::io::stdout());
@@ -546,7 +614,7 @@ fn report_event(ev: alerts::AlertEvent, zh: bool) {
 /// 共用同一个调度器,慢节点同样拖不住打印的节奏
 #[allow(clippy::too_many_arguments)]
 fn run_cli(
-    nodes: Vec<(String, String)>,
+    nodes: Vec<cfg::NodeCfg>,
     interval: u64,
     timeout: u64,
     master: bool,
@@ -614,7 +682,7 @@ fn run_cli(
             stop.store(true, Ordering::Relaxed);
         }
     };
-    sched::Sched::new(nodes, ctl, alert_rules, zh, ssh_fetch(timeout, master, zh))
+    sched::Sched::new(nodes, ctl, alert_rules, zh, fetch_fn(timeout, master, zh))
         .run(&shared, on_tick);
     Ok(())
 }
@@ -647,7 +715,7 @@ fn unix_now() -> u64 {
 /// space 暂停 / r 立即刷新 / - + 轮询间隔 / Tab 布局 / 1-3 显隐盒子 /
 /// z 放大 / c 复制 ssh kill 命令(OSC52,只复制不执行)/ h 帮助 / q 退出。
 fn run_tui(
-    nodes: Vec<(String, String)>,
+    nodes: Vec<cfg::NodeCfg>,
     interval: u64,
     timeout: u64,
     master: bool,
@@ -938,15 +1006,17 @@ mod tests {
         .unwrap()
         .unwrap();
         let hosts = o.hosts.unwrap();
+        assert_eq!(hosts[0].target, "air");
         assert_eq!(
-            hosts[0],
-            ("air".into(), "/opt/homebrew/bin/ltop --json".into())
+            hosts[0].cmd.as_deref(),
+            Some("/opt/homebrew/bin/ltop --json")
         );
+        assert_eq!(hosts[0].transport, cfg::Transport::Ssh);
         assert_eq!(
-            hosts[1],
-            ("fedora".into(), "ltop --json".into()),
+            hosts[1].target, "fedora",
             "--cmd 只作用于最近一个 --host,后续主机拿默认命令"
         );
+        assert_eq!(hosts[1].cmd, None, "后续主机拿默认命令(None = DEFAULT_CMD)");
         assert_eq!(o.interval, Some(3));
         assert_eq!(o.timeout, Some(9));
         assert!(o.save);
@@ -1005,7 +1075,7 @@ mod tests {
 
     #[test]
     fn apply_round_bookkeeps_misses_and_events() {
-        let nodes = vec![("a".to_string(), "c".to_string())];
+        let nodes = vec![cfg::NodeCfg::ssh("a")];
         let mut sh = FleetShared::new(&nodes);
         let mut eng = alerts::AlertEngine::new(Vec::new(), false);
         let mut miss: HashMap<String, u32> = HashMap::new();
@@ -1049,7 +1119,7 @@ mod tests {
 
     #[test]
     fn shared_apply_keeps_last_good_and_sums() {
-        let nodes = vec![("a".to_string(), "c".to_string())];
+        let nodes = vec![cfg::NodeCfg::ssh("a")];
         let mut sh = FleetShared::new(&nodes);
         let ok = poll::NodeRound {
             sample: model::aggregate("a", &model::fixture::snap("host-a", 10.0, 5.0), 7),
@@ -1075,7 +1145,7 @@ mod tests {
 
     #[test]
     fn render_sanitizes_remote_strings() {
-        let nodes = vec![("t".to_string(), "c".to_string())];
+        let nodes = vec![cfg::NodeCfg::ssh("t")];
         let mut s = model::fixture::snap("\x1b]0;evil\x07node", 10.0, 5.0);
         if let Some(p) = s.procs.first_mut() {
             p.name = "\x1b[31msneaky\x1b[0m".into();
@@ -1095,7 +1165,7 @@ mod tests {
 
     #[test]
     fn render_shows_pending_placeholder_before_first_round() {
-        let nodes = vec![("nas".to_string(), "c".to_string())];
+        let nodes = vec![cfg::NodeCfg::ssh("nas")];
         let sh = FleetShared::new(&nodes);
         let out = render(&sh, false);
         assert!(out.contains("nas"), "首帧前节点就要在表上: {out:?}");
@@ -1105,7 +1175,7 @@ mod tests {
     fn a_sample_is_evaluated_once_not_once_per_tick() {
         // 迟滞要的是两次"测量":同一份样本跨两拍不能算两次,否则慢节点
         // (或小间隔下)一次突发就能触发告警
-        let nodes = vec![("a".to_string(), "c".to_string())];
+        let nodes = vec![cfg::NodeCfg::ssh("a")];
         let mut sh = FleetShared::new(&nodes);
         let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeRx(50.0)], false);
         let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
@@ -1133,10 +1203,7 @@ mod tests {
 
     #[test]
     fn a_node_still_on_its_first_pull_is_not_down() {
-        let nodes = vec![
-            ("fast".to_string(), "c".to_string()),
-            ("slow".to_string(), "c".to_string()),
-        ];
+        let nodes = vec![cfg::NodeCfg::ssh("fast"), cfg::NodeCfg::ssh("slow")];
         let mut sh = FleetShared::new(&nodes);
         let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeDown], false);
         let (mut miss, mut seen) = (HashMap::new(), HashMap::new());

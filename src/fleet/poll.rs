@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::cfg::{NodeCfg, Transport, DEFAULT_CMD};
 use super::model::{aggregate, classify, fail_parts, failed_parts, FailKind, NodeFail, NodeSample};
 use crate::snapshot::Snapshot;
 
@@ -69,6 +70,146 @@ pub fn pull(
             raw: None,
         },
     }
+}
+
+/// 按节点的传输方式拉一轮:ssh(远端跑 `ltop --json`,默认)或 http
+/// (节点常驻 `ltop serve`,管理机经 `ssh -W` 隧道取 /json)
+pub fn pull_node(
+    n: &NodeCfg,
+    timeout: Duration,
+    master: bool,
+    zh: bool,
+    stop: Option<&AtomicBool>,
+) -> NodeRound {
+    match n.transport {
+        Transport::Ssh => pull(
+            &n.target,
+            n.cmd.as_deref().unwrap_or(DEFAULT_CMD),
+            timeout,
+            master,
+            zh,
+            stop,
+        ),
+        Transport::Http => pull_http(n, timeout, master, stop),
+    }
+}
+
+/// http 传输:spawn `ssh -W 127.0.0.1:<port> <target>`——stdio 就是节点上
+/// serve 的 TCP 连接。写 GET 请求、关写端,再照常等响应(同一套截止
+/// 时间/kill/8MiB 封顶纪律)。serve 的快照常驻就绪,拉取即时返回
+pub fn pull_http(
+    n: &NodeCfg,
+    timeout: Duration,
+    master: bool,
+    stop: Option<&AtomicBool>,
+) -> NodeRound {
+    let start = Instant::now();
+    let zh = crate::cli_lang_zh();
+    let token = n.token.clone().unwrap_or_default();
+    let args = ssh_args_tunnel(&n.target, n.port, master, &control_path(&n.target));
+    let mut child = match piped_command("ssh", &args).stdin(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return NodeRound {
+                sample: failed_parts(
+                    &n.target,
+                    fail_parts(zh, FailKind::Other, &n.target, &format!("ssh: {e}")),
+                ),
+                raw: None,
+            }
+        }
+    };
+    // 写 GET(几十字节,管道缓冲足够)→ 关写端:serve 读到 EOF 视为
+    // 请求结束,响应后关闭连接
+    if let Some(mut w) = child.stdin.take() {
+        let _ = crate::httpwire::write_request(&mut w, &token);
+        drop(w);
+    }
+    let (status, timed_out, out, err) = wait_capped(&mut child, timeout, stop);
+    let stderr = String::from_utf8_lossy(&err).into_owned();
+    if timed_out {
+        return NodeRound {
+            sample: failed_parts(
+                &n.target,
+                fail_parts(
+                    zh,
+                    FailKind::Timeout,
+                    &n.target,
+                    &crate::pick_s(
+                        zh,
+                        &format!("no response within {}s", timeout.as_secs()),
+                        &format!("{}s 内无响应", timeout.as_secs()),
+                    ),
+                ),
+            ),
+            raw: None,
+        };
+    }
+    match status {
+        Some(st) if st.success() => match crate::httpwire::read_response(&out) {
+            Ok(body) => {
+                let text = String::from_utf8_lossy(&body).into_owned();
+                match serde_json::from_str::<Snapshot>(&text) {
+                    Ok(snap) => NodeRound {
+                        sample: aggregate(&n.target, &snap, start.elapsed().as_millis() as u64),
+                        raw: Some(snap),
+                    },
+                    Err(e) => NodeRound {
+                        sample: failed_parts(
+                            &n.target,
+                            fail_parts(zh, FailKind::BadSnapshot, &n.target, &e.to_string()),
+                        ),
+                        raw: None,
+                    },
+                }
+            }
+            // 401/403:token 不匹配——fleet.conf 的 token 与节点 serve-token
+            Err(e) if e.starts_with("http status 401") || e.starts_with("http status 403") => {
+                NodeRound {
+                    sample: failed_parts(&n.target, fail_parts(zh, FailKind::Auth, &n.target, "")),
+                    raw: None,
+                }
+            }
+            Err(e) => NodeRound {
+                sample: failed_parts(
+                    &n.target,
+                    fail_parts(zh, FailKind::BadSnapshot, &n.target, &e),
+                ),
+                raw: None,
+            },
+        },
+        Some(st) => NodeRound {
+            sample: failed_parts(
+                &n.target,
+                fail_parts(
+                    zh,
+                    classify(&stderr, st.code()),
+                    &n.target,
+                    stderr.lines().next().unwrap_or(""),
+                ),
+            ),
+            raw: None,
+        },
+        None => NodeRound {
+            sample: failed_parts(
+                &n.target,
+                fail_parts(zh, FailKind::Other, &n.target, "ssh wait failed"),
+            ),
+            raw: None,
+        },
+    }
+}
+
+/// 组 ssh 隧道参数(纯函数):`ssh -W 127.0.0.1:<port> <target>`——stdio
+/// 直连节点上 serve 的监听口。与 ssh_args 同一套硬规矩(密钥专用/无转发/
+/// 无 TTY/无 LocalCommand),不加远端命令
+pub fn ssh_args_tunnel(target: &str, port: u16, master: bool, control_path: &str) -> Vec<String> {
+    let mut v = ssh_args(target, "", master, control_path);
+    v.pop();
+    v.push("-W".into());
+    v.push(format!("127.0.0.1:{port}"));
+    v.push(target.into());
+    v
 }
 
 /// 组 ssh 参数(纯函数,测试钉住行为;cmd 是独立 argv,永不过 shell 拼接)

@@ -26,14 +26,67 @@ use crate::config::Config;
 use super::alerts::{parse_alert_line, AlertRule};
 
 pub const DEFAULT_CMD: &str = "ltop --json";
+/// `ltop serve` 默认端口(fleet.conf 的 `port <节点> = N` 省略时)
+pub const DEFAULT_PORT: u16 = 7777;
+
+/// 节点拉取方式:ssh(远端跑 `ltop --json`,默认)或 http(节点常驻
+/// `ltop serve`,管理机经 `ssh -W` 隧道或直连取 /json)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Ssh,
+    Http,
+}
+
+impl Transport {
+    pub fn parse(v: &str) -> Option<Transport> {
+        match v {
+            "ssh" => Some(Transport::Ssh),
+            "http" => Some(Transport::Http),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Transport::Ssh => "ssh",
+            Transport::Http => "http",
+        }
+    }
+}
 /// 节点数硬顶:配置手滑也不许变成 fork bomb
 pub const MAX_NODES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeCfg {
     pub target: String,
-    /// None = 用 DEFAULT_CMD
+    /// None = 用 DEFAULT_CMD(仅 ssh 传输)
     pub cmd: Option<String>,
+    /// 默认 Ssh;Http 时 token 必配
+    pub transport: Transport,
+    /// serve 端口(仅 http 传输;省略 = 7777)
+    pub port: u16,
+    /// serve 的 Bearer token(仅 http 传输)
+    pub token: Option<String>,
+}
+
+impl NodeCfg {
+    pub(crate) fn ssh(target: &str) -> Self {
+        NodeCfg {
+            target: target.to_string(),
+            cmd: None,
+            transport: Transport::Ssh,
+            port: DEFAULT_PORT,
+            token: None,
+        }
+    }
+}
+
+/// transport/port/token 的暂存行:值 + 原始行(孤儿行回 extra)
+#[derive(Default)]
+struct SideFor {
+    transport: Option<(Transport, String)>,
+    port: Option<(u16, String)>,
+    token: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,26 +134,58 @@ impl FleetConf {
         let mut conf = FleetConf::default();
         // target → (cmd 值, 原始行);node 行可以写在 cmd 行之后,解析完再挂接
         let mut cmd_for: HashMap<String, (String, String)> = HashMap::new();
+        // transport/port/token 同款暂存(cmd 之外的节点侧属性)
+        let mut side_for: HashMap<String, SideFor> = HashMap::new();
         for line in text.lines() {
-            conf.apply_line(line, &mut cmd_for);
+            conf.apply_line(line, &mut cmd_for, &mut side_for);
         }
         for n in &mut conf.nodes {
             if let Some((c, _)) = cmd_for.get(&n.target) {
                 n.cmd = Some(c.clone());
             }
+            if let Some(sd) = side_for.get(&n.target) {
+                if let Some((tr, _)) = sd.transport {
+                    n.transport = tr;
+                }
+                if let Some((p, _)) = sd.port {
+                    n.port = p;
+                }
+                if let Some((t, _)) = &sd.token {
+                    n.token = Some(t.clone());
+                }
+            }
         }
-        // 没挂上任何节点的 cmd 行(先写了 cmd、节点还没入表,或节点已删)
-        // 原样留在 extra——否则下一次 --save 会静默删掉用户的手写行
+        // 没挂上任何节点的手写行(cmd/transport/port/token:先写了、节点
+        // 还没入表,或节点已删)原样留在 extra——否则下一次 --save 会
+        // 静默删掉用户的手写行
         for (target, (_, raw)) in cmd_for {
             if !conf.nodes.iter().any(|n| n.target == target) {
                 conf.extra.push(raw);
+            }
+        }
+        for (target, sd) in side_for {
+            if !conf.nodes.iter().any(|n| n.target == target) {
+                if let Some((_, raw)) = sd.transport {
+                    conf.extra.push(raw);
+                }
+                if let Some((_, raw)) = sd.port {
+                    conf.extra.push(raw);
+                }
+                if let Some((_, raw)) = sd.token {
+                    conf.extra.push(raw);
+                }
             }
         }
         conf
     }
 
     /// 单行消化;`cmd_for` 暂存 cmd 行,解析结束再按 target 挂接
-    fn apply_line(&mut self, line: &str, cmd_for: &mut HashMap<String, (String, String)>) {
+    fn apply_line(
+        &mut self,
+        line: &str,
+        cmd_for: &mut HashMap<String, (String, String)>,
+        side_for: &mut HashMap<String, SideFor>,
+    ) {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             self.extra.push(line.to_string());
@@ -150,16 +235,39 @@ impl FleetConf {
                 } else if self.nodes.iter().any(|n| n.target == value) {
                     // 重复节点按首见为准(dedupe,不重复轮询)
                 } else if self.nodes.len() < MAX_NODES {
-                    self.nodes.push(NodeCfg {
-                        target: value,
-                        cmd: None,
-                    });
+                    self.nodes.push(NodeCfg::ssh(&value));
                 }
             }
             k if k.starts_with("cmd ") => {
                 let target = k[4..].trim().to_string();
                 if !target.is_empty() && !value.is_empty() {
                     cmd_for.insert(target, (value, line.to_string()));
+                } else {
+                    self.extra.push(line.to_string());
+                }
+            }
+            k if k.starts_with("transport ") => {
+                let target = k[10..].trim().to_string();
+                match (Transport::parse(&value), target.is_empty()) {
+                    (Some(tr), false) => {
+                        side_for.entry(target).or_default().transport = Some((tr, line.to_string()))
+                    }
+                    _ => self.extra.push(line.to_string()),
+                }
+            }
+            k if k.starts_with("port ") => {
+                let target = k[5..].trim().to_string();
+                match (value.parse::<u16>().ok(), target.is_empty()) {
+                    (Some(p), false) if p > 0 => {
+                        side_for.entry(target).or_default().port = Some((p, line.to_string()))
+                    }
+                    _ => self.extra.push(line.to_string()),
+                }
+            }
+            k if k.starts_with("token ") => {
+                let target = k[6..].trim().to_string();
+                if !target.is_empty() && !value.is_empty() {
+                    side_for.entry(target).or_default().token = Some((value, line.to_string()));
                 } else {
                     self.extra.push(line.to_string());
                 }
@@ -191,6 +299,19 @@ impl FleetConf {
         for n in &self.nodes {
             if let Some(c) = &n.cmd {
                 out.push_str(&format!("cmd {} = {}\n", n.target, c));
+            }
+            if n.transport != Transport::Ssh {
+                out.push_str(&format!(
+                    "transport {} = {}\n",
+                    n.target,
+                    n.transport.label()
+                ));
+            }
+            if n.port != DEFAULT_PORT {
+                out.push_str(&format!("port {} = {}\n", n.target, n.port));
+            }
+            if let Some(t) = &n.token {
+                out.push_str(&format!("token {} = {}\n", n.target, t));
             }
         }
         for a in &self.alerts {
@@ -224,21 +345,26 @@ impl FleetConf {
     }
 
     /// 与 CLI --host 合并:CLI 条目追加在后、按 target 去重、CLI 的 cmd 优先
-    pub fn merge_hosts(&mut self, hosts: &[(String, String)]) {
-        for (target, cmd) in hosts {
-            let def_cmd = cmd != DEFAULT_CMD;
-            match self.nodes.iter_mut().find(|n| &n.target == target) {
+    pub fn merge_hosts(&mut self, hosts: &[NodeCfg]) {
+        for h in hosts {
+            match self.nodes.iter_mut().find(|n| n.target == h.target) {
                 Some(n) => {
-                    if def_cmd {
-                        n.cmd = Some(cmd.clone());
+                    if h.cmd.is_some() {
+                        n.cmd = h.cmd.clone();
+                    }
+                    if h.transport != Transport::Ssh {
+                        n.transport = h.transport;
+                    }
+                    if h.port != DEFAULT_PORT {
+                        n.port = h.port;
+                    }
+                    if h.token.is_some() {
+                        n.token = h.token.clone();
                     }
                 }
                 None => {
                     if self.nodes.len() < MAX_NODES {
-                        self.nodes.push(NodeCfg {
-                            target: target.clone(),
-                            cmd: if def_cmd { Some(cmd.clone()) } else { None },
-                        });
+                        self.nodes.push(h.clone());
                     }
                 }
             }
@@ -340,10 +466,17 @@ mod tests {
     #[test]
     fn merge_hosts_dedupes_and_prefers_cli_cmd() {
         let mut c = FleetConf::parse("node = air\nnode = fedora\ncmd fedora = /old/ltop --json\n");
+        let cli_host = |t: &str, cmd: Option<&str>| NodeCfg {
+            target: t.to_string(),
+            cmd: cmd.map(str::to_string),
+            transport: Transport::Ssh,
+            port: DEFAULT_PORT,
+            token: None,
+        };
         c.merge_hosts(&[
-            ("air".to_string(), DEFAULT_CMD.to_string()),
-            ("nas".to_string(), "/opt/ltop --json".to_string()),
-            ("fedora".to_string(), "/new/ltop --json".to_string()),
+            cli_host("air", None),
+            cli_host("nas", Some("/opt/ltop --json")),
+            cli_host("fedora", Some("/new/ltop --json")),
         ]);
         assert_eq!(c.nodes.len(), 3);
         assert_eq!(c.nodes[0].target, "air");

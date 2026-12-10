@@ -106,6 +106,46 @@ ssh 的连接超时管不到域名解析——一台已经退役、mDNS 名字�
 它自己的节奏上(别的节点照常打拍),失败节点还会退避,不再每个间隔
 都重试。`--timeout` 按需收紧,退役的节点及时删掉。
 
+## 第二来源:`ltop serve`
+
+SSH 拉取每拍都要在节点上跑一次 `ltop --json`,每份样本的成本 = 一轮
+全新采样(约 1.2 秒)加一次 ssh 往返。`ltop serve` 是为"这很重要"的
+场景准备的第二来源:节点上的一个只读 HTTP 端点,采样器常驻保温,
+`GET /json` 直接吐最新快照——拉取毫秒级返回,节拍可以压到亚秒。同一份
+schema v1,同一条零特权红线。
+
+节点上:
+
+```console
+$ ltop serve --port 7777
+ltop serve: 已生成新 token——把它配进管理机(fleet.conf:token <节点> = 48b1…)
+ltop serve: 监听 127.0.0.1:7777 —— GET /json(schema v1)
+```
+
+token 首启自动生成,存在 `~/.local/state/ltop/serve-token`(0600),只在
+生成时打印一次。常驻用 systemd user unit(`deploy/ltop-serve.user.service`)
+或 macOS 用户级 LaunchAgent——两侧都不需要 root;要"退出登录也跑"再配
+`loginctl enable-linger` / 登录项。
+
+管理机侧把该节点切到 http 并配 token:
+
+```console
+$ ltop fleet --host air --transport http --token 48b1… --save
+```
+
+或直接写 `fleet.conf`:`transport air = http`、`port air = 7777`、
+`token air = …`。其余一切照旧:调度器、走线、告警、详情弹窗都不关心
+节点用哪种传输,一个 fleet 可以 ssh/http 节点混跑。
+
+管理机怎么够到绑在回环上的 serve:还是走它本来就在用的 ssh——拉取时开
+`ssh -W 127.0.0.1:7777 <节点>`(stdio 直连节点 serve 口,加固 argv,
+ControlMaster 复用)。`--bind` 可以把 serve 指到 Tailnet/局域网地址,
+省掉 ssh 一跳直接拉;此时 token 是唯一门禁,非回环绑定会有醒目警告。
+一个尖角:`ssh -W` 隧道需要 *direct-tcpip* 通道,而 force-command
+`authorized_keys` 行(`fleet setup` 的硬化)会拒绝它——隧道用日常密钥,
+或者 ssh 传输保留 force-command、serve 只在可信网络上直接暴露。
+token 的威胁模型见[安全 → Fleet](security.md)。
+
 ## 告警
 
 阈值规则写在 `fleet.conf`,触发时在跑 fleet 的那台机器上发**系统通知**

@@ -4,10 +4,12 @@ pub mod app;
 pub mod collect;
 pub mod config;
 pub mod fleet;
+pub mod httpwire;
 pub mod lansetup;
 pub mod log;
 pub mod replay;
 pub mod report;
+pub mod serve;
 pub mod snapshot;
 pub mod theme;
 pub mod theme_data;
@@ -106,6 +108,9 @@ USAGE:
                             behind the macOS 27 privacy gate; see docs)
     fleet [OPTIONS]         SSH multi-node aggregation + threshold alerts;
                             set a node up first: `ltop fleet setup <TARGET>`
+    serve [OPTIONS]         read-only snapshot endpoint on this machine
+                            (fleet's second source; token-gated, default
+                            127.0.0.1:7777)
     --json                  AI-friendly structured snapshot (JSON, schema v1)
     --schema                field reference for --json (machine-readable)
     --dump                  one-shot diagnostic dump to stdout, then exit
@@ -220,15 +225,16 @@ pub fn cli_main() -> Result<()> {
         Some("lan-setup") => return lansetup::run(&args[2..]),
         Some("report") => return report::run(&args[2..]),
         Some("fleet") => return fleet::run(&args[2..]),
+        Some("serve") => return serve::run(&args[2..]),
         // 子命令打错字不能掉进 TUI(此前 repor 会静默开界面);
         // 旗标(含 --json 等)照旧走原路径
         Some(cmd) if !cmd.starts_with('-') => {
             usage_warn(
                 &format!(
-                    "ltop: unknown command {cmd:?} (subcommands: watch, report, lan-setup, fleet; try --help)"
+                    "ltop: unknown command {cmd:?} (subcommands: watch, report, lan-setup, fleet, serve; try --help)"
                 ),
                 &format!(
-                    "ltop: 未知命令 {cmd:?}(可用:watch、report、lan-setup、fleet;试 --help)"
+                    "ltop: 未知命令 {cmd:?}(可用:watch、report、lan-setup、fleet、serve;试 --help)"
                 ),
             );
             return Err(anyhow::anyhow!("unknown command"));

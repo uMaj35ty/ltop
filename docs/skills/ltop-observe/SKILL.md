@@ -140,7 +140,10 @@ node. Threshold alerts (`alert node rx > 50M`, `alert proc chrome net >
 ~/.config/ltop/fleet.conf) push system notifications with hysteresis, a
 refire cooldown that doubles while an alert stays active, and an hourly
 cap — prefer reading the active-alert state (the TUI's ³alerts box and the
-`⚠ N` piece in the ¹fleet title) over re-polling manually. There is no `fleet --json` machine-readable
+`⚠ N` piece in the ¹fleet title) over re-polling manually. Nodes can alternatively run `ltop serve` (read-only HTTP, token-gated,
+default `127.0.0.1:7777`) and be polled with `transport = http` —
+same schema, millisecond pulls; see the Fleet chapter. There is no
+`fleet --json` machine-readable
 output yet (roadmap).
 
 ## Diagnostic recipes

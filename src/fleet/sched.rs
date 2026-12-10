@@ -21,7 +21,8 @@ use super::poll::NodeRound;
 use super::{evaluate, unix_now, FleetShared, PollerCtl};
 
 /// 一次拉取(生产 = ssh;测试换成假实现)
-pub type FetchFn = Arc<dyn Fn(&str, &str, Option<&AtomicBool>) -> NodeRound + Send + Sync>;
+pub type FetchFn =
+    Arc<dyn Fn(&super::cfg::NodeCfg, Option<&AtomicBool>) -> NodeRound + Send + Sync>;
 type Job = JoinHandle<(NodeRound, Duration)>;
 
 /// 退避重试的等待上限:恢复的节点最迟这么久后被发现
@@ -62,8 +63,7 @@ fn wait_left(s: &Slot, tick_at: Instant, interval: Duration, now: Instant) -> Op
 }
 
 struct Slot {
-    target: String,
-    cmd: String,
+    node: super::cfg::NodeCfg,
     /// 上次拉取结束的时刻(None = 还没拉过)
     done: Option<Instant>,
     /// 连续失败次数(成功归零)
@@ -108,7 +108,7 @@ pub struct Sched {
 
 impl Sched {
     pub fn new(
-        nodes: Vec<(String, String)>,
+        nodes: Vec<super::cfg::NodeCfg>,
         ctl: PollerCtl,
         rules: Vec<AlertRule>,
         zh: bool,
@@ -119,7 +119,7 @@ impl Sched {
 
     /// `start` = 首个节拍的锚点(测试传假时钟)
     fn with_start(
-        nodes: Vec<(String, String)>,
+        nodes: Vec<super::cfg::NodeCfg>,
         ctl: PollerCtl,
         rules: Vec<AlertRule>,
         zh: bool,
@@ -130,9 +130,8 @@ impl Sched {
         Sched {
             slots: nodes
                 .into_iter()
-                .map(|(target, cmd)| Slot {
-                    target,
-                    cmd,
+                .map(|node| Slot {
+                    node,
                     done: None,
                     fails: 0,
                     took: GUESS,
@@ -229,11 +228,11 @@ impl Sched {
                 continue;
             }
             s.kick = false;
-            let (target, cmd) = (s.target.clone(), s.cmd.clone());
+            let node = s.node.clone();
             let (fetch, stop) = (Arc::clone(&self.fetch), Arc::clone(&self.ctl.stop));
             s.handle = Some(std::thread::spawn(move || {
                 let t0 = Instant::now();
-                (fetch(&target, &cmd, Some(&stop)), t0.elapsed())
+                (fetch(&node, Some(&stop)), t0.elapsed())
             }));
         }
     }
@@ -334,7 +333,8 @@ mod tests {
         gate: Arc<Mutex<mpsc::Receiver<()>>>,
         healed: Arc<AtomicBool>,
     ) -> FetchFn {
-        Arc::new(move |t, _c, stop| {
+        Arc::new(move |n, stop| {
+            let t = &n.target;
             *counts.lock().unwrap().entry(t.to_string()).or_default() += 1;
             if t.starts_with("slow") {
                 let rx = gate.lock().unwrap();
@@ -360,9 +360,9 @@ mod tests {
     }
 
     fn rig(v: &[&str], rules: Vec<AlertRule>) -> Rig {
-        let nodes: Vec<(String, String)> = v
+        let nodes: Vec<crate::fleet::cfg::NodeCfg> = v
             .iter()
-            .map(|t| (t.to_string(), "ltop --json".to_string()))
+            .map(|t| crate::fleet::cfg::NodeCfg::ssh(t))
             .collect();
         let (counts, healed) = (Counters::default(), Arc::new(AtomicBool::new(false)));
         let (tx, rx) = mpsc::channel();
@@ -403,7 +403,7 @@ mod tests {
             let busy = s
                 .slots
                 .iter()
-                .find(|x| x.target == t)
+                .find(|x| x.node.target == t)
                 .and_then(|x| x.handle.as_ref())
                 .is_some_and(|h| !h.is_finished());
             if !busy || Instant::now() > deadline {
@@ -568,15 +568,15 @@ mod tests {
 
     #[test]
     fn stop_drops_in_flight_results() {
-        let nodes = vec![("n".to_string(), "c".to_string())];
+        let nodes = vec![crate::fleet::cfg::NodeCfg::ssh("n")];
         let shared = Mutex::new(FleetShared::new(&nodes));
         // 与真拉取同语义:阻塞到 stop 置位,然后交回一个被截断的失败样本
-        let fetch: FetchFn = Arc::new(|t, _c, stop| {
+        let fetch: FetchFn = Arc::new(|n, stop| {
             while !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 std::thread::sleep(Duration::from_millis(2));
             }
             NodeRound {
-                sample: model::failed(t, "cut short".into()),
+                sample: model::failed(&n.target, "cut short".into()),
                 raw: None,
             }
         });

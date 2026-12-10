@@ -131,6 +131,54 @@ keep beating), and the failed node backs off instead of retrying every
 interval. Keep `--timeout` close to what you need and drop nodes you
 retired.
 
+## Second source: `ltop serve`
+
+SSH pulls run `ltop --json` on the node per beat, so every sample costs a
+fresh two-round sampling (~1.2 s) plus an ssh round trip. `ltop serve` is
+the second source for when that matters: a small read-only HTTP endpoint
+on the node that keeps the sampler warm and answers `GET /json` with the
+latest snapshot — pulls return in milliseconds and the beat can go
+sub-second. Same schema v1, same zero-privilege rule as everything else
+in ltop.
+
+On the node:
+
+```console
+$ ltop serve --port 7777
+ltop serve: generated a new token — give it to the manager
+            (fleet.conf: token <node> = 48b1…)
+ltop serve: listening on 127.0.0.1:7777 — GET /json (schema v1)
+```
+
+The token is generated on first start, stored in
+`~/.local/state/ltop/serve-token` (0600) and printed once. Keep the node
+running under a systemd user unit (`deploy/ltop-serve.user.service`) or
+a macOS user LaunchAgent (no root on either; both need
+`loginctl enable-linger` / login-item setup to outlive your session).
+
+On the manager, switch that node's transport and hand it the token:
+
+```console
+$ ltop fleet --host air --transport http --token 48b1… --save
+```
+
+or in `fleet.conf`: `transport air = http`, `port air = 7777`,
+`token air = …`. Everything else is per-node as before: the scheduler,
+the graphs, alerts and the detail popup do not care which transport a
+node uses, and a fleet can mix ssh and http nodes.
+
+How the manager reaches a loopback-bound serve: through the same ssh it
+already uses — the pull opens `ssh -W 127.0.0.1:7777 <node>` (stdio
+tunneled to the node's serve port, hardened argv, ControlMaster reuse).
+`--bind` can point serve at a Tailnet or LAN address for direct pulls
+without the ssh hop; the token is then the only gate, and ltop warns
+loudly about non-loopback binds. One sharp edge: the `ssh -W` tunnel
+needs a *direct-tcpip* channel, which a force-command `authorized_keys`
+line (the `fleet setup` hardening) refuses — use the tunnel with your
+regular key, or keep force-command for the ssh transport and expose
+serve only over a trusted network. See [Security → Fleet](security.md)
+for the token threat model.
+
 ## Alerts
 
 Threshold rules live in `fleet.conf` and fire **system notifications** on

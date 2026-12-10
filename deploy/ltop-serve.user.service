@@ -1,0 +1,44 @@
+# ltop serve — read-only snapshot HTTP endpoint (fleet's second source).
+#
+# Install (as your own user, on the NODE that fleet pulls from):
+#   cp deploy/ltop-serve.user.service ~/.config/systemd/user/ltop-serve.service
+#   # adjust ExecStart if ltop is not on the default PATH of user units
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ltop-serve
+#   journalctl --user -u ltop-serve -f
+#
+# Then give the token to the manager:
+#   cat ~/.local/state/ltop/serve-token     (generated on first start, 0600)
+#   # on the manager: fleet.conf ->  token <this node> = <hex>
+#
+# Notes:
+# - Binds 127.0.0.1 by default; the manager reaches it through
+#   `ssh -W 127.0.0.1:7777 <node>` (fleet transport = http), so no
+#   firewall changes. `--bind <addr>` exposes it directly (Tailnet/LAN):
+#   the token is then the only gate — see SECURITY.md.
+# - Run `loginctl enable-linger $USER` (once) if the node should serve
+#   while you are logged out.
+# - macOS equivalent: a user LaunchAgent (no root) — see the Fleet
+#   chapter of the manual for the plist.
+
+[Unit]
+Description=ltop serve: read-only snapshot HTTP endpoint
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/ltop serve --port 7777
+Restart=on-failure
+RestartSec=5
+# serve only reads local system state and answers HTTP on one port; it
+# needs no privileges and writes nothing outside the user's state dir.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=default.target
