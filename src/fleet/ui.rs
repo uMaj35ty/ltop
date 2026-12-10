@@ -645,12 +645,14 @@ const STACK_MAX_BANDS: usize = 5;
 const STACK_FALLBACK_NODES: usize = 8;
 
 /// 节点身份色(堆叠段与状态条图例共用,按存活序取模;TX 图同色——
-/// 色标的是节点不是方向)
+/// 色标的是节点不是方向)。五档取主题里**色相相距最远**的五族,且
+/// 相邻两台绝不落在同一暖色系:绿 → 紫 → 橙 → 青 → 红(最常见的
+/// 两台 = 绿 vs 紫,一眼分开);渐变色推到最饱和的一档,不留淡
 fn band_color(i: usize) -> Color {
     match i % 5 {
-        0 => download().at(0.9),
-        1 => upload().at(0.8),
-        2 => border_net(),
+        0 => download().at(1.0),
+        1 => border_net(),
+        2 => upload().at(1.0),
         3 => border_disk(),
         _ => accent(),
     }
