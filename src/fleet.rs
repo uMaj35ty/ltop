@@ -51,6 +51,9 @@ struct FleetShared {
     ver: HashMap<String, u64>,
     /// Σ(非错误节点)rx/tx 走线,每个节拍一个样本(TUI 走线用)
     sum_hist: Vec<(f64, f64)>,
+    /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线用;失联拍推 0,
+    /// 与 Σ 的"缺席即归零"口径一致)
+    node_hist: HashMap<String, Vec<(f64, f64)>>,
     /// 当前活跃告警(引擎 active():键+规则原文,每个节拍更新)
     pub alerts: Vec<(String, String)>,
     /// 已推进的节拍数
@@ -68,6 +71,7 @@ impl FleetShared {
             last_ok: HashMap::new(),
             ver: HashMap::new(),
             sum_hist: Vec::new(),
+            node_hist: HashMap::new(),
             alerts: Vec::new(),
             round: 0,
         }
@@ -86,13 +90,23 @@ impl FleetShared {
         self.samples.insert(r.sample.target.clone(), r.sample);
     }
 
-    /// Σ 走线推进一步:合计当前所有非错误节点的最新样本
+    /// Σ 走线推进一步:合计当前所有非错误节点的最新样本;每节点
+    /// (rx, tx) 走线同步推一个点(失联/未回拍 = 0,堆叠段塌缩)
     fn push_sum(&mut self) {
         let mut sum = (0.0f64, 0.0f64);
         for t in &self.order {
             if let Some(s) = self.samples.get(t).filter(|s| s.error.is_none()) {
                 sum.0 += s.rx;
                 sum.1 += s.tx;
+            }
+            let pt = match self.samples.get(t).filter(|s| s.error.is_none()) {
+                Some(s) => (s.rx, s.tx),
+                None => (0.0, 0.0),
+            };
+            let h = self.node_hist.entry(t.clone()).or_default();
+            h.push(pt);
+            if h.len() > SUM_HIST_CAP {
+                h.remove(0);
             }
         }
         self.round += 1;
@@ -123,6 +137,7 @@ impl FleetShared {
         ui::UiView {
             order: self.order.clone(),
             samples: self.samples.clone(),
+            node_hist: self.node_hist.clone(),
             raws,
             round: self.round,
             sum_hist: self.sum_hist.clone(),

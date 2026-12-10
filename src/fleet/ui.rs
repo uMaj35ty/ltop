@@ -221,6 +221,8 @@ impl Default for UiState {
 pub struct UiView {
     pub order: Vec<String>,
     pub samples: HashMap<String, NodeSample>,
+    /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线的数据源)
+    pub node_hist: HashMap<String, Vec<(f64, f64)>>,
     /// 本帧要展开的节点快照(选中行与详情弹窗的那几个)
     pub raws: HashMap<String, Snapshot>,
     pub round: u64,
@@ -241,6 +243,7 @@ impl UiView {
         UiView {
             order: Vec::new(),
             samples: HashMap::new(),
+            node_hist: HashMap::new(),
             raws: HashMap::new(),
             round: 0,
             sum_hist: Vec::new(),
@@ -564,14 +567,21 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     ])
     .split(inner);
 
-    // 节点状态条:每台一个 ▲ 在线 / ▼ 失败 / … 首轮未回,选中的加粗
+    // 堆叠段(节点身份色)先组好:走线与状态条图例共用一套色
+    let stack = stack_bands(view);
+
+    // 节点状态条:每台一个 ▲ 在线 / ▼ 失败 / … 首轮未回,选中的加粗;
+    // 在线节点用它的堆叠身份色(= 图例),回落 Σ 时保持 hi()
     let dimc = palette().dim;
     let mut strip: Vec<Span> = vec![Span::styled(" ", dim())];
     for t in &view.order {
+        let band_col = stack
+            .as_ref()
+            .and_then(|(_, _, colors)| colors.get(t).copied());
         let (mark, col) = match view.samples.get(t) {
             None => ("…", dimc),
             Some(s) if s.error.is_some() => ("▼", alert_end()),
-            Some(_) => ("▲", hi()),
+            Some(_) => ("▲", band_col.unwrap_or_else(hi)),
         };
         let mut st = Style::new().fg(col);
         if *t == ui.sel_target {
@@ -587,6 +597,10 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0));
     let has_hist = !view.sum_hist.is_empty();
     let (rx_hist, tx_hist): (Vec<f64>, Vec<f64>) = view.sum_hist.iter().map(|s| (s.0, s.1)).unzip();
+    let (rx_st, tx_st) = match &stack {
+        Some((rx, tx, _)) => (Some(rx.clone()), Some(tx.clone())),
+        None => (None, None),
+    };
     for p in [
         Plot {
             head: chunks[1],
@@ -596,6 +610,7 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
             peak: if has_hist { ui.peak.0 } else { 0.0 },
             grad: download(),
             mark: "▼ RX",
+            stacked: rx_st,
         },
         Plot {
             head: chunks[3],
@@ -605,6 +620,7 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
             peak: if has_hist { ui.peak.1 } else { 0.0 },
             grad: upload(),
             mark: "▲ TX",
+            stacked: tx_st,
         },
     ] {
         draw_plot(f, p, ui.graph);
@@ -620,6 +636,110 @@ struct Plot<'a> {
     peak: f64,
     grad: Gradient,
     mark: &'static str,
+    /// Some = 堆叠段(每节点一色);None = 原 Σ 单系列
+    stacked: Option<Vec<Band>>,
+}
+
+/// 堆叠段上限:≤5 台全堆叠,6-8 台 top-5 + "其他",再多回落 Σ 单线
+const STACK_MAX_BANDS: usize = 5;
+const STACK_FALLBACK_NODES: usize = 8;
+
+/// 节点身份色(堆叠段与状态条图例共用,按存活序取模;TX 图同色——
+/// 色标的是节点不是方向)
+fn band_color(i: usize) -> Color {
+    match i % 5 {
+        0 => download().at(0.9),
+        1 => upload().at(0.8),
+        2 => border_net(),
+        3 => border_disk(),
+        _ => accent(),
+    }
+}
+
+/// 堆叠段 = (各拍值, 段色)
+pub(crate) type Band = (Vec<f64>, Color);
+/// 一张图(单方向)的堆叠段:自底向上的段序
+pub(crate) type Bands = Vec<Band>;
+
+/// 组堆叠段:None = 回落 Σ 单系列(没有活节点 / 活节点 > 8)。
+/// 6-8 台时按最新 rx+tx 取前 5,其余合成"其他"段(dim)。
+/// **色 = 节点身份**:按声明序分配、跨拍稳定——流量排名只决定段的堆叠
+/// 位置(大流量贴底),不许决定颜色,否则节点换排名就换色,图例失义。
+/// 返回 (rx 段, tx 段, 图例:节点 → 状态条颜色)
+fn stack_bands(view: &UiView) -> Option<(Bands, Bands, HashMap<String, Color>)> {
+    let alive: Vec<&String> = view
+        .order
+        .iter()
+        .filter(|t| view.samples.get(*t).is_some_and(|s| s.error.is_none()))
+        .collect();
+    if alive.is_empty() || alive.len() > STACK_FALLBACK_NODES {
+        return None;
+    }
+    // 段序 = 声明序,跨拍固定(流量排名逐拍重排会让色带上下跳,时序没法
+    // 读;面积图的正统语义就是固定层序 + 段厚表份额)。>5 台时声明序前
+    // 5 段入堆,其余进"其他"段
+    let stack_order: Vec<&String> = alive.iter().take(STACK_MAX_BANDS).copied().collect();
+    // 身份色:声明序分配;进"其他"段的节点在图例里 dim(它们的带就是 dim)
+    let mut color_of: HashMap<String, Color> = alive
+        .iter()
+        .enumerate()
+        .map(|(i, t)| ((*t).clone(), band_color(i)))
+        .collect();
+    for t in &alive {
+        if !stack_order.contains(t) {
+            color_of.insert((*t).clone(), palette().dim);
+        }
+    }
+
+    let hist = |t: &String, kind: usize| -> Vec<f64> {
+        view.node_hist
+            .get(t)
+            .map(|h| {
+                h.iter()
+                    .map(|p| if kind == 0 { p.0 } else { p.1 })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut rx: Bands = Vec::new();
+    let mut tx: Bands = Vec::new();
+    for (list, kind) in [(&mut rx, 0usize), (&mut tx, 1)] {
+        *list = stack_order
+            .iter()
+            .map(|t| (hist(t, kind), color_of[t.as_str()]))
+            .collect();
+    }
+    if stack_order.len() < alive.len() {
+        // "其他"段:逐拍把剩余节点的值加总(历史长度可能不同,按位对齐短者)
+        let rest: Vec<&String> = alive
+            .iter()
+            .filter(|t| !stack_order.contains(t))
+            .copied()
+            .collect();
+        let sum = |kind: usize| -> Vec<f64> {
+            let max_len = rest
+                .iter()
+                .map(|t| view.node_hist.get(*t).map(|h| h.len()).unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            (0..max_len)
+                .map(|i| {
+                    rest.iter()
+                        .map(|t| {
+                            view.node_hist
+                                .get(*t)
+                                .and_then(|h| h.get(h.len().saturating_sub(max_len) + i))
+                                .map(|p| if kind == 0 { p.0 } else { p.1 })
+                                .unwrap_or(0.0)
+                        })
+                        .sum()
+                })
+                .collect()
+        };
+        rx.push((sum(0), palette().dim));
+        tx.push((sum(1), palette().dim));
+    }
+    Some((rx, tx, color_of))
 }
 
 /// 一段 Σ 走线:`▼ RX 15.7KiB/s  peak 120KiB/s` 行头 + 盲文图
@@ -632,6 +752,7 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, mode: GraphMode) {
         peak,
         grad,
         mark,
+        stacked,
     } = p;
     let col = grad.at(0.5);
     f.render_widget(
@@ -650,8 +771,15 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, mode: GraphMode) {
         ])),
         head,
     );
-    f.render_widget(
-        Paragraph::new(braille_graph(
+    // 堆叠:每节点一段身份色,缩放仍用 Σ 的阻尼峰值;回落态走原 Σ 单系列
+    let lines = match &stacked {
+        Some(bands) if !bands.is_empty() => crate::ui::graph::braille_stacked(
+            bands,
+            graph.width as usize,
+            graph.height as usize,
+            GRAPH_FLOOR.max(peak),
+        ),
+        _ => braille_graph(
             hist,
             graph.width as usize,
             graph.height as usize,
@@ -659,9 +787,9 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, mode: GraphMode) {
             grad,
             mode,
             1.0,
-        )),
-        graph,
-    );
+        ),
+    };
+    f.render_widget(Paragraph::new(lines), graph);
 }
 
 /// nodes 表每列的基础宽度:数字列精确;名称列(首)与 TOP TALKER(末)吃余量
@@ -1728,6 +1856,7 @@ mod tests {
         }
         UiView {
             samples,
+            node_hist: HashMap::new(),
             raws,
             last_ok,
             alerts: (0..alerts)

@@ -53,8 +53,13 @@ same `[key] label` footer. Three boxes:
 
 - **¹fleet** — Σ rx / Σ tx braille graphs for the whole fleet with damped
   peaks (instant rise, slow decay, so one burst does not flatten the
-  history) and a status strip, one `▲` (up) / `▼` (failed) / `…` (first
-  round pending) per node
+  history), **stacked per node**: every alive node gets a fixed
+  identity-colored band (layer order = declaration order, band thickness
+  = its share of the beat's Σ), so who is eating the bandwidth is
+  readable straight off the graph; with more than eight alive nodes the
+  graphs fall back to the plain Σ line. The status strip doubles as the
+  legend — one `▲` (up, in the node's band color) / `▼` (failed) / `…`
+  (first round pending) per node
 - **²nodes** — the node table. The selected row keeps its own numbers
   under their headers and gains a second line with what the table cannot
   hold (hostname, OS, ltop version, interface, LAN/disk counts)
