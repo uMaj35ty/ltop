@@ -97,6 +97,9 @@ pub struct FleetConf {
     pub nodes: Vec<NodeCfg>,
     /// 告警规则(`alert ...` 行)
     pub alerts: Vec<AlertRule>,
+    /// 解析成功的 alert 行原文(--save 回写原文而不是 source() 的规范形,
+    /// 行尾注释才算保得住)
+    pub alert_lines: Vec<String>,
     /// 语法不认识的 alert 行(启动时警告一次,原行进 extra)
     pub bad_alerts: Vec<String>,
     /// 未认识的行(含注释),保存时原样回写
@@ -111,6 +114,7 @@ impl Default for FleetConf {
             master: true,
             nodes: Vec::new(),
             alerts: Vec::new(),
+            alert_lines: Vec::new(),
             bad_alerts: Vec::new(),
             extra: Vec::new(),
         }
@@ -132,6 +136,9 @@ impl FleetConf {
 
     pub fn parse(text: &str) -> FleetConf {
         let mut conf = FleetConf::default();
+        // UTF-8 BOM:trim() 认不得 U+FEFF,带着它的首行永远匹配不上
+        // 任何键——第一个设置静默失效
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         // target → (cmd 值, 原始行);node 行可以写在 cmd 行之后,解析完再挂接
         let mut cmd_for: HashMap<String, (String, String)> = HashMap::new();
         // transport/port/token 同款暂存(cmd 之外的节点侧属性)
@@ -192,10 +199,15 @@ impl FleetConf {
             return;
         }
         // alert 行是谓词不是 key=value,必须在 split_once 之前拦下
-        // (否则整行落进 extra,告警静默失效——冒烟实测抓到)
-        if t.starts_with("alert ") || t == "alert" {
+        // (否则整行落进 extra,告警静默失效——冒烟实测抓到)。
+        // "alert<TAB>…" 也是 alert 行:旧版只认空格前缀,整行静默落 extra
+        if t.split_whitespace().next() == Some("alert") {
             match parse_alert_line(t) {
-                Some(r) => self.alerts.push(r),
+                Some(r) => {
+                    self.alerts.push(r);
+                    // 原文留存:--save 回写原行,行尾注释才算保得住
+                    self.alert_lines.push(t.to_string());
+                }
                 None => {
                     self.bad_alerts.push(t.to_string());
                     self.extra.push(line.to_string());
@@ -208,34 +220,39 @@ impl FleetConf {
             return;
         };
         let key = key.trim();
-        let value = strip_inline_comment(value).trim().to_string();
+        // 值上的内联注释剥离只对数值/枚举键做:token 与 cmd 是自由文本
+        // (十六进制 token 理论上可能出现 " #",远端命令里同样),剥了
+        // 就是静默改值
+        let value = value.trim();
+        let plain = strip_inline_comment(value).trim().to_string();
+        let value = value.to_string();
         match key {
             "interval" => {
-                if let Ok(n) = value.parse::<u64>() {
+                if let Ok(n) = plain.parse::<u64>() {
                     self.interval = n.max(1);
                 } else {
                     self.extra.push(line.to_string());
                 }
             }
             "timeout" => {
-                if let Ok(n) = value.parse::<u64>() {
+                if let Ok(n) = plain.parse::<u64>() {
                     self.timeout = n.max(1);
                 } else {
                     self.extra.push(line.to_string());
                 }
             }
-            "master" => match value.as_str() {
+            "master" => match plain.as_str() {
                 "on" | "true" => self.master = true,
                 "off" | "false" => self.master = false,
                 _ => self.extra.push(line.to_string()),
             },
             "node" => {
-                if value.is_empty() {
+                if plain.is_empty() {
                     self.extra.push(line.to_string());
-                } else if self.nodes.iter().any(|n| n.target == value) {
+                } else if self.nodes.iter().any(|n| n.target == plain) {
                     // 重复节点按首见为准(dedupe,不重复轮询)
                 } else if self.nodes.len() < MAX_NODES {
-                    self.nodes.push(NodeCfg::ssh(&value));
+                    self.nodes.push(NodeCfg::ssh(&plain));
                 }
             }
             k if k.starts_with("cmd ") => {
@@ -248,7 +265,7 @@ impl FleetConf {
             }
             k if k.starts_with("transport ") => {
                 let target = k[10..].trim().to_string();
-                match (Transport::parse(&value), target.is_empty()) {
+                match (Transport::parse(&plain), target.is_empty()) {
                     (Some(tr), false) => {
                         side_for.entry(target).or_default().transport = Some((tr, line.to_string()))
                     }
@@ -257,7 +274,7 @@ impl FleetConf {
             }
             k if k.starts_with("port ") => {
                 let target = k[5..].trim().to_string();
-                match (value.parse::<u16>().ok(), target.is_empty()) {
+                match (plain.parse::<u16>().ok(), target.is_empty()) {
                     (Some(p), false) if p > 0 => {
                         side_for.entry(target).or_default().port = Some((p, line.to_string()))
                     }
@@ -273,7 +290,10 @@ impl FleetConf {
                 }
             }
             "alert" => match parse_alert_line(t) {
-                Some(r) => self.alerts.push(r),
+                Some(r) => {
+                    self.alerts.push(r);
+                    self.alert_lines.push(t.to_string());
+                }
                 None => {
                     self.bad_alerts.push(t.to_string());
                     self.extra.push(line.to_string());
@@ -314,8 +334,11 @@ impl FleetConf {
                 out.push_str(&format!("token {} = {}\n", n.target, t));
             }
         }
-        for a in &self.alerts {
-            out.push_str(&format!("{}\n", a.source()));
+        // alert 行回写原文(不是 source() 的规范形):手写的行尾注释、
+        // 顺序变体都保得住;原文再解析回来就是同一批规则
+        for l in &self.alert_lines {
+            out.push_str(l);
+            out.push('\n');
         }
         for l in &self.extra {
             out.push_str(l);
@@ -383,21 +406,22 @@ fn strip_inline_comment(v: &str) -> &str {
 /// 原子写;新文件显式 0600(节点表是内网拓扑),既有文件权限存续
 fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // tmp 名带进程内序号:同一进程连写两次不再撞 create_new(旧名字
     // 只含 pid,第二次保存直接报 AlreadyExists)
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-    }
-    // 永远 0600:继承既有权限会把历史上 world-readable 的文件一直留宽
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        // 建文件即 0600:内容不许先以 0644 落盘再收紧(与 serve-token 同款)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(content.as_bytes())?;
+    // 永远 0600:继承既有权限会把历史上 world-readable 的文件一直留宽。
+    // chmod 失败要报错,不许带着宽权限文件 rename 出去
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -541,5 +565,52 @@ mod tests {
         let c = FleetConf::parse("cmd ghost = /opt/ltop --json\nnode = ghost\n");
         assert_eq!(c.nodes[0].cmd.as_deref(), Some("/opt/ltop --json"));
         assert_eq!(c.content().matches("cmd ghost").count(), 1);
+    }
+
+    #[test]
+    fn alert_with_tab_separator_is_still_an_alert_line() {
+        // 旧版只认 "alert " 前缀,"alert<TAB>…" 整行静默落 extra,规则失效
+        let c = FleetConf::parse("alert\tnode-down\n");
+        assert_eq!(c.alerts.len(), 1, "tab 分隔的 alert 行要解析");
+        assert!(c.bad_alerts.is_empty());
+        assert!(c.extra.is_empty(), "不许静默落 extra: {:?}", c.extra);
+    }
+
+    #[test]
+    fn bom_on_the_first_line_is_ignored() {
+        let c = FleetConf::parse("\u{feff}interval = 7\n");
+        assert_eq!(c.interval, 7, "BOM 不许让首行设置失效");
+    }
+
+    #[test]
+    fn token_and_cmd_values_keep_hash_and_spaces() {
+        // 内联注释剥离只对数值/枚举键做:token/cmd 是自由文本,
+        // " #" 不是注释(旧版把 token 静默截断成前半截)
+        let c = FleetConf::parse("node = a\ntoken a = abc #def\ncmd a = /x/ltop --json # probe\n");
+        assert_eq!(
+            c.nodes[0].token.as_deref(),
+            Some("abc #def"),
+            "token 里的 ' #' 不许当注释剥掉"
+        );
+        assert_eq!(
+            c.nodes[0].cmd.as_deref(),
+            Some("/x/ltop --json # probe"),
+            "cmd 里的 ' #' 不许当注释剥掉"
+        );
+        // 数值键的注释照旧剥
+        let c = FleetConf::parse("interval = 5 # fast\n");
+        assert_eq!(c.interval, 5);
+    }
+
+    #[test]
+    fn alert_trailing_comment_survives_save() {
+        let c = FleetConf::parse("alert node rx > 50M # hot rule\n");
+        assert_eq!(c.alerts.len(), 1);
+        assert_eq!(c.alert_lines, vec!["alert node rx > 50M # hot rule"]);
+        let text = c.content();
+        assert!(
+            text.contains("alert node rx > 50M # hot rule"),
+            "行尾注释必须原样回写: {text}"
+        );
     }
 }
