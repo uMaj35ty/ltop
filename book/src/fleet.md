@@ -15,7 +15,7 @@ $ ltop fleet setup air
 The doctor finds a local public key, hands the one-time authorization to
 `ssh-copy-id` (any password prompt belongs to ssh, not ltop — ltop never
 sees credentials), verifies `ltop --json` works on the node and reports its
-version and latency, then prints the recommended *force-command*
+version, then prints the recommended *force-command*
 `authorized_keys` line that locks the key to exactly the snapshot command
 (see [Security → Fleet](security.md#fleet-ssh-aggregation-030-beta)).
 
@@ -131,7 +131,7 @@ result lands as soon as it arrives, so one slow or dead node never holds
 the others. The graphs, the round counter and the alert evaluation
 advance on a fixed beat of `interval` seconds regardless of how long
 individual pulls take. A node that fails is retried with a growing
-backoff (interval ×2, ×4, … capped at 30 s) instead of hammering every
+backoff (interval ×2, ×4, … capped at max(interval, 30 s)) instead of hammering every
 beat, and picking itself back up within one beat once it answers again.
 **space** pauses polling entirely (in-flight pulls still land, the beat
 freezes), **r** pulls every idle node immediately. One consequence of
@@ -153,8 +153,8 @@ SSH pulls run `ltop --json` on the node per beat, so every sample costs a
 fresh two-round sampling (~1.2 s) plus an ssh round trip. `ltop serve` is
 the second source for when that matters: a small read-only HTTP endpoint
 on the node that keeps the sampler warm and answers `GET /json` with the
-latest snapshot — pulls return in milliseconds and the beat can go
-sub-second. Same schema v1, same zero-privilege rule as everything else
+latest snapshot — pulls return in milliseconds and the beat can go down
+to 1 second. Same schema v1, same zero-privilege rule as everything else
 in ltop.
 
 On the node:

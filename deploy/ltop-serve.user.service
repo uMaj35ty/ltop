@@ -31,10 +31,14 @@ ExecStart=%h/.cargo/bin/ltop serve --port 7777
 Restart=on-failure
 RestartSec=5
 # serve only reads local system state and answers HTTP on one port; it
-# needs no privileges and writes nothing outside the user's state dir.
+# needs no privileges and writes nothing outside the user's state dir
+# (the token file). The sandbox below makes everything read-only, so the
+# state dir must be carved back out — without this line the first start
+# cannot write the token and the unit crash-loops.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
+ReadWritePaths=%h/.local/state/ltop
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictSUIDSGID=true

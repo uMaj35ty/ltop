@@ -29,10 +29,13 @@ RestartSec=5
 SuccessExitStatus=143
 # fleet only spawns ssh (read-only `ltop --json` pulls) and one notifier
 # binary per alert event; it needs no privileges and writes nothing
-# outside the user's config/state dirs.
+# outside its sockets. ProtectHome=read-only also makes /run/user
+# read-only, which would silently break the ControlMaster socket
+# (XDG_RUNTIME_DIR) — %t is carved back out so connection reuse works.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
+ReadWritePaths=%t
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictSUIDSGID=true

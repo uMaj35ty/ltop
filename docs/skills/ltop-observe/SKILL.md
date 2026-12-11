@@ -141,7 +141,8 @@ node. Threshold alerts (`alert node rx > 50M`, `alert proc chrome net >
 refire cooldown that doubles while an alert stays active, and an hourly
 cap — prefer reading the active-alert state (the TUI's ³alerts box and the
 `⚠ N` piece in the ¹fleet title) over re-polling manually. Nodes can alternatively run `ltop serve` (read-only HTTP, token-gated,
-default `127.0.0.1:7777`) and be polled with `transport = http` —
+default `127.0.0.1:7777`) and be polled with a `transport <node> = http` line in
+fleet.conf (or `--transport http` paired with that `--host`) —
 same schema, millisecond pulls; see the Fleet chapter. There is no
 `fleet --json` machine-readable
 output yet (roadmap).

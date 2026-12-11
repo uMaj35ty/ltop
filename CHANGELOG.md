@@ -26,7 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `ssh <node> 'kill <pid>'` (`c` — copy-only, ltop never executes anything
   on nodes beyond the read-only snapshot command). The TUI reuses the theme
   saved by the main view; `--theme <file>` overrides it for one session.
-  `--once` and non-tty stdout keep a one-line-per-round CLI output (the
+  `--once` and non-tty stdout keep a table-per-round CLI output (the
   future headless daemon shape). The Σ graphs are **stacked per node** —
   each alive node a fixed identity-colored band (layer order = node
   declaration order, thickness = its share of the beat; >8 alive nodes
@@ -51,7 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   endpoint on a node that keeps the sampler warm and answers
   `GET /json` with the latest schema-v1 snapshot — fleet pulls return
   in milliseconds (no per-pull two-round sampling) and the beat can go
-  sub-second. Token-gated (128-bit OS-random, 0600 state file,
+  down to 1 second. Token-gated (128-bit OS-random, 0600 state file,
   constant-time compare, printed once at generation), binds
   `127.0.0.1` by default with a loud warning on other binds, SIGPIPE
   ignored so one dead client can't kill the server. fleet.conf gains
@@ -91,6 +91,92 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   the headless fleet daemon (hardened sandbox, notifications degrade
   gracefully without a session).
 
+### Fixed
+
+- **The shipped `ltop-serve.user.service` could not do its first start**:
+  `ProtectSystem=strict` + `ProtectHome=read-only` left the token dir
+  unwritable, so `ltop serve` exited EROFS and `Restart=on-failure`
+  crash-looped. Both unit templates now carve their write targets back
+  out (`ReadWritePaths=%h/.local/state/ltop` for serve, `%t` for the
+  fleet daemon's ControlMaster socket in `/run/user`, which the same
+  sandbox also sealed off) — both verified live under systemd 262.
+- **Mouse hit-testing could select the wrong row** (review round, proven
+  with real SGR sequences through tmux): clicking a nodes row while the
+  box was unfocused mapped rows with the focused two-line selection
+  geometry against a table drawn one-line-per-row — clicking `n3`
+  selected `n2`. Hit-testing now uses the same focus gating and the same
+  scroll geometry as drawing, and nodes clicks map against the pre-click
+  focus.
+- **The ³alerts strip scrolled past its own selection**: it reused the
+  nodes-table follow rule (which budgets two lines for the selected row)
+  while alert rows are one line tall, so selecting a later alert hid
+  earlier rows and left a blank bottom row, and click mapping diverged
+  from what was drawn. The strip now has its own one-line follow rule,
+  shared by drawing and hit-testing.
+- **Wheel and scrollbar drags actually scroll**: both only nudged an
+  offset that the next frame's selection-anchoring reverted (with the
+  selection on the first row they did nothing at all). The wheel now
+  moves the selection (btop-style), and scrollbar paging/dragging moves
+  the selection to the top visible row, so the anchor and the viewport
+  stop fighting.
+- **Stacked-graph identity colors stay put**: colors were indexed by
+  position among *alive* nodes, so a node going down re-colored every
+  later band. Colors now follow the full declaration order; legend and
+  bands agree.
+- **HTTP pulls cannot double-count one measurement**: `ltop serve`
+  publishes a new snapshot only every node tick, so a manager polling
+  faster than that received the same snapshot repeatedly — and each
+  arrival advanced the alert hysteresis, letting a single over-threshold
+  reading fire (and a single calm reading clear). Commits are now deduped
+  by the snapshot's `meta.ts`, which the manager previously ignored.
+- **`ltop serve` hardening**: binds only after the first snapshot is
+  published (used to answer for ~2 s, and its defensive 503 branch never
+  read the request, so clients saw a connection reset instead of 503);
+  the accept loop backs off on repeated accept errors (EMFILE used to
+  spin a full core); concurrent connection threads are capped at 64;
+  request heads have a 10 s total deadline (the per-read timeout alone
+  let a 1-byte-per-5 s trickle hold a connection for a day); payload
+  bodies are shared by reference instead of copied per request before
+  auth; a pre-existing wide-permission token file is normalized to 0600
+  and the token file is created 0600 directly.
+- **`ltop fleet --once` can alert again**: the single round could never
+  satisfy the resident-mode hysteresis, so the alert path was dead and
+  the exit code was always 0. Script mode now evaluates with hysteresis
+  and node-down thresholds of 1 (`new-device` still needs the resident
+  daemon's baseline) and exits 1 when any node failed or an alert fired.
+- **A broken pipe can't kill the manager**: `cli_main` restores SIGPIPE
+  to its default for `| head`, so `pull_http` writing the request into a
+  just-died ssh could take the whole process down with it (reproduced
+  1-in-300 under CPU contention); `ltop fleet` re-ignores SIGPIPE and
+  alert lines are written through the same guarded `writeln!` as the
+  table, so `ltop fleet | head -3` now exits cleanly through the
+  documented stop-and-drain path.
+- **Config round-trip fixes**: `alert<TAB>…` lines are alert rules again
+  (they used to vanish into `extra` silently); a UTF-8 BOM no longer
+  disables the first setting; `#` is only stripped as an inline comment
+  from numeric/enum values (a token or command containing `" #"` keeps
+  it); `--save` rewrites alert lines verbatim so trailing comments
+  survive; the fleet.conf temp file is created 0600 (no 0644 window) and
+  a failed chmod fails the save instead of renaming a wide-permission
+  file into place.
+- **Failure classification and misc**: `Stdio forwarding request failed`
+  / `open failed` (serve down on an http node) classify as unreachable;
+  the remote snapshot's `schema` *value* is now checked, not just its
+  shape; the `ssh -W` tunnel argv is canonical (`-W` before the target,
+  target once — the old order worked only thanks to OpenSSH's option
+  permutation); `--transport/--port/--token` no longer leak into later
+  `--host`s; a two-segment node version no longer triggers the false
+  "--json missing" warning in setup; `setup --cmd` rejects control
+  characters (they would have split the printed force-command line);
+  the `ms` column resolves to 8 ms (was quantized at 30 ms, showing 31
+  ms for a 4 ms http pull); `alert conn ip` rejects tokens containing
+  `@` (they would corrupt the alert key).
+- **Docs match the code**: no more "sub-second" beats (floor is 1 s),
+  setup no longer claims to report latency, the backoff cap is
+  max(interval, 30 s), the request-head cap is 16 KiB, `--once` output
+  is a table per round, and the SKILL's http example uses the real
+  `transport <node> = http` syntax.
+
 ### Changed
 
 - **Per-node polling with a fixed beat**: each node is pulled on its own
@@ -98,7 +184,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   retired mDNS name can cost ~10 s per pull) no longer holds the round;
   the graphs, the round counter and alert evaluation advance every
   `interval` seconds regardless. Failed nodes retry with a growing
-  backoff (×2, ×4, … capped at 30 s) instead of hammering every beat;
+  backoff (×2, ×4, … capped at max(interval, 30 s)) instead of hammering every beat;
   **space** pauses polling (in-flight pulls still land), **r** pulls
   every idle node at once, and `-` / `+` retune the beat live. Rate
   rules only evaluate fresh samples, so a node answering slower than the

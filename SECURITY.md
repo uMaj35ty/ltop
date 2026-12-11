@@ -13,6 +13,7 @@ Only the latest release line receives security fixes:
 | Version | Supported |
 | --- | --- |
 | 0.2.x (latest) | ✅ |
+| 0.3.0-beta (pre-release) | ✅ — fixes land on the branch |
 | older | ❌ — please upgrade |
 
 ## Reporting a vulnerability
