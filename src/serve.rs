@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -82,14 +83,20 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     let token = ensure_token(zh)?;
-    let payload: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    sampler(Arc::clone(&payload));
+    // Arc<String>:连接线程在鉴权前拿到的是引用计数的克隆,不是 38KB
+    // 正文的逐字节复制(未鉴权的 memcpy 放大器)
+    let payload: Arc<Mutex<Option<Arc<String>>>> = Arc::new(Mutex::new(None));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    sampler(Arc::clone(&payload), ready_tx);
 
     let addr = std::net::SocketAddr::new(
         bind.parse::<IpAddr>()
             .with_context(|| format!("ltop serve: bad --bind address {bind:?}"))?,
         port,
     );
+    // bind 只在首份快照就位后:监听早于数据 = 给管理机一个必然失败的
+    // 窗口(预热要两个 tick,实测 ~2.3s;首份就位最迟等 5 秒)
+    let _ = ready_rx.recv_timeout(Duration::from_secs(5));
     let listener =
         TcpListener::bind(addr).with_context(|| format!("ltop serve: cannot bind {addr}"))?;
     if !addr.ip().is_loopback() {
@@ -118,20 +125,34 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     std::io::stdout().flush().ok();
 
+    // 并发连接上限(节点表 64 台,管理机不会开更多并发;超发的 503 由
+    // 本线程自己回,不占连接线程)
+    const MAX_CONNS: usize = 64;
+    let live = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
-        let Ok(mut s) = stream else { continue };
+        let Ok(mut s) = stream else {
+            // accept 持续失败(fd 耗尽等)必须退避:旧版空转 continue,
+            // 实测 EMFILE 下烧满一个核
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        };
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        if live.load(Ordering::Relaxed) >= MAX_CONNS {
+            crate::httpwire::respond_status(&mut s, 503);
+            continue;
+        }
+        live.fetch_add(1, Ordering::Relaxed);
         let (token, payload) = (token.clone(), Arc::clone(&payload));
+        let live = Arc::clone(&live);
         std::thread::spawn(move || {
+            let _dec = DecOnDrop(live);
             let body = payload.lock().map(|g| g.clone()).unwrap_or_default();
-            let served = match body.as_deref() {
+            let served = match body {
                 Some(b) => crate::httpwire::serve_one(&mut s, &token, b.as_bytes()),
-                // 理论不可达(先预热后 bind);防御性给 503
-                None => {
-                    crate::httpwire::respond_status(&mut s, 503);
-                    crate::httpwire::Served::BadRequest
-                }
+                // 理论不可达(bind 等首份发布);防御路径会把请求头
+                // 读干净再回 503(不读就回包 = 客户端只见 RST)
+                None => crate::httpwire::serve_unavailable(&mut s),
             };
             if served == crate::httpwire::Served::Forbidden {
                 let peer = s
@@ -152,9 +173,22 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// 连接线程的 live 计数守卫:drop(含 panic 展开)必减
+struct DecOnDrop(Arc<AtomicUsize>);
+impl Drop for DecOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// 采样线程:与主 TUI 同一个 App/采集器,每 tick 把最新快照预序列化进
-/// 共享槽。预热两拍(与 `--json` 同款)后才返回,首个请求就有完整速率
-fn sampler(payload: Arc<Mutex<Option<String>>>) -> std::thread::JoinHandle<()> {
+/// 共享槽。预热两拍(与 `--json` 同款)后经 `ready` 通知主线程 bind——
+/// 在那之前监听口还不存在,管理机只会拿到连接拒绝(清晰的快速失败),
+/// 而不是一个回 503 的空壳
+fn sampler(
+    payload: Arc<Mutex<Option<Arc<String>>>>,
+    ready: std::sync::mpsc::Sender<()>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut app = crate::app::App::new(None);
         let tick = app.tick;
@@ -163,7 +197,14 @@ fn sampler(payload: Arc<Mutex<Option<String>>>) -> std::thread::JoinHandle<()> {
         app.update();
         loop {
             if let Ok(mut g) = payload.lock() {
-                *g = serde_json::to_string(&crate::snapshot::from_app(&app)).ok();
+                let snap = serde_json::to_string(&crate::snapshot::from_app(&app))
+                    .ok()
+                    .map(Arc::new);
+                let first = g.is_none() && snap.is_some();
+                *g = snap;
+                if first {
+                    let _ = ready.send(());
+                }
             }
             std::thread::sleep(tick);
             app.update();
@@ -178,6 +219,9 @@ fn ensure_token(zh: bool) -> Result<String> {
     if let Ok(t) = std::fs::read_to_string(&path) {
         let t = t.trim().to_string();
         if !t.is_empty() {
+            // 备份恢复/别的工具建的文件可能权限过宽:启动即归一到 0600
+            // (与 SECURITY.md "stored 0600" 的承诺对齐)
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             return Ok(t);
         }
     }
@@ -189,14 +233,27 @@ fn ensure_token(zh: bool) -> Result<String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        f.write_all(token.as_bytes())?;
+    let mut f = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                // 建文件即 0600:token 内容不许先以 0644 落盘再收紧
+                .mode(0o600)
+                .open(&path)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+        }
     }
+    .with_context(|| format!("cannot create token file {}", path.display()))?;
+    f.write_all(token.as_bytes())?;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     println!(
         "{}",

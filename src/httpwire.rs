@@ -4,10 +4,12 @@
 //! 器的既有纪律:防御性、封顶、恒定时间比较)。
 //!
 //! 协议约定:一连接一请求,`Connection: close`;`GET /json`;认证
-//! `Authorization: Bearer <token>`(恒定时间比较);请求头 8 KiB、响应
-//! 头 16 KiB、正文 8 MiB 封顶。
+//! `Authorization: Bearer <token>`(恒定时间比较);请求/响应头 16 KiB、
+//! 正文 8 MiB 封顶;请求头另有 10 秒总时限(调用方的逐读超时会被
+//! 慢速滴答不断重置,没有总时限的话一条头能拖到一天)。
 
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 /// 请求头/响应头封顶(字节)
 pub(crate) const MAX_HEAD: usize = 16 * 1024;
@@ -37,34 +39,56 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// 请求头总时限(调用方设定的逐读超时每次成功读都会重置,慢速滴答
+/// 客户端可以无限拖住一条连接——这里给硬上限)
+const HEAD_DEADLINE: Duration = Duration::from_secs(10);
+
+/// 请求头读取的结果
+enum Head {
+    Complete(String),
+    TooLarge,
+    /// 对端闭嘴/断开/总超时
+    Eof,
+}
+
+/// 读出请求头(读到 \r\n\r\n 为止)。逐读超时由调用方设,这里补总时限
+fn read_head<S: Read>(s: &mut S, deadline: Duration) -> Head {
+    let started = Instant::now();
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        if head.len() > MAX_HEAD {
+            return Head::TooLarge;
+        }
+        if started.elapsed() >= deadline {
+            return Head::Eof;
+        }
+        let n = match s.read(&mut buf) {
+            Ok(0) | Err(_) => return Head::Eof,
+            Ok(n) => n,
+        };
+        head.extend_from_slice(&buf[..n]);
+        if let Some(pos) = find_head_end(&head) {
+            return Head::Complete(String::from_utf8_lossy(&head[..pos]).into_owned());
+        }
+    }
+}
+
 /// 服务端:处理一条连接上的单个请求并写响应(调用方随后关流)。
 /// 请求/响应都按既定形状解析,不认识的头一律忽略。
 pub(crate) fn serve_one<S: Read + Write>(s: &mut S, token: &str, body: &[u8]) -> Served {
-    let mut head = Vec::new();
-    let mut buf = [0u8; 1024];
-    // 读到 \r\n\r\n(请求头结束)或封顶;客户端赖着不发就靠调用方
-    // 预设的读超时收场
-    let head_end = loop {
-        if head.len() > MAX_HEAD {
+    let head = match read_head(s, HEAD_DEADLINE) {
+        Head::Complete(t) => t,
+        Head::TooLarge => {
             respond(s, 431, b"request too large\n");
             return Served::BadRequest;
         }
-        let n = match s.read(&mut buf) {
-            Ok(0) => 0usize,
-            Ok(n) => n,
-            Err(_) => 0usize,
-        };
-        if n == 0 {
+        Head::Eof => {
             respond(s, 400, b"incomplete request\n");
             return Served::BadRequest;
         }
-        head.extend_from_slice(&buf[..n]);
-        if let Some(pos) = find_head_end(&head) {
-            break pos;
-        }
     };
-    let text = String::from_utf8_lossy(&head[..head_end]).into_owned();
-    let mut lines = text.split("\r\n");
+    let mut lines = head.split("\r\n");
     let Some(reqline) = lines.next() else {
         respond(s, 400, b"bad request line\n");
         return Served::BadRequest;
@@ -100,7 +124,16 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-/// 非标准路径的裸响应(serve 防御分支);正常路径一律走 serve_one
+/// 非 200 的裸响应(serve 的防御路径);先把请求头读干净再应答——
+/// 不读就回包关流的话,客户端的请求字节会打在一个已关闭的 socket 上,
+/// 内核回 RST 把已写出的状态码一起冲掉,客户端只能看到连接重置
+pub(crate) fn serve_unavailable<S: Read + Write>(s: &mut S) -> Served {
+    let _ = read_head(s, HEAD_DEADLINE);
+    respond_status(s, 503);
+    Served::BadRequest
+}
+
+/// 裸状态码响应(503 兜底用)
 pub(crate) fn respond_status<S: Write>(s: &mut S, status: u16) {
     respond(
         s, status, b"{}
@@ -271,5 +304,45 @@ mod tests {
         assert!(ct_eq("abc", "abc"));
         assert!(!ct_eq("abc", "abd"));
         assert!(!ct_eq("abc", "abcd"));
+    }
+
+    /// 慢速滴答客户端:逐读超时每次成功读都会重置,总时限必须兜底
+    /// (1 字节/5s 的滴答能把一条头拖到以天计)
+    #[test]
+    fn a_trickling_head_hits_the_total_deadline() {
+        struct Trickle(u32);
+        impl Read for Trickle {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 >= 3 {
+                    return Ok(0);
+                }
+                self.0 += 1;
+                out[0] = b'a';
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(1)
+            }
+        }
+        let started = Instant::now();
+        let mut t = Trickle(0);
+        let head = read_head(&mut t, Duration::from_millis(60));
+        assert!(matches!(head, Head::Eof), "总超时按不完整请求收场");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "不许拖远超总时限:{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 预热期兜底:503 之前必须把请求头读完——不读就回包关流,客户端
+    /// 的请求字节会触发 RST,连 503 都看不到(实测)
+    #[test]
+    fn serve_unavailable_reads_the_request_then_answers_503() {
+        let mut m = Mock {
+            read: Cursor::new(b"GET /json HTTP/1.1\r\nAuthorization: Bearer t\r\n\r\n".to_vec()),
+            written: Vec::new(),
+        };
+        assert_eq!(serve_unavailable(&mut m), Served::BadRequest);
+        let out = String::from_utf8(m.written).unwrap();
+        assert!(out.starts_with("HTTP/1.1 503"), "{out}");
     }
 }
