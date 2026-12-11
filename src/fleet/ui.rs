@@ -42,12 +42,32 @@ fn inner_of(r: Rect) -> Option<Rect> {
     })
 }
 
+/// nodes 表的选中下标:只有持焦才参与绘制与滚动锚定。未持焦时整表
+/// 单行高绘制,滚动/命中换算也必须按"无选中"算——否则点行会错位一格
+/// (tmux 真鼠标实测:焦点在 ¹fleet 时点 n3 选中 n2)
+fn nodes_sel(ui: &UiState, displayed: &[String]) -> Option<usize> {
+    if !ui.is_focused(BOX_NODES) {
+        return None;
+    }
+    displayed.iter().position(|t| *t == ui.sel_target)
+}
+
+/// 视口滚到哪,选中跟到可见首行:滚动(拖拽/轨道/翻页)与选中锚定
+/// 不再互相拉扯——follow 会把选中拉回可视区,旧版滚完一帧就被弹回
+fn sel_follows_view(ui: &mut UiState, view: &UiView, sort: SortMode) {
+    let displayed = sorted_order(&view.order, &view.samples, sort);
+    let off = ui.scroll[BOX_NODES].min(displayed.len().saturating_sub(1));
+    if let Some(t) = displayed.get(off) {
+        ui.sel_target = t.clone();
+    }
+}
+
 /// nodes 表几何(绘制与鼠标命中共用):cap/off/visible 与滚动条列
 fn nodes_geom(ui: &UiState, view: &UiView, outer: Rect) -> (usize, usize, usize, Option<Rect>) {
     let displayed = sorted_order(&view.order, &view.samples, ui.sort);
     let len = displayed.len();
     let cap = rows_capacity(outer.height);
-    let sel = displayed.iter().position(|t| *t == ui.sel_target);
+    let sel = nodes_sel(ui, &displayed);
     let off = follow(ui.scroll[BOX_NODES], sel, len, cap);
     let shown = rows_end(off, sel, len, cap);
     let inner = inner_of(outer).unwrap_or(outer);
@@ -63,7 +83,7 @@ fn node_at(ui: &UiState, view: &UiView, outer: Rect, row: u16) -> Option<String>
     }
     let displayed = sorted_order(&view.order, &view.samples, ui.sort);
     let cap = rows_capacity(outer.height);
-    let sel = displayed.iter().position(|t| *t == ui.sel_target);
+    let sel = nodes_sel(ui, &displayed);
     let off = follow(ui.scroll[BOX_NODES], sel, displayed.len(), cap);
     let shown = rows_end(off, sel, displayed.len(), cap);
     let mut y = inner.y + 1;
@@ -77,16 +97,46 @@ fn node_at(ui: &UiState, view: &UiView, outer: Rect, row: u16) -> Option<String>
     None
 }
 
+/// ³alerts 的滚动钳制:一行一告警(选中行只占一行),与 nodes 表的
+/// follow(选中两行)不同源。选中行必须留在可视区;无选中时只夹界
+fn alert_follow(off: usize, sel: Option<usize>, len: usize, cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let max_off = len.saturating_sub(cap);
+    match sel {
+        None => off.min(max_off),
+        Some(si) if si < off => si,
+        Some(si) if si >= off + cap => (si + 1 - cap).min(max_off.max(si)),
+        Some(_) => off.min(max_off),
+    }
+}
+
+/// ³alerts 的滚动几何(len/off/vis):绘制与鼠标命中共用同一个函数,
+/// 不许再分叉(旧版两处钳制不同,选中靠后时点击会选到被藏起的行)
+fn alerts_geom(ui: &UiState, view: &UiView, inner: Rect) -> (usize, usize, usize) {
+    let rows = alert_rows(view);
+    let vis = inner.height as usize;
+    let sel = ui
+        .sel_alert
+        .as_deref()
+        .and_then(|k| rows.iter().position(|a| a.key == k));
+    (
+        rows.len(),
+        alert_follow(ui.scroll[BOX_ALERTS], sel, rows.len(), vis),
+        vis,
+    )
+}
+
 /// 屏幕行 → ³alerts 里的告警 key(每行一行高,无表头)
 fn alert_at(ui: &UiState, view: &UiView, outer: Rect, row: u16) -> Option<String> {
     let inner = inner_of(outer)?;
     if row < inner.y || row >= inner.bottom() {
         return None;
     }
-    let rows = alert_rows(view);
-    let vis = inner.height as usize;
-    let off = ui.scroll[BOX_ALERTS].min(rows.len().saturating_sub(vis));
-    rows.get((row - inner.y) as usize + off)
+    let (_n, off, _vis) = alerts_geom(ui, view, inner);
+    alert_rows(view)
+        .get((row - inner.y) as usize + off)
         .map(|a| a.key.clone())
 }
 
@@ -146,7 +196,8 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                         let grab = grab as i32;
                         let thumb = (row + grab - bar.y as i32 - 1).max(0) as usize;
                         let off = thumb * (len - visible) / usize::from(track.max(1));
-                        ui.scroll[BOX_NODES] = off.min(len - visible);
+                        ui.scroll[BOX_NODES] = off.min(len.saturating_sub(visible));
+                        sel_follows_view(ui, view, ui.sort);
                     }
                 }
             }
@@ -155,6 +206,9 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
     }
     match m.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            // 滚轮 = 移动选中(选中锚定视口,下一帧 follow 自然把内容
+            // 带过来);旧版直接改偏移,下一帧被 follow 按选中位置弹回,
+            // 选中在首行时滚轮完全无效(测试注释自己写着"会夹回")
             let d: i32 = if m.kind == MouseEventKind::ScrollUp {
                 -3
             } else {
@@ -168,11 +222,10 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                 }
                 match idx {
                     BOX_NODES => {
-                        ui.scroll[BOX_NODES] = (ui.scroll[BOX_NODES] as i32 + d).max(0) as usize;
+                        let displayed = sorted_order(&view.order, &view.samples, ui.sort);
+                        ui.move_selection(&displayed, d);
                     }
-                    BOX_ALERTS => {
-                        ui.scroll[BOX_ALERTS] = (ui.scroll[BOX_ALERTS] as i32 + d).max(0) as usize;
-                    }
+                    BOX_ALERTS => ui.move_alert_sel(view, d),
                     _ => {}
                 }
                 break;
@@ -201,40 +254,47 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                 return;
             }
             if let Some(outer) = hit_nodes {
+                // 命中换算必须在焦点切换**之前**:这次点击才把焦点切到
+                // nodes,先切再算就会拿"持焦"的两行浮层几何,去换算一张
+                // 按"未持焦"单行绘制的表——点行错位一格(tmux 真鼠标实测)
+                let hit_node = node_at(ui, view, outer, row);
+                let geom = nodes_geom(ui, view, outer);
                 ui.focus = BOX_NODES;
                 if inner_of(outer).is_none() {
                     return;
                 }
-                {
-                    let (len, off, visible, bar) = nodes_geom(ui, view, outer);
-                    if let Some(bar) = bar {
-                        if col == bar.x {
-                            // 滚动条:点箭头/轨道翻页,点滑块进入拖拽
-                            let thumb = scrollbar_thumb_row(bar, len, off, visible);
-                            let track = bar.height.saturating_sub(2);
-                            if row == bar.y {
-                                ui.scroll[BOX_NODES] = off.saturating_sub(visible.max(1));
-                            } else if row >= bar.bottom() - 1 {
-                                ui.scroll[BOX_NODES] =
-                                    (off + visible.max(1)).min(len.saturating_sub(1));
-                            } else if row == thumb {
-                                ui.sb_drag = Some(thumb.saturating_sub(row));
-                            } else if row > bar.y && row < bar.bottom() - 1 && track > 0 {
-                                // 点轨道:直接跳到该位置
-                                let pos = (row - bar.y - 1) as usize;
-                                ui.scroll[BOX_NODES] =
-                                    (pos * (len - visible) / usize::from(track)).min(len - visible);
-                            }
-                            return;
+                let (len, off, visible, bar) = geom;
+                if let Some(bar) = bar {
+                    if col == bar.x {
+                        // 滚动条:点箭头/轨道翻页,点滑块进入拖拽;
+                        // 视口滚到哪选中跟到哪(否则下一帧被 follow 拉回)
+                        let thumb = scrollbar_thumb_row(bar, len, off, visible);
+                        let track = bar.height.saturating_sub(2);
+                        let max_off = len.saturating_sub(visible);
+                        if row == bar.y {
+                            ui.scroll[BOX_NODES] = off.saturating_sub(visible.max(1));
+                            sel_follows_view(ui, view, ui.sort);
+                        } else if row >= bar.bottom() - 1 {
+                            ui.scroll[BOX_NODES] = (off + visible.max(1)).min(max_off);
+                            sel_follows_view(ui, view, ui.sort);
+                        } else if row == thumb {
+                            ui.sb_drag = Some(thumb.saturating_sub(row));
+                        } else if row > bar.y && row < bar.bottom() - 1 && track > 0 {
+                            // 点轨道:直接跳到该位置
+                            let pos = (row - bar.y - 1) as usize;
+                            ui.scroll[BOX_NODES] =
+                                (pos * (len - visible) / usize::from(track)).min(max_off);
+                            sel_follows_view(ui, view, ui.sort);
                         }
+                        return;
                     }
-                    if let Some(node) = node_at(ui, view, outer, row) {
-                        let prev = ui.sel_target.clone();
-                        ui.sel_target = node.clone();
-                        if dbl && prev == node {
-                            ui.detail = Some(node);
-                            ui.detail_scroll = 0;
-                        }
+                }
+                if let Some(node) = hit_node {
+                    let prev = ui.sel_target.clone();
+                    ui.sel_target = node.clone();
+                    if dbl && prev == node {
+                        ui.detail = Some(node);
+                        ui.detail_scroll = 0;
                     }
                 }
                 return;
@@ -945,8 +1005,12 @@ fn stack_bands(view: &UiView) -> Option<(Bands, Bands, HashMap<String, Color>)> 
     // 读;面积图的正统语义就是固定层序 + 段厚表份额)。>5 台时声明序前
     // 5 段入堆,其余进"其他"段
     let stack_order: Vec<&String> = alive.iter().take(STACK_MAX_BANDS).copied().collect();
-    // 身份色:声明序分配;进"其他"段的节点在图例里 dim(它们的带就是 dim)
-    let mut color_of: HashMap<String, Color> = alive
+    // 身份色:按**全表声明序**的下标取色(不是存活列表里的序——按存活序
+    // 会随掉线漂移,前面一台掉线、后面全体换色)。掉线节点不进图例/不画
+    // 段,它的档位空着;极端情况(两台入堆节点声明位相差 ≥5)会撞色,
+    // 换来的是任何存活变化都不再换色——稳定性优先
+    let mut color_of: HashMap<String, Color> = view
+        .order
         .iter()
         .enumerate()
         .map(|(i, t)| ((*t).clone(), band_color(i)))
@@ -1403,11 +1467,8 @@ fn draw_nodes(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bo
     let displayed = sorted_order(&view.order, &view.samples, ui.sort);
     let len = displayed.len();
     let cap = rows_capacity(area.height);
-    let sel = if focused {
-        displayed.iter().position(|t| *t == ui.sel_target)
-    } else {
-        None
-    };
+    // 与命中换算(node_at)同一个选中口径:未持焦 = 无选中 = 全表单行高
+    let sel = nodes_sel(ui, &displayed);
     let off = follow(ui.scroll[BOX_NODES], sel, len, cap);
     ui.scroll[BOX_NODES] = off;
     let shown = rows_end(off, sel, len, cap);
@@ -1534,8 +1595,8 @@ fn draw_alerts(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: b
         ui.sel_alert.clone()
     };
     let sel_idx = sel_key.and_then(|k| sorted.iter().position(|a| a.key == k));
-    let vis = inner.height as usize;
-    let off = follow(ui.scroll[BOX_ALERTS], sel_idx, n, vis);
+    // 滚动几何与鼠标命中(alert_at)同源:一行一告警的钳制
+    let (n, off, vis) = alerts_geom(ui, view, inner);
     ui.scroll[BOX_ALERTS] = off;
     let bar = scrollbar_col_at(inner, n, vis, 0);
     let text_w = (inner.width - u16::from(bar.is_some())) as usize;
@@ -2442,18 +2503,20 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheel_scrolls_and_outside_click_closes_popups() {
-        let view = mk_view(3, 2);
+    fn mouse_wheel_moves_the_selection_and_outside_click_closes_popups() {
+        let view = mk_view(50, 2);
         let mut ui = UiState::new();
         draw_at_lang(200, 50, &view, &mut ui, false);
-        // 滚轮在 nodes 盒上:偏移推进(3 行的表没有溢出,会被 follow 夹回)
+        // 滚轮在 nodes 盒上 = 移动选中(锚定视口);旧版只改偏移,下一帧
+        // 被 follow 弹回,选中在首行时滚轮完全无效
         let nodes_x = ui.boxes[BOX_NODES].unwrap().x + 4;
         let nodes_y = ui.boxes[BOX_NODES].unwrap().y + 4;
-        on_mouse(&mut ui, &view, &wheel(nodes_x, nodes_y, false));
-        assert_eq!(
-            ui.scroll[BOX_NODES], 3,
-            "滚轮推进偏移(下一帧 follow 会夹回)"
-        );
+        for _ in 0..15 {
+            on_mouse(&mut ui, &view, &wheel(nodes_x, nodes_y, false));
+        }
+        assert_eq!(ui.sel_target, "node45", "滚轮向下 ×15 = 选中走 45 行");
+        draw_at_lang(200, 50, &view, &mut ui, false);
+        assert!(ui.scroll[BOX_NODES] > 0, "下一帧视口必须跟进,不许弹回");
         // 打开告警详情 → 画一帧记录弹窗矩形 → 点外面关闭
         ui.focus = BOX_ALERTS;
         ui.sel_alert = view.alerts.first().map(|a| a.key.clone());
@@ -3141,5 +3204,163 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn mouse_kind(
+        kind: crossterm::event::MouseEventKind,
+        col: u16,
+        row: u16,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        }
+    }
+
+    /// 评审实证(120×30,3 条告警挤在 2 行的条内):选中最后一行时
+    /// 旧版按"选中占两行"的 follow 多滚一行——第一行被藏掉、底部留空,
+    /// 且点击命中的换算与绘制分叉,点可见的行会选到被藏起来的那条
+    #[test]
+    fn alerts_strip_stays_aligned_when_the_last_row_is_selected() {
+        crate::theme::init();
+        let view = mk_view(6, 30);
+        let mut ui = UiState::new();
+        ui.focus = BOX_ALERTS;
+        draw_at(80, 22, &view, &mut ui); // 首行自动选中
+        let al = ui.boxes[BOX_ALERTS].unwrap();
+        let inner_y = al.y + 1;
+        let vis = (al.height - 2) as usize;
+        let n = 30;
+        assert!(vis < n, "前提:条必须放不下全部告警(实测 vis={vis})");
+        for _ in 0..n {
+            ui.move_alert_sel(&view, 1);
+        }
+        assert_eq!(
+            ui.sel_alert.as_deref(),
+            Some("alert node-down@node29"),
+            "选到最后一行"
+        );
+        let rows = draw_at(80, 22, &view, &mut ui);
+        // 行形如 "⚠ alert node-down — node22 (down 3 beats)";用带分隔的
+        // 模式匹配,"node2" 才不会撞上 "node22" 的前缀
+        let shown: Vec<Option<usize>> = (0..vis)
+            .map(|k| {
+                (0..n)
+                    .find(|i| rows[(inner_y + k as u16) as usize].contains(&format!("— node{i} (")))
+            })
+            .collect();
+        assert!(
+            shown.iter().all(|s| s.is_some()),
+            "条内不许出现空行: {shown:?}"
+        );
+        assert_eq!(
+            shown.last().copied().flatten(),
+            Some(29),
+            "选中行必须可见: {shown:?}"
+        );
+        // 点击"画出来的"第一行(被推挤后显示的是 node{30-vis})→ 必须选它
+        on_mouse(&mut ui, &view, &mouse_down(6, inner_y));
+        assert_eq!(
+            ui.sel_alert.as_deref(),
+            Some(format!("alert node-down@node{}", 30 - vis).as_str()),
+            "点击哪行选哪行(旧版与绘制分叉,会选到被藏起的行)"
+        );
+    }
+
+    /// 评审实证(tmux 真鼠标):nodes 未持焦时整表单行高绘制,命中换算
+    /// 却按"选中行两行"算——点 n3 选中 n2。修后命中与绘制同源
+    #[test]
+    fn nodes_click_matches_drawing_when_the_box_is_unfocused() {
+        crate::theme::init();
+        let view = mk_view(10, 0);
+        let mut ui = UiState::new();
+        ui.focus = BOX_FLEET; // nodes 未持焦
+        ui.sel_target = "node0".into();
+        let rows = draw_at(200, 50, &view, &mut ui);
+        let nd = ui.boxes[BOX_NODES].unwrap();
+        let mut row_node2 = None;
+        for (y, r) in rows.iter().enumerate() {
+            let after: String = r.chars().skip((nd.x + 1) as usize).take(7).collect();
+            if after.starts_with("node2 ") {
+                row_node2 = Some(y as u16);
+            }
+        }
+        let y = row_node2.expect("node2 行已画出");
+        on_mouse(&mut ui, &view, &mouse_down(nd.x + 4, y));
+        assert_eq!(ui.sel_target, "node2", "点哪行选哪行");
+    }
+
+    /// 评审实证:滚轮/滑块拖拽只改偏移,下一帧被 follow 按选中位置弹回
+    /// (选中在首行时完全无效)。修后滚轮移动选中、拖拽带动选中,都能站稳
+    #[test]
+    fn wheel_and_thumb_drag_move_the_view_and_survive_the_next_frame() {
+        crate::theme::init();
+        let view = mk_view(40, 0);
+        let mut ui = UiState::new(); // nodes 持焦,draw 后选中首行
+        draw_at(120, 30, &view, &mut ui);
+        let nd = ui.boxes[BOX_NODES].unwrap();
+        // 滚 8 次(×3 = 24 行):选中离开视口顶部后,下一帧必须把视口带过去
+        for _ in 0..8 {
+            on_mouse(&mut ui, &view, &wheel(nd.x + 4, nd.y + 3, false));
+        }
+        assert_eq!(ui.sel_target, "node24", "滚轮 = 移动选中");
+        draw_at(120, 30, &view, &mut ui);
+        assert!(ui.scroll[BOX_NODES] > 0, "下一帧视口必须跟进");
+        // 滑块拖到底(Down 抓住 → Drag 到轨道末端)同样要在下一帧站得住
+        let (_, off, visible, bar) = nodes_geom(&ui, &view, nd);
+        let bar = bar.expect("40 行的表必有滚动条");
+        let thumb0 = crate::ui::scrollbar_thumb_row(bar, 40, off, visible);
+        on_mouse(
+            &mut ui,
+            &view,
+            &mouse_kind(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                bar.x,
+                thumb0,
+            ),
+        );
+        on_mouse(
+            &mut ui,
+            &view,
+            &mouse_kind(
+                crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                bar.x,
+                bar.bottom() - 2,
+            ),
+        );
+        assert!(ui.scroll[BOX_NODES] > 0, "拖拽要推进偏移");
+        draw_at(120, 30, &view, &mut ui);
+        assert!(ui.scroll[BOX_NODES] > 0, "拖拽一帧后不许被选中锚点弹回");
+    }
+
+    /// 评审实证:身份色按存活列表下标分配,前面一台掉线、后面全体换色。
+    /// 修后按全表声明序取色,任何存活变化都不换色
+    #[test]
+    fn band_colors_follow_declaration_order_across_liveness() {
+        crate::theme::init();
+        let mut view = mk_view(6, 0); // node2/node5 失败,存活 = 0/1/3/4
+        let (_, _, c_all) = stack_bands(&view).expect("4 台存活可堆叠");
+        view.samples
+            .insert("node0".into(), model::failed("node0", "down".into()));
+        let (_, _, c_after) = stack_bands(&view).expect("仍有 3 台存活");
+        assert_eq!(c_after["node1"], c_all["node1"], "node1 不许换色");
+        assert_eq!(c_after["node3"], c_all["node3"], "node3 不许换色");
+    }
+
+    /// ³alerts 的滚动钳制(一行一告警)与两行选中浮层的 follow 不同
+    #[test]
+    fn alert_follow_anchors_one_line_selections() {
+        assert_eq!(
+            alert_follow(0, Some(2), 3, 2),
+            1,
+            "选最后一行:露出 1/2 两行"
+        );
+        assert_eq!(alert_follow(0, Some(0), 3, 2), 0);
+        assert_eq!(alert_follow(0, None, 3, 2), 0);
+        assert_eq!(alert_follow(5, None, 3, 2), 1, "无选中只夹界");
+        assert_eq!(alert_follow(4, Some(4), 8, 2), 4);
+        assert_eq!(alert_follow(0, Some(0), 0, 2), 0);
     }
 }
