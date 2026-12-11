@@ -80,6 +80,11 @@ pub fn classify(stderr: &str, exit: Option<i32>) -> FailKind {
         || s.contains("Operation timed out")
         || s.contains("No route to host")
         || s.contains("Connection reset by peer")
+        // ssh -W 隧道开不出来:节点没跑 serve,或 sshd 拒绝 direct-tcpip
+        // (force-command 锁死命令的键与 -W 互斥,给的就是这类文案)
+        || s.contains("Stdio forwarding request failed")
+        || s.contains("stdio forwarding failed")
+        || s.contains("open failed")
     {
         return FailKind::Unreachable;
     }
@@ -273,15 +278,20 @@ pub fn aggregate(target: &str, snap: &Snapshot, latency_ms: u64) -> NodeSample {
     }
 }
 
-/// 语义化版本比较:"0.2.9" / "0.3.0-beta" / "0.2" 都可;
-/// 解析不了的返回 false(setup doctor 用,不据此硬失败)
+/// 语义化版本比较:"0.2.9" / "0.3.0-beta" 都可。两段版本("0.2")比不了
+/// patch 档——setup 的探针刚验证过 `--json` 能用,不据此冤枉它过旧;
+/// 解析不了的("unknown")返回 false(setup doctor 用,不据此硬失败)
 pub fn version_at_least(v: &str, major: u32, minor: u32, patch: u32) -> bool {
     let core = v.split(['-', '+']).next().unwrap_or("");
-    let mut seg = [0u32; 3];
-    for (i, p) in core.split('.').take(3).enumerate() {
-        seg[i] = p.parse().unwrap_or(0);
+    let segs: Vec<Option<u32>> = core.split('.').map(|p| p.parse::<u32>().ok()).collect();
+    if segs.is_empty() || segs.iter().any(|p| p.is_none()) {
+        return false;
     }
-    (seg[0], seg[1], seg[2]) >= (major, minor, patch)
+    if segs.len() < 3 {
+        return true;
+    }
+    let at = |i: usize| segs[i].unwrap_or(0);
+    (at(0), at(1), at(2)) >= (major, minor, patch)
 }
 
 /// 定长截断(按字符,不动多字节中间)
@@ -488,6 +498,13 @@ mod tests {
         assert!(version_at_least("0.3.0-beta", 0, 2, 3));
         assert!(!version_at_least("0.2.2", 0, 2, 3));
         assert!(!version_at_least("0.1.9", 0, 2, 3));
+        // 两段版本比不了 patch 档:探针刚验证过 --json 能用,不冤枉
+        assert!(
+            version_at_least("0.2", 0, 2, 3),
+            "两段版本不许误报过旧(setup 的警告靠它)"
+        );
+        // 完全解析不了的照旧 false
+        assert!(!version_at_least("unknown", 0, 2, 3));
         assert!(!version_at_least("unknown", 0, 2, 3));
         assert!(version_at_least("1.0", 0, 2, 3));
     }

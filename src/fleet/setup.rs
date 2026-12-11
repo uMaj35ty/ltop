@@ -76,11 +76,20 @@ fn parse_setup_args(args: &[String]) -> Result<(String, String)> {
     while i < args.len() {
         match args[i].as_str() {
             "--cmd" => {
-                cmd = Some(
-                    args.get(i + 1)
-                        .context(crate::pick_s(zh, "--cmd needs a value", "--cmd 需要一个值"))?
-                        .clone(),
-                );
+                let v = args
+                    .get(i + 1)
+                    .context(crate::pick_s(zh, "--cmd needs a value", "--cmd 需要一个值"))?
+                    .clone();
+                // 这串会原样嵌进打印的 force-command 行(授权键的
+                // command="…"):换行会让一行硬化被 sshd 拆成两截
+                if v.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+                    bail!(crate::pick_s(
+                        zh,
+                        "ltop fleet setup: --cmd must not contain control characters (newline/CR/NUL)",
+                        "ltop fleet setup: --cmd 不能含控制字符(换行/回车/NUL)",
+                    ));
+                }
+                cmd = Some(v);
                 i += 1;
             }
             a if a.starts_with('-') => bail!("ltop fleet setup: unknown option {a}\n{usage}"),

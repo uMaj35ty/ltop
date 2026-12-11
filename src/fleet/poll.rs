@@ -36,6 +36,20 @@ pub struct NodeRound {
     pub raw: Option<Snapshot>,
 }
 
+/// 解析远端快照:schema 的**值**也要对上(serde 只验形状,`"schema": 999`
+/// 会照单全收,BadSnapshot 的"不是 schema v1 快照"名不副实)
+fn parse_snapshot(text: &str) -> anyhow::Result<Snapshot> {
+    let snap: Snapshot = serde_json::from_str(text)?;
+    if snap.schema != crate::snapshot::SCHEMA {
+        anyhow::bail!(
+            "unsupported schema {} (want {})",
+            snap.schema,
+            crate::snapshot::SCHEMA
+        );
+    }
+    Ok(snap)
+}
+
 /// 拉取并聚合成样本(轮询主路径;延迟 = 管理机侧从发起到收到输出)。
 /// `stop` = UI 退出旗标:置位即 kill 子进程立刻收刀,不等这一轮跑满
 /// (否则按 q 后画面冻到本轮结束,实测节点可达挂住时最长到 timeout)。
@@ -51,7 +65,7 @@ pub fn pull(
     match run_ssh(target, cmd, timeout, master, stop) {
         Fetch::Ok { text } => {
             let latency_ms = start.elapsed().as_millis() as u64;
-            match serde_json::from_str::<Snapshot>(&text) {
+            match parse_snapshot(&text) {
                 Ok(snap) => NodeRound {
                     sample: aggregate(target, &snap, latency_ms),
                     raw: Some(snap),
@@ -147,35 +161,30 @@ pub fn pull_http(
     }
     match status {
         Some(st) if st.success() => match crate::httpwire::read_response(&out) {
-            Ok(body) => {
-                let text = String::from_utf8_lossy(&body).into_owned();
-                match serde_json::from_str::<Snapshot>(&text) {
-                    Ok(snap) => NodeRound {
-                        sample: aggregate(&n.target, &snap, start.elapsed().as_millis() as u64),
-                        raw: Some(snap),
-                    },
-                    Err(e) => NodeRound {
-                        sample: failed_parts(
-                            &n.target,
-                            fail_parts(zh, FailKind::BadSnapshot, &n.target, &e.to_string()),
-                        ),
-                        raw: None,
-                    },
-                }
-            }
             // 401/403:token 不匹配——fleet.conf 的 token 与节点 serve-token
-            Err(e) if e.starts_with("http status 401") || e.starts_with("http status 403") => {
-                NodeRound {
-                    sample: failed_parts(&n.target, fail_parts(zh, FailKind::Auth, &n.target, "")),
-                    raw: None,
-                }
-            }
+            Err(e) if e.starts_with("http status 40") => NodeRound {
+                sample: failed_parts(&n.target, fail_parts(zh, FailKind::Auth, &n.target, "")),
+                raw: None,
+            },
             Err(e) => NodeRound {
                 sample: failed_parts(
                     &n.target,
                     fail_parts(zh, FailKind::BadSnapshot, &n.target, &e),
                 ),
                 raw: None,
+            },
+            Ok(body) => match parse_snapshot(&String::from_utf8_lossy(&body)) {
+                Ok(snap) => NodeRound {
+                    sample: aggregate(&n.target, &snap, start.elapsed().as_millis() as u64),
+                    raw: Some(snap),
+                },
+                Err(e) => NodeRound {
+                    sample: failed_parts(
+                        &n.target,
+                        fail_parts(zh, FailKind::BadSnapshot, &n.target, &e.to_string()),
+                    ),
+                    raw: None,
+                },
             },
         },
         Some(st) => NodeRound {
@@ -202,10 +211,13 @@ pub fn pull_http(
 
 /// 组 ssh 隧道参数(纯函数):`ssh -W 127.0.0.1:<port> <target>`——stdio
 /// 直连节点上 serve 的监听口。与 ssh_args 同一套硬规矩(密钥专用/无转发/
-/// 无 TTY/无 LocalCommand),不加远端命令
+/// 无 TTY/无 LocalCommand),不加远端命令。-W 必须排在目标**之前**,目标
+/// 只出现一次(旧版 `… -T <target> -W <addr> <target>` 把目标排在了 -W
+/// 前面还带了两份,靠 OpenSSH 的 GNU-getopt 选项重排才侥幸能用)
 pub fn ssh_args_tunnel(target: &str, port: u16, master: bool, control_path: &str) -> Vec<String> {
     let mut v = ssh_args(target, "", master, control_path);
-    v.pop();
+    v.pop(); // ssh_args 尾部的 cmd 槽(隧道不带远端命令)
+    v.pop(); // ssh_args 尾部的目标(按 -W 的语法重新排)
     v.push("-W".into());
     v.push(format!("127.0.0.1:{port}"));
     v.push(target.into());
@@ -351,7 +363,9 @@ const MAX_PULL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 带截止时间的子进程等待:两个读线程吃管道,主线程轮询 try_wait,
 /// 到点或 stop 置位即 kill + wait(子进程死了管道自然 EOF,读线程
-/// 随即收尾)。返回 (退出状态, 是否超时, stdout, stderr)。
+/// 随即收尾)。返回 (退出状态, 是否超时, stdout, stderr)。轮询步长
+/// 8ms——ms 列的口径是"从发起到发现退出",步长就是量化误差(http
+/// 拉取实际 4ms 时,30ms 步长会把它显示成 ~31ms)
 pub(crate) fn wait_capped(
     child: &mut Child,
     timeout: Duration,
@@ -388,7 +402,7 @@ pub(crate) fn wait_capped(
                 let _ = child.kill();
                 break child.wait().ok();
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(8)),
             Err(_) => break None,
         }
     };
@@ -574,5 +588,43 @@ mod tests {
             start.elapsed() < Duration::from_secs(10),
             "不许在 deadline 之后才返回"
         );
+    }
+
+    #[test]
+    fn tunnel_args_are_canonical() {
+        let v = ssh_args_tunnel("air", 7777, true, "/x/sock");
+        // -W 必须排在目标之前、目标只出现一次(旧版 `-T air -W … air`
+        // 靠 OpenSSH 的 GNU-getopt 选项重排才侥幸能用)
+        let wpos = v.iter().position(|a| a == "-W").expect("带 -W");
+        let hits = v.iter().filter(|a| *a == "air").count();
+        assert_eq!(hits, 1, "目标只出现一次: {v:?}");
+        let tpos = v.iter().position(|a| a == "air").expect("带目标");
+        assert!(wpos < tpos, "-W 在目标之前: {v:?}");
+        assert_eq!(v.last().unwrap(), "air");
+        assert_eq!(v[tpos - 1], "127.0.0.1:7777");
+        // 加固项一个不少
+        for must in [
+            "BatchMode=yes",
+            "ForwardAgent=no",
+            "ClearAllForwardings=yes",
+            "PermitLocalCommand=no",
+        ] {
+            assert!(v.contains(&must.to_string()), "缺 {must}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_schema_value_is_gated() {
+        let mut snap = crate::fleet::model::fixture::snap("h", 1.0, 1.0);
+        let text = serde_json::to_string(&snap).unwrap();
+        assert!(parse_snapshot(&text).is_ok());
+        // serde 只验形状:错的 schema 值必须在解析层拒掉
+        snap.schema = 999;
+        let text = serde_json::to_string(&snap).unwrap();
+        let err = match parse_snapshot(&text) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("错的 schema 值必须被拒"),
+        };
+        assert!(err.contains("unsupported schema 999"), "{err}");
     }
 }
