@@ -195,7 +195,11 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                         let row = row as i32;
                         let grab = grab as i32;
                         let thumb = (row + grab - bar.y as i32 - 1).max(0) as usize;
-                        let off = thumb * (len - visible) / usize::from(track.max(1));
+                        // 线性映射的分母用 track-1:滑块推到轨道末端必须
+                        // 恰好到达最大偏移(用 track 做分母永远差一格,
+                        // "拖到底"到不了底)
+                        let denom = usize::from(track.saturating_sub(1)).max(1);
+                        let off = thumb * (len - visible) / denom;
                         ui.scroll[BOX_NODES] = off.min(len.saturating_sub(visible));
                         sel_follows_view(ui, view, ui.sort);
                     }
@@ -240,8 +244,13 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
             if let Some(outer) = hit_alerts {
                 ui.focus = BOX_ALERTS;
                 if let Some(inner) = inner_of(outer) {
-                    if col == inner.right() - 1 {
-                        // alerts 自己的滚动条(溢出时才有):暂不做拖拽,滚轮已覆盖
+                    // 最右列只在滚动条真画出来时才保留给它:没有溢出的
+                    // 时候那一列就是普通内容,吞掉点击=每行末列死区
+                    let has_bar =
+                        scrollbar_col_at(inner, alert_rows(view).len(), inner.height as usize, 0)
+                            .is_some();
+                    if has_bar && col == inner.right() - 1 {
+                        // alerts 自己的滚动条:暂不做拖拽,滚轮已覆盖
                     } else if let Some(key) = alert_at(ui, view, outer, row) {
                         let prev = ui.sel_alert.clone();
                         ui.sel_alert = Some(key.clone());
@@ -282,8 +291,8 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                         } else if row > bar.y && row < bar.bottom() - 1 && track > 0 {
                             // 点轨道:直接跳到该位置
                             let pos = (row - bar.y - 1) as usize;
-                            ui.scroll[BOX_NODES] =
-                                (pos * (len - visible) / usize::from(track)).min(max_off);
+                            let denom = usize::from(track.saturating_sub(1)).max(1);
+                            ui.scroll[BOX_NODES] = (pos * (len - visible) / denom).min(max_off);
                             sel_follows_view(ui, view, ui.sort);
                         }
                         return;
@@ -767,7 +776,10 @@ fn follow(off: usize, sel: Option<usize>, len: usize, cap: usize) -> usize {
         Some(si) if cap <= 2 => si,
         Some(si) if si < off => si,
         Some(si) if si + 2 > off + cap => (si + 2 - cap).min(max_off.max(si)),
-        Some(_) => off.min(max_off),
+        // 选中行在屏内:浮层比单行多占一行,视口可以多滚一格——按
+        // max_off 钳的话,滚动条"到底"永远差一行、最后一行看不到
+        // (on_mouse 的翻页/拖拽口径就是 len-(cap-1))
+        Some(_) => off.min(max_off + 1),
     }
 }
 
@@ -828,6 +840,12 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
         ui.detail_scroll = draw_detail(f, outer[0], view, ui, &t, zh);
     } else if let Some(k) = ui.alert_detail.clone() {
         ui.alert_detail_scroll = draw_alert_detail(f, outer[0], view, ui, &k, zh);
+    }
+    // 没有任何弹窗在画(告警解除把详情弹窗自动关掉是最常见的来路):
+    // 上一帧的命中矩形必须作废,否则 on_mouse 还把那片屏幕当弹窗——
+    // 点里面没反应、滚轮被吞,直到一次多余的框外点击
+    if !ui.help && ui.detail.is_none() && ui.alert_detail.is_none() {
+        ui.popup_rect = None;
     }
 }
 
@@ -3362,5 +3380,119 @@ mod tests {
         assert_eq!(alert_follow(5, None, 3, 2), 1, "无选中只夹界");
         assert_eq!(alert_follow(4, Some(4), 8, 2), 4);
         assert_eq!(alert_follow(0, Some(0), 0, 2), 0);
+    }
+
+    /// 第三轮评审:告警解除把详情弹窗自动关掉之后,上一帧的命中矩形
+    /// 必须作废——残留的 popup_rect 会让 on_mouse 把那片屏幕继续当弹窗
+    /// (点里面没反应、滚轮被吞,直到一次多余的框外点击)
+    #[test]
+    fn alert_detail_autoclose_invalidates_the_popup_rect() {
+        crate::theme::init();
+        let view = mk_view(6, 3);
+        let mut ui = UiState::new();
+        ui.focus = BOX_ALERTS;
+        draw_at(120, 30, &view, &mut ui);
+        ui.alert_detail = Some(view.alerts[0].key.clone());
+        draw_at(120, 30, &view, &mut ui);
+        assert!(ui.popup_rect.is_some(), "弹窗开着时 rect 已记录");
+        // 告警全解除:弹窗自动关,rect 必须同帧作废
+        let v2 = mk_view(6, 0);
+        draw_at(120, 30, &v2, &mut ui);
+        assert!(ui.alert_detail.is_none(), "弹窗自动关闭");
+        assert!(ui.popup_rect.is_none(), "自动关闭必须清掉命中矩形");
+        // 随后的滚轮/点击恢复正常语义(不再被旧矩形吞掉)
+        let nd = ui.boxes[BOX_NODES].unwrap();
+        ui.sel_target = "node0".into();
+        on_mouse(&mut ui, &v2, &wheel(nd.right() - 3, nd.y + 3, false));
+        assert_eq!(ui.sel_target, "node3", "滚轮照常移动选中");
+    }
+
+    /// 第三轮评审:两行选中浮层在场时,滚动条翻页/拖拽也必须能到最底
+    /// (浮层多占一行预算,视口允许多滚一格;旧行为到底差一行且翻页
+    /// 写入下一帧被弹回)
+    #[test]
+    fn scrollbar_reaches_the_bottom_while_the_overlay_is_up() {
+        crate::theme::init();
+        let view = mk_view(40, 0);
+        let mut ui = UiState::new();
+        draw_at(120, 30, &view, &mut ui);
+        let nd = ui.boxes[BOX_NODES].unwrap();
+        let cap = rows_capacity(nd.height);
+        assert!(cap < 40, "前提:40 行的表在 120x30 里必然溢出(cap={cap})");
+        // 盒内画出的最大节点号
+        let max_seen = |rows: &[String], nd: Rect| -> usize {
+            let mut m = 0usize;
+            for yy in (nd.y + 1)..nd.bottom() {
+                let after: String = rows[yy as usize]
+                    .chars()
+                    .skip((nd.x + 1) as usize)
+                    .take(6)
+                    .collect();
+                if let Ok(i) = after.trim_start_matches("node").parse::<usize>() {
+                    m = m.max(i);
+                }
+            }
+            m
+        };
+        // 滑块拖到底:最后一行必须可见
+        let (_, off, visible, bar) = nodes_geom(&ui, &view, nd);
+        let bar = bar.expect("40 行必有滚动条");
+        let thumb0 = crate::ui::scrollbar_thumb_row(bar, 40, off, visible);
+        on_mouse(
+            &mut ui,
+            &view,
+            &mouse_kind(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                bar.x,
+                thumb0,
+            ),
+        );
+        on_mouse(
+            &mut ui,
+            &view,
+            &mouse_kind(
+                crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                bar.x,
+                bar.bottom() - 2,
+            ),
+        );
+        let rows = draw_at(120, 30, &view, &mut ui);
+        assert_eq!(
+            max_seen(&rows, nd),
+            39,
+            "拖到底最后一行必须可见(浮层只许多占的那一行)"
+        );
+        // 下箭头翻页到底:偏移在下一帧必须站得住(不再被钳回差一行)
+        let (_, _, visible2, bar2) = nodes_geom(&ui, &view, nd);
+        let _ = (visible2, bar2);
+        on_mouse(&mut ui, &view, &mouse_down(bar.x, bar.bottom() - 1));
+        draw_at(120, 30, &view, &mut ui);
+        let rows = draw_at(120, 30, &view, &mut ui);
+        assert_eq!(max_seen(&rows, nd), 39, "翻页到底最后一行必须可见");
+        assert!(
+            ui.scroll[BOX_NODES] >= 40usize.saturating_sub(cap),
+            "到底的偏移必须站得住(scroll={})",
+            ui.scroll[BOX_NODES]
+        );
+    }
+
+    /// 第三轮评审:³alerts 没有溢出(无滚动条)时,最右内容列不许是
+    /// 点击死区——那一列只属于真画出来的滚动条
+    #[test]
+    fn alerts_rightmost_column_is_clickable_without_a_scrollbar() {
+        crate::theme::init();
+        let view = mk_view(6, 2);
+        let mut ui = UiState::new();
+        ui.focus = BOX_FLEET;
+        draw_at(120, 30, &view, &mut ui);
+        let al = ui.boxes[BOX_ALERTS].unwrap();
+        let inner_y = al.y + 1;
+        let cx = al.right() - 2; // inner.right()-1
+        on_mouse(&mut ui, &view, &mouse_down(cx, inner_y));
+        assert_eq!(
+            ui.sel_alert.as_deref(),
+            Some("alert node-down@node0"),
+            "无滚动条时最右内容列照常命中"
+        );
     }
 }

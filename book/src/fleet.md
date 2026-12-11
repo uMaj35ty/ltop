@@ -105,8 +105,9 @@ The TUI starts in the theme saved by the main ltop view; `--theme <file>`
 loads another one for the session.
 
 Mouse support mirrors the keyboard: click a box to focus it, click a row
-in ²nodes / ³alerts to select it, double-click to open the detail, wheel
-scrolls the focused box's content, and the nodes scrollbar supports
+in ²nodes / ³alerts to select it, double-click to open the detail, the
+wheel moves the selection in whichever box is under the pointer (the
+view follows while that box has focus), and the nodes scrollbar supports
 track-click paging and thumb dragging. Inside popups, the wheel scrolls
 and a click outside closes them. (Under tmux, events only reach ltop
 when tmux's own mouse mode is off.)
