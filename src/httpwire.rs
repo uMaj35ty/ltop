@@ -68,6 +68,11 @@ fn read_head<S: Read>(s: &mut S, deadline: Duration) -> Head {
             Ok(n) => n,
         };
         head.extend_from_slice(&buf[..n]);
+        // 封顶在读完后再查一次:终结符和溢出可能落在同一次 read 里,
+        // 只查循环顶部的话 MAX_HEAD+1023 字节的头也能被收下
+        if head.len() > MAX_HEAD {
+            return Head::TooLarge;
+        }
         if let Some(pos) = find_head_end(&head) {
             return Head::Complete(String::from_utf8_lossy(&head[..pos]).into_owned());
         }
@@ -129,6 +134,14 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 /// 内核回 RST 把已写出的状态码一起冲掉,客户端只能看到连接重置
 pub(crate) fn serve_unavailable<S: Read + Write>(s: &mut S) -> Served {
     let _ = read_head(s, HEAD_DEADLINE);
+    respond_status(s, 503);
+    Served::BadRequest
+}
+
+/// 连接数超限的 503:同样先清掉请求头(短时限——accept 线程还要回头
+/// 接客,不能为垃圾客户端等满 10 秒)
+pub(crate) fn serve_busy<S: Read + Write>(s: &mut S) -> Served {
+    let _ = read_head(s, Duration::from_millis(500));
     respond_status(s, 503);
     Served::BadRequest
 }
@@ -344,5 +357,35 @@ mod tests {
         assert_eq!(serve_unavailable(&mut m), Served::BadRequest);
         let out = String::from_utf8(m.written).unwrap();
         assert!(out.starts_with("HTTP/1.1 503"), "{out}");
+    }
+
+    /// 超限 503 同样先清请求头(短时限版):不读就回包 = 客户端只见 RST
+    #[test]
+    fn serve_busy_drains_then_answers_503() {
+        let mut m = Mock {
+            read: Cursor::new(b"GET /json HTTP/1.1\r\n\r\n".to_vec()),
+            written: Vec::new(),
+        };
+        assert_eq!(serve_busy(&mut m), Served::BadRequest);
+        assert!(String::from_utf8(m.written)
+            .unwrap()
+            .starts_with("HTTP/1.1 503"));
+    }
+
+    /// 硬上限:终结符与溢出落在同一次 read 里也必须拒(旧版只查循环
+    /// 顶部,带终结符的 MAX_HEAD+1023 字节头能混进来)
+    #[test]
+    fn head_just_over_cap_with_terminator_is_rejected() {
+        let pad = "a".repeat(MAX_HEAD - 23);
+        let req = format!("GET /json HTTP/1.1\r\nX: {pad}\r\n\r\n");
+        assert_eq!(req.len(), MAX_HEAD + 4, "夹具:略超上限且带终结符");
+        let mut m = Mock {
+            read: Cursor::new(req.into_bytes()),
+            written: Vec::new(),
+        };
+        assert_eq!(serve_one(&mut m, "t", b"{}"), Served::BadRequest);
+        assert!(String::from_utf8(m.written)
+            .unwrap()
+            .starts_with("HTTP/1.1 431"));
     }
 }

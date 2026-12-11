@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -87,7 +87,9 @@ pub fn run(args: &[String]) -> Result<()> {
     // 正文的逐字节复制(未鉴权的 memcpy 放大器)
     let payload: Arc<Mutex<Option<Arc<String>>>> = Arc::new(Mutex::new(None));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    sampler(Arc::clone(&payload), ready_tx);
+    let sampler = sampler(Arc::clone(&payload), ready_tx);
+    // 采样线程还活着吗(accept 循环里只报一次,冻住的快照不该无声)
+    let sampler_dead = Arc::new(AtomicBool::new(false));
 
     let addr = std::net::SocketAddr::new(
         bind.parse::<IpAddr>()
@@ -96,7 +98,20 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     // bind 只在首份快照就位后:监听早于数据 = 给管理机一个必然失败的
     // 窗口(预热要两个 tick,实测 ~2.3s;首份就位最迟等 5 秒)
-    let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+    if ready_rx.recv_timeout(Duration::from_secs(5)).is_err()
+        && payload.lock().map(|g| g.is_none()).unwrap_or(true)
+    {
+        // 采样线程卡死/死掉才走到这:静默地监听一个只会回 503 的端口
+        // 会把人引去查网络——把根因喊出来
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                "WARNING: sampler produced no snapshot within 5s — serving 503 until it does",
+                "警告:采样器 5 秒内没有产出快照——在它恢复前只会应答 503",
+            )
+        );
+    }
     let listener =
         TcpListener::bind(addr).with_context(|| format!("ltop serve: cannot bind {addr}"))?;
     if !addr.ip().is_loopback() {
@@ -130,6 +145,18 @@ pub fn run(args: &[String]) -> Result<()> {
     const MAX_CONNS: usize = 64;
     let live = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
+        // 采样线程死了:快照从此冻住(200 但数据不再更新)——喊一次,
+        // 别让节点看起来"活着但永远同一秒"
+        if sampler.is_finished() && !sampler_dead.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "{}",
+                crate::pick_s(
+                    zh,
+                    "WARNING: sampler thread died — the served snapshot is frozen",
+                    "警告:采样线程已死——对外快照从此冻结",
+                )
+            );
+        }
         let Ok(mut s) = stream else {
             // accept 持续失败(fd 耗尽等)必须退避:旧版空转 continue,
             // 实测 EMFILE 下烧满一个核
@@ -139,7 +166,9 @@ pub fn run(args: &[String]) -> Result<()> {
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
         if live.load(Ordering::Relaxed) >= MAX_CONNS {
-            crate::httpwire::respond_status(&mut s, 503);
+            // 超限 503 也要先清掉请求头(短时限):不读就回包 = 客户端
+            // 只见 RST,连 503 都收不到
+            crate::httpwire::serve_busy(&mut s);
             continue;
         }
         live.fetch_add(1, Ordering::Relaxed);
