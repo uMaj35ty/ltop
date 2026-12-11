@@ -29,6 +29,12 @@ pub const DEFAULT_CMD: &str = "ltop --json";
 /// `ltop serve` 默认端口(fleet.conf 的 `port <节点> = N` 省略时)
 pub const DEFAULT_PORT: u16 = 7777;
 
+/// content() 写出的文件头注释。parse 认得它并不落 extra:否则每次
+/// save→load→save 循环都会把上一轮的 header 存成未知行再写回来,
+/// 文件每保存一次就多一行 header(实测 3 次 save 后 3 行)
+const HEADER_LINE: &str =
+    "# ltop fleet: nodes & options (hand-editable; `ltop fleet --host ... --save` writes here too)";
+
 /// 节点拉取方式:ssh(远端跑 `ltop --json`,默认)或 http(节点常驻
 /// `ltop serve`,管理机经 `ssh -W` 隧道或直连取 /json)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +200,10 @@ impl FleetConf {
         side_for: &mut HashMap<String, SideFor>,
     ) {
         let t = line.trim();
+        // 自己写出的 header:认识它,不进 extra(否则每轮 save 多一行)
+        if t == HEADER_LINE {
+            return;
+        }
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             self.extra.push(line.to_string());
             return;
@@ -306,7 +316,8 @@ impl FleetConf {
     /// 回写内容:已知键在前,未知行原样殿后
     pub fn content(&self) -> String {
         let mut out = String::new();
-        out.push_str("# ltop fleet: nodes & options (hand-editable; `ltop fleet --host ... --save` writes here too)\n");
+        out.push_str(HEADER_LINE);
+        out.push('\n');
         out.push_str(&format!("interval = {}\n", self.interval));
         out.push_str(&format!("timeout = {}\n", self.timeout));
         out.push_str(&format!(
@@ -412,23 +423,24 @@ fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<(
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        // 建文件即 0600:内容不许先以 0644 落盘再收紧(与 serve-token 同款)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(content.as_bytes())?;
-    // 永远 0600:继承既有权限会把历史上 world-readable 的文件一直留宽。
-    // chmod 失败要报错,不许带着宽权限文件 rename 出去
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
-        }
+    // 写/权限任何一步失败都把 tmp 收走:失败路径不留垃圾文件
+    let outcome = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            // 建文件即 0600:内容不许先以 0644 落盘再收紧(与 serve-token 同款)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        // 永远 0600:继承既有权限会把历史上 world-readable 的文件一直留宽。
+        // chmod 失败要报错,不许带着宽权限文件 rename 出去
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, path)
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    outcome
 }
 
 #[cfg(test)]
@@ -612,5 +624,16 @@ mod tests {
             text.contains("alert node rx > 50M # hot rule"),
             "行尾注释必须原样回写: {text}"
         );
+    }
+
+    #[test]
+    fn header_does_not_multiply_across_save_cycles() {
+        // 旧版把 content() 写出的 header 行当未知行存进 extra 再写回来,
+        // 文件每保存一次多一行 header(实测 3 次 save 后 3 行)
+        let t1 = FleetConf::parse("node = a\n").content();
+        let t2 = FleetConf::parse(&t1).content();
+        let t3 = FleetConf::parse(&t2).content();
+        assert_eq!(t2, t3, "save→load→save 之后文件必须逐字节稳定");
+        assert_eq!(t3.matches("hand-editable").count(), 1, "header 只许一行");
     }
 }
