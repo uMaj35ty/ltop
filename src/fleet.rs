@@ -49,6 +49,10 @@ struct FleetShared {
     last_ok: HashMap<String, u64>,
     /// 每个节点的入库序号:节拍据此分辨"这一拍有没有新样本"
     ver: HashMap<String, u64>,
+    /// 每节点最近一次成功快照的 meta.ts:http 传输下 serve 每个节点
+    /// tick 才发布一份,管理机拉得比它快时同一份快照会被拉到多次——
+    /// ts 不变就不推进 ver,否则迟滞会被一次测量喂满(发射与解除都错)
+    last_ts: HashMap<String, u64>,
     /// Σ(非错误节点)rx/tx 走线,每个节拍一个样本(TUI 走线用)
     sum_hist: Vec<(f64, f64)>,
     /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线用;失联拍推 0,
@@ -70,6 +74,7 @@ impl FleetShared {
             raws: HashMap::new(),
             last_ok: HashMap::new(),
             ver: HashMap::new(),
+            last_ts: HashMap::new(),
             sum_hist: Vec::new(),
             node_hist: HashMap::new(),
             alerts: Vec::new(),
@@ -78,15 +83,24 @@ impl FleetShared {
     }
 
     /// 一个节点的一次拉取落地:谁先拉完谁先入库,不等别的节点。
-    /// 成功才更新 raw/last_ok
+    /// 成功才更新 raw/last_ok;meta.ts 与上一份成功快照相同(serve 的
+    /// 缓存被重复拉到)则不推进 ver——那份样本当拍冻结,不当新测量
     fn commit(&mut self, r: poll::NodeRound, now: u64) {
+        let target = &r.sample.target;
+        let mut fresh = true;
         if r.sample.error.is_none() {
-            if let Some(raw) = r.raw {
-                self.raws.insert(r.sample.target.clone(), raw);
+            if let Some(raw) = &r.raw {
+                fresh = self.last_ts.get(target).copied() != Some(raw.meta.ts);
+                self.last_ts.insert(target.clone(), raw.meta.ts);
             }
-            self.last_ok.insert(r.sample.target.clone(), now);
+            self.last_ok.insert(target.clone(), now);
         }
-        *self.ver.entry(r.sample.target.clone()).or_insert(0) += 1;
+        if let Some(raw) = r.raw {
+            self.raws.insert(r.sample.target.clone(), raw);
+        }
+        if fresh {
+            *self.ver.entry(r.sample.target.clone()).or_insert(0) += 1;
+        }
         self.samples.insert(r.sample.target.clone(), r.sample);
     }
 
@@ -317,8 +331,12 @@ OPTIONS:
                       (required; node side: ~/.local/state/ltop/serve-token)
     --save            persist the effective node list to fleet.conf
     --once            one round and exit, non-interactive (default: TUI
-                      when on a terminal, else the same one-line-per-round
-                      loop)
+                      when on a terminal, else the same table-per-round
+                      loop). Alerts evaluate this single round (hysteresis
+                      and node-down thresholds drop to 1; `new-device`
+                      still needs the resident daemon's baseline) and the
+                      process exits 1 when any node failed or an alert
+                      fired — cron/CI can gate on the exit code
     --interval <S>    seconds between rounds (default 5, min 1)
     --timeout <S>     per-node pull timeout (default 15)
     --theme <FILE>    theme file for the TUI (default: the theme saved by the
@@ -390,6 +408,12 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     port,
                     token: token.clone(),
                 });
+                // cmd 保持"其前则成为后续主机的默认"(帮助有写);transport/
+                // port/token 只属于刚入表的这台,不许泄给之后的 --host
+                // (旧版会把 air 的 token 静默配到 fedora 上)
+                transport = cfg::Transport::Ssh;
+                port = cfg::DEFAULT_PORT;
+                token = None;
                 i += 1;
             }
             // --cmd 应用于最近一个 --host(其前则成为后续主机的默认)
@@ -515,6 +539,14 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
+    // cli_main 为 `ltop --dump | head` 把 SIGPIPE 设回了默认(进程死);
+    // fleet 是常驻形态:恢复 Rust 默认的忽略,断管走 EPIPE 错误——CLI 的
+    // writeln 守卫和 pull_http 往子进程 stdin 写请求才不会把整个进程
+    // 连同在飞的其他节点拉取一起带走(CPU 争用下 300 连拉可复现 1 次
+    // exit 141 = SIGPIPE)
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     // `ltop fleet setup <target>`:密钥 doctor,独立路径,不进轮询
     if args.first().map(String::as_str) == Some("setup") {
         return setup::run(&args[1..]);
@@ -616,12 +648,15 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
-/// CLI 的告警行:符号 + 正文(正文已带 "fleet: " 前缀);系统通知照发
-fn report_event(ev: alerts::AlertEvent, zh: bool) {
+/// CLI 的告警行:符号 + 正文(正文已带 "fleet: " 前缀);系统通知照发。
+/// stdout 断了返回 false(调用方置 stop 收场)——SIGPIPE 已被 run() 忽略,
+/// println! 的"断管即 panic"不能容忍,这里的 writeln 守卫才是真闸门
+fn report_event(ev: alerts::AlertEvent, zh: bool) -> bool {
     let (title, body) = alert_notice(ev, zh);
     notify::send(&title, &body);
     let sym = title.chars().next().unwrap_or('⚠');
-    println!("{sym} {body}");
+    let mut out = std::io::stdout().lock();
+    writeln!(&mut out, "{sym} {body}").is_ok()
 }
 
 /// CLI 前端:非 tty 的形态(也是将来无头 daemon 的雏形)。`--once` =
@@ -640,10 +675,23 @@ fn run_cli(
     if once {
         let mut state = FleetShared::new(&nodes);
         let mut engine = alerts::AlertEngine::new(alert_rules, zh);
+        // 脚本语义:一轮就是一次测量,迟滞与失联阈值都降到 1(常驻的
+        // "连续 2 拍"防抖在只有一轮的 --once 里只会把告警全部吞掉);
+        // new-device 仍需基线预热,天生是常驻会话的规则
+        engine.hysteresis = 1;
+        engine.node_down_rounds = 1;
         let rounds = poll_round(&nodes, Duration::from_secs(timeout), master, zh, None);
         let now = unix_now();
+        let mut fired = false;
         for ev in apply_round(&mut state, &mut engine, &mut HashMap::new(), rounds, now) {
-            report_event(ev, zh);
+            fired = true;
+            if !report_event(ev, zh) {
+                bail!(crate::pick_s(
+                    zh,
+                    "ltop fleet: stdout closed before the alert was written",
+                    "ltop fleet: 告警还没写完 stdout 就关闭了",
+                ));
+            }
         }
         let mut out = std::io::stdout().lock();
         let ok = writeln!(
@@ -662,6 +710,11 @@ fn run_cli(
                 "ltop fleet: 表还没写完 stdout 就关闭了",
             ));
         }
+        // 脚本消费者用退出码判断:有节点失败或告警触发 → 1
+        let failed = state.samples.values().any(|s| s.error.is_some());
+        if failed || fired {
+            std::process::exit(1);
+        }
         return Ok(());
     }
     let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
@@ -669,8 +722,8 @@ fn run_cli(
         interval: Arc::new(AtomicU64::new(interval)),
         ..PollerCtl::default()
     };
-    // Rust 忽略 SIGPIPE:下游(head)退出后 println! 会 panic。管道一断
-    // 就置 stop 安静收场,和 q 退出同一条路(drain 在飞的拉取)
+    // SIGPIPE 已在 run() 恢复为忽略:下游(head)退出后 writeln 报 EPIPE,
+    // 据此置 stop 安静收场,和 q 退出同一条路(drain 在飞的拉取)
     let stop = Arc::clone(&ctl.stop);
     let shared_for_tick = Arc::clone(&shared);
     let on_tick = move |events: Vec<alerts::AlertEvent>| {
@@ -679,7 +732,10 @@ fn run_cli(
             (g.round, render(&g, zh), render_alerts(&g, zh))
         };
         for ev in events {
-            report_event(ev, zh);
+            if !report_event(ev, zh) {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
         }
         let mut out = std::io::stdout().lock();
         let ok = writeln!(
@@ -766,7 +822,8 @@ fn run_tui(
     fn setup() -> Result<Tui> {
         enable_raw_mode()?;
         // 与主 TUI 同款:DISAMBIGUATE_ESCAPE_CODES 消除 ssh 分包下 esc
-        // 与 CSI 序列的歧义;fleet 无鼠标交互,不抓鼠标
+        // 与 CSI 序列的歧义;鼠标事件交 ui::on_mouse(点盒聚焦/点行选中/
+        // 双击详情/滚轮/滚动条拖拽)
         execute!(
             std::io::stdout(),
             EnterAlternateScreen,
@@ -1295,5 +1352,99 @@ mod tests {
         evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 6);
         assert_eq!(miss["slow"], 1);
         assert_eq!(sh.sum_hist.len(), 6, "每一拍都有走线样本");
+    }
+
+    /// serve 的缓存被重复拉到时(http 传输,interval ≤ 节点 tick),同一份
+    /// 快照(meta.ts 相同)不许被当两次测量:迟滞要真的两份不同测量,
+    /// 一次回落读数也不许解除已触发的告警
+    #[test]
+    fn repeated_serve_snapshots_do_not_advance_hysteresis() {
+        let nodes = vec![cfg::NodeCfg::ssh("a")];
+        let mut sh = FleetShared::new(&nodes);
+        let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeRx(50.0)], false);
+        let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
+        let round = |snap: &crate::snapshot::Snapshot| poll::NodeRound {
+            sample: model::aggregate("a", snap, 1),
+            raw: Some(snap.clone()),
+        };
+        let mut hot = model::fixture::snap("h", 100.0, 0.0);
+        hot.meta.ts = 100;
+        sh.commit(round(&hot), 1);
+        assert!(
+            evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 1).is_empty(),
+            "第 1 拍迟滞未满"
+        );
+        // 同一份缓存被再次拉到:当拍冻结,不许把迟滞喂满
+        sh.commit(round(&hot), 2);
+        let ev = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 2);
+        assert!(ev.is_empty(), "重复快照不许触发: {ev:?}");
+        assert!(eng.active().is_empty());
+        // 新测量(ts 变了)才推进迟滞 → 触发
+        let mut hot2 = hot.clone();
+        hot2.meta.ts = 101;
+        sh.commit(round(&hot2), 3);
+        let ev = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 3);
+        assert!(
+            matches!(ev.as_slice(), [alerts::AlertEvent::Fire(_, _)]),
+            "两份不同的测量才触发: {ev:?}"
+        );
+        // 回落侧对称:一次低读数 + 同 ts 重复,不许解除;两份不同的
+        // 回落测量才解除
+        let mut low = model::fixture::snap("h", 1.0, 0.0);
+        low.meta.ts = 102;
+        sh.commit(round(&low), 4);
+        assert!(
+            evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 4).is_empty(),
+            "回落第 1 拍"
+        );
+        sh.commit(round(&low), 5);
+        let ev = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 5);
+        assert!(ev.is_empty(), "重复的回落样本不许解除: {ev:?}");
+        let mut low2 = low.clone();
+        low2.meta.ts = 103;
+        sh.commit(round(&low2), 6);
+        let ev = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 6);
+        assert!(
+            matches!(ev.as_slice(), [alerts::AlertEvent::Clear(_)]),
+            "两份不同的回落测量才解除: {ev:?}"
+        );
+    }
+
+    /// --once 的脚本语义:迟滞与失联阈值降到 1,一轮就能出告警
+    /// (run_cli 的 once 分支对引擎做的就是这个配置)
+    #[test]
+    fn once_semantics_fire_on_a_single_round() {
+        let mut eng = alerts::AlertEngine::new(
+            vec![alerts::AlertRule::NodeRx(50.0), alerts::AlertRule::NodeDown],
+            false,
+        );
+        eng.hysteresis = 1;
+        eng.node_down_rounds = 1;
+        let nodes = vec![cfg::NodeCfg::ssh("a"), cfg::NodeCfg::ssh("down")];
+        let mut sh = FleetShared::new(&nodes);
+        let mut hot = model::fixture::snap("h", 100.0, 0.0);
+        hot.meta.ts = 1;
+        let rounds = vec![
+            poll::NodeRound {
+                sample: model::aggregate("a", &hot, 1),
+                raw: Some(hot),
+            },
+            poll::NodeRound {
+                sample: model::failed("down", "boom".into()),
+                raw: None,
+            },
+        ];
+        let ev = apply_round(&mut sh, &mut eng, &mut HashMap::new(), rounds, 1);
+        assert_eq!(ev.len(), 2, "超阈与失联都要在一轮内出事件: {ev:?}");
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, alerts::AlertEvent::Fire(k, _) if k.contains("node rx"))),
+            "速率规则一轮触发: {ev:?}"
+        );
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, alerts::AlertEvent::Fire(k, _) if k.contains("node-down"))),
+            "失联规则一轮触发: {ev:?}"
+        );
     }
 }

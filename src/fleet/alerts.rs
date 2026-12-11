@@ -129,6 +129,11 @@ pub fn parse_alert_line(line: &str) -> Option<AlertRule> {
                 return None;
             }
             let ip = it.next()?;
+            // ip 里的 @ 会撞坏 "规则@节点" 状态键(见 ui::split_key),
+            // 与 proc 名字的同一道闸
+            if ip.contains('@') {
+                return None;
+            }
             Some(AlertRule::ConnIp(ip.to_string()))
         }
         "new-device" => Some(AlertRule::NewDevice),
