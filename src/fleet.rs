@@ -49,10 +49,13 @@ struct FleetShared {
     last_ok: HashMap<String, u64>,
     /// 每个节点的入库序号:节拍据此分辨"这一拍有没有新样本"
     ver: HashMap<String, u64>,
-    /// 每节点最近一次成功快照的 meta.ts:http 传输下 serve 每个节点
-    /// tick 才发布一份,管理机拉得比它快时同一份快照会被拉到多次——
-    /// ts 不变就不推进 ver,否则迟滞会被一次测量喂满(发射与解除都错)
-    last_ts: HashMap<String, u64>,
+    /// 每节点最近一份成功快照的指纹 (meta.ts, rx位, tx位):http 传输下
+    /// serve 每个节点 tick 才发布一份,管理机拉得比它快时同一份快照会被
+    /// 拉到多次——指纹不变就不推进 ver,否则迟滞会被一次测量喂满(发射
+    /// 与解除都错)。光比 meta.ts 不够:ts 只有秒级分辨率,ssh 传输里
+    /// r 键 kick 出的同秒新测量会被冤枉成缓存——速率位也比对,同秒的
+    /// 两次真实测量速率几乎必然不同
+    last_key: HashMap<String, (u64, u64, u64)>,
     /// Σ(非错误节点)rx/tx 走线,每个节拍一个样本(TUI 走线用)
     sum_hist: Vec<(f64, f64)>,
     /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线用;失联拍推 0,
@@ -74,7 +77,7 @@ impl FleetShared {
             raws: HashMap::new(),
             last_ok: HashMap::new(),
             ver: HashMap::new(),
-            last_ts: HashMap::new(),
+            last_key: HashMap::new(),
             sum_hist: Vec::new(),
             node_hist: HashMap::new(),
             alerts: Vec::new(),
@@ -83,15 +86,17 @@ impl FleetShared {
     }
 
     /// 一个节点的一次拉取落地:谁先拉完谁先入库,不等别的节点。
-    /// 成功才更新 raw/last_ok;meta.ts 与上一份成功快照相同(serve 的
-    /// 缓存被重复拉到)则不推进 ver——那份样本当拍冻结,不当新测量
+    /// 成功才更新 raw/last_ok;指纹(meta.ts+速率位)与上一份成功快照
+    /// 相同(serve 的缓存被重复拉到)则不推进 ver——那份样本当拍冻结,
+    /// 不当新测量
     fn commit(&mut self, r: poll::NodeRound, now: u64) {
         let target = &r.sample.target;
         let mut fresh = true;
         if r.sample.error.is_none() {
             if let Some(raw) = &r.raw {
-                fresh = self.last_ts.get(target).copied() != Some(raw.meta.ts);
-                self.last_ts.insert(target.clone(), raw.meta.ts);
+                let key = (raw.meta.ts, r.sample.rx.to_bits(), r.sample.tx.to_bits());
+                fresh = self.last_key.get(target).copied() != Some(key);
+                self.last_key.insert(target.clone(), key);
             }
             self.last_ok.insert(target.clone(), now);
         }
@@ -435,18 +440,22 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     "--transport needs ssh or http",
                     "--transport 需要 ssh 或 http",
                 ))?;
-                transport = cfg::Transport::parse(v).context(crate::pick_s(
+                let tr = cfg::Transport::parse(v).context(crate::pick_s(
                     zh,
                     &format!("--transport must be ssh or http, got {v:?}"),
                     &format!("--transport 只能是 ssh 或 http,实得 {v:?}"),
                 ))?;
-                if let Some(h) = hosts.last_mut() {
-                    h.transport = transport;
+                // 已有 host:只改最近那台(帮助所说 "for the most recent
+                // --host"),不许再把值 arm 给之后的 --host;还没有 host:
+                // 才成为后续主机的默认
+                match hosts.last_mut() {
+                    Some(h) => h.transport = tr,
+                    None => transport = tr,
                 }
                 i += 1;
             }
             "--port" => {
-                port = args
+                let p = args
                     .get(i + 1)
                     .and_then(|v| v.parse::<u16>().ok())
                     .filter(|p| *p > 0)
@@ -455,8 +464,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                         "--port needs a TCP port number",
                         "--port 需要一个 TCP 端口号",
                     ))?;
-                if let Some(h) = hosts.last_mut() {
-                    h.port = port;
+                match hosts.last_mut() {
+                    Some(h) => h.port = p,
+                    None => port = p,
                 }
                 i += 1;
             }
@@ -466,9 +476,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     .context(crate::pick_s(zh, "--token needs a value", "--token 需要一个值"))?
                     .clone();
                 reject_control_chars(&v)?;
-                token = Some(v);
-                if let Some(h) = hosts.last_mut() {
-                    h.token = token.clone();
+                match hosts.last_mut() {
+                    Some(h) => h.token = Some(v),
+                    None => token = Some(v),
                 }
                 i += 1;
             }
@@ -1446,5 +1456,91 @@ mod tests {
                 .any(|e| matches!(e, alerts::AlertEvent::Fire(k, _) if k.contains("node-down"))),
             "失联规则一轮触发: {ev:?}"
         );
+    }
+
+    /// 同秒但**不同**的测量(ts 相同、速率位不同)不许被去重冻掉:
+    /// r 键 kick 出的拉取落在上一份快照同一秒时,ts 分不开它们,
+    /// 速率位分得开(同秒两次真实测量的速率和几乎必然不同)
+    #[test]
+    fn same_ts_but_new_measurement_still_counts_as_fresh() {
+        let nodes = vec![cfg::NodeCfg::ssh("a")];
+        let mut sh = FleetShared::new(&nodes);
+        let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeRx(50.0)], false);
+        let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
+        let round = |snap: &crate::snapshot::Snapshot| poll::NodeRound {
+            sample: model::aggregate("a", snap, 1),
+            raw: Some(snap.clone()),
+        };
+        let mut s1 = model::fixture::snap("h", 100.0, 0.0);
+        s1.meta.ts = 200;
+        sh.commit(round(&s1), 1);
+        let _ = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 1);
+        // 同一秒、不同速率的真实测量:必须算新样本,迟滞才不被冤枉地冻住
+        let mut s2 = model::fixture::snap("h", 10.0, 0.0);
+        s2.meta.ts = 200;
+        sh.commit(round(&s2), 2);
+        let _ = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 2);
+        assert_eq!(sh.ver["a"], 2, "同秒不同测量 = 两次入库");
+        // serve 缓存的重复(同 ts 且速率位相同)仍然冻结
+        sh.commit(round(&s2), 3);
+        let _ = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 3);
+        assert_eq!(sh.ver["a"], 2, "同秒同速率的重复 = 冻结拍");
+    }
+
+    /// 对抗性复查(第三轮):--transport/--port/--token 的顺序矩阵。
+    /// 选项在 --host **之前** = 后续主机的默认;在 **之后** = 只改最近
+    /// 一台(帮助文本承诺的 "for the most recent --host")。修复过的
+    /// 缺陷:改完最近一台后 pending 值仍被装填,下一台 --host 照样继承
+    #[test]
+    fn transport_port_token_order_matrix() {
+        use cfg::Transport;
+        // 选项在前:只属于那一台
+        let o = parse_args(&arglist(&[
+            "--transport",
+            "http",
+            "--port",
+            "8000",
+            "--token",
+            "ff",
+            "--host",
+            "a",
+            "--host",
+            "b",
+        ]))
+        .unwrap()
+        .unwrap();
+        let h = o.hosts.unwrap();
+        assert_eq!(h[0].transport, Transport::Http);
+        assert_eq!(h[0].port, 8000);
+        assert_eq!(h[0].token.as_deref(), Some("ff"));
+        assert_eq!(h[1].transport, Transport::Ssh, "b 不继承(选项在前)");
+        assert_eq!(h[1].port, cfg::DEFAULT_PORT);
+        assert_eq!(h[1].token, None);
+        // 选项在后:只改最近一台,下一台必须是干净的默认
+        let o = parse_args(&arglist(&[
+            "--host",
+            "a",
+            "--transport",
+            "http",
+            "--host",
+            "b",
+        ]))
+        .unwrap()
+        .unwrap();
+        let h = o.hosts.unwrap();
+        assert_eq!(h[0].transport, Transport::Http, "a 被改");
+        assert_eq!(h[1].transport, Transport::Ssh, "b 必须仍是 ssh");
+        let o = parse_args(&arglist(&["--host", "a", "--token", "ff", "--host", "b"]))
+            .unwrap()
+            .unwrap();
+        let h = o.hosts.unwrap();
+        assert_eq!(h[0].token.as_deref(), Some("ff"));
+        assert_eq!(h[1].token, None, "b 必须无 token");
+        let o = parse_args(&arglist(&["--host", "a", "--port", "9000", "--host", "b"]))
+            .unwrap()
+            .unwrap();
+        let h = o.hosts.unwrap();
+        assert_eq!(h[0].port, 9000);
+        assert_eq!(h[1].port, cfg::DEFAULT_PORT, "b 必须仍是默认端口");
     }
 }

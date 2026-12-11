@@ -81,8 +81,9 @@ pub fn classify(stderr: &str, exit: Option<i32>) -> FailKind {
         || s.contains("No route to host")
         || s.contains("Connection reset by peer")
         // ssh -W 隧道开不出来:节点没跑 serve,或 sshd 拒绝 direct-tcpip
-        // (force-command 锁死命令的键与 -W 互斥,给的就是这类文案)
-        || s.contains("Stdio forwarding request failed")
+        // (force-command 锁死命令的键与 -W 互斥,给的就是这类文案)。
+        // OpenSSH 的原文是小写 "stdio forwarding request failed: …"
+        || s.contains("stdio forwarding request failed")
         || s.contains("stdio forwarding failed")
         || s.contains("open failed")
     {
@@ -466,6 +467,15 @@ mod tests {
             classify("error: unexpected argument '--json' found", Some(2)),
             FailKind::RemoteCmd
         );
+        // ssh -W 隧道开不出来:OpenSSH 原文是小写(只有这一行时也归网络不可达)
+        assert_eq!(
+            classify(
+                "stdio forwarding request failed: Session open refused by peer",
+                Some(255)
+            ),
+            FailKind::Unreachable,
+            "小写 stdio 文案(OpenSSH 原文)不许落进 pull failed"
+        );
         assert_eq!(classify("", Some(1)), FailKind::Other);
     }
 
@@ -504,7 +514,6 @@ mod tests {
             "两段版本不许误报过旧(setup 的警告靠它)"
         );
         // 完全解析不了的照旧 false
-        assert!(!version_at_least("unknown", 0, 2, 3));
         assert!(!version_at_least("unknown", 0, 2, 3));
         assert!(version_at_least("1.0", 0, 2, 3));
     }
