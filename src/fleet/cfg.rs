@@ -126,6 +126,13 @@ pub struct FleetConf {
     /// 被拒绝的节点行(target 以 `-` 开头,会被 ssh 当成自己的选项;
     /// 启动时警告一次,原行进 extra 原样保留)
     pub bad_nodes: Vec<String>,
+    /// 值非法或重复的已知键行(启动时警告一次,原行进 extra 原样保留;
+    /// 值非法用默认,重复按后者生效——警告是让用户知道文件里有行没生效)
+    pub bad_keys: Vec<String>,
+    /// 已归属节点的 cmd/transport/port/token 行原文:--save 时值未变就
+    /// 原样回写(行尾注释保得住),值变了回落规范形。孤儿行不在这里,
+    /// 在 extra 原样保留
+    pub side_lines: Vec<String>,
     /// 未认识的行(含注释),保存时原样回写
     pub extra: Vec<String>,
 }
@@ -141,6 +148,8 @@ impl Default for FleetConf {
             alert_lines: Vec::new(),
             bad_alerts: Vec::new(),
             bad_nodes: Vec::new(),
+            bad_keys: Vec::new(),
+            side_lines: Vec::new(),
             extra: Vec::new(),
         }
     }
@@ -151,11 +160,29 @@ impl FleetConf {
         Config::config_dir().map(|d| d.join("fleet.conf"))
     }
 
-    /// 读盘;文件不存在/不可读 → 全默认
+    /// 读盘;文件不存在 → 全默认;存在但读不动(权限等)→ 全默认 +
+    /// 一次 stderr 警告——静默回落等于"配置没生效"且没人知道
     pub fn load() -> FleetConf {
-        match Self::path().and_then(|p| fs::read_to_string(p).ok()) {
-            Some(text) => Self::parse(&text),
-            None => FleetConf::default(),
+        let Some(path) = Self::path() else {
+            return FleetConf::default();
+        };
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FleetConf::default(),
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    crate::pick_s(
+                        crate::cli_lang_zh(),
+                        &format!(
+                            "ltop fleet: cannot read {} ({e}) — using defaults",
+                            path.display()
+                        ),
+                        &format!("ltop fleet: 读不了 {}({e})——先用默认配置", path.display())
+                    )
+                );
+                FleetConf::default()
+            }
         }
     }
 
@@ -168,8 +195,10 @@ impl FleetConf {
         let mut cmd_for: HashMap<String, (String, String)> = HashMap::new();
         // transport/port/token 同款暂存(cmd 之外的节点侧属性)
         let mut side_for: HashMap<String, SideFor> = HashMap::new();
+        // 已见过的标量已知键:重复行警告用(值仍按后者生效)
+        let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
         for line in text.lines() {
-            conf.apply_line(line, &mut cmd_for, &mut side_for);
+            conf.apply_line(line, &mut cmd_for, &mut side_for, &mut seen);
         }
         for n in &mut conf.nodes {
             if let Some((c, _)) = cmd_for.get(&n.target) {
@@ -184,6 +213,24 @@ impl FleetConf {
                 }
                 if let Some((t, _)) = &sd.token {
                     n.token = Some(t.clone());
+                }
+            }
+        }
+        // 已归属节点的 side 行原文留存:--save 时值未变就原样回写,行尾
+        // 注释才算保得住(孤儿行走 extra 的老路)
+        for n in &conf.nodes {
+            if let Some((_, raw)) = cmd_for.get(&n.target) {
+                conf.side_lines.push(raw.clone());
+            }
+            if let Some(sd) = side_for.get(&n.target) {
+                if let Some((_, raw)) = &sd.transport {
+                    conf.side_lines.push(raw.clone());
+                }
+                if let Some((_, raw)) = &sd.port {
+                    conf.side_lines.push(raw.clone());
+                }
+                if let Some((_, raw)) = &sd.token {
+                    conf.side_lines.push(raw.clone());
                 }
             }
         }
@@ -211,12 +258,14 @@ impl FleetConf {
         conf
     }
 
-    /// 单行消化;`cmd_for` 暂存 cmd 行,解析结束再按 target 挂接
+    /// 单行消化;`cmd_for` 暂存 cmd 行,解析结束再按 target 挂接。
+    /// `seen` 记已见过的标量已知键(重复行值仍按后者生效,但要警告)
     fn apply_line(
         &mut self,
         line: &str,
         cmd_for: &mut HashMap<String, (String, String)>,
         side_for: &mut HashMap<String, SideFor>,
+        seen: &mut std::collections::HashSet<&'static str>,
     ) {
         let t = line.trim();
         // 自己写出的 header:认识它,不进 extra(否则每轮 save 多一行)
@@ -258,22 +307,43 @@ impl FleetConf {
         match key {
             "interval" => {
                 if let Ok(n) = plain.parse::<u64>() {
+                    if !seen.insert("interval") {
+                        self.bad_keys.push(line.to_string());
+                    }
                     self.interval = n.max(1);
                 } else {
+                    self.bad_keys.push(line.to_string());
                     self.extra.push(line.to_string());
                 }
             }
             "timeout" => {
                 if let Ok(n) = plain.parse::<u64>() {
+                    if !seen.insert("timeout") {
+                        self.bad_keys.push(line.to_string());
+                    }
                     self.timeout = n.max(1);
                 } else {
+                    self.bad_keys.push(line.to_string());
                     self.extra.push(line.to_string());
                 }
             }
             "master" => match plain.as_str() {
-                "on" | "true" => self.master = true,
-                "off" | "false" => self.master = false,
-                _ => self.extra.push(line.to_string()),
+                "on" | "true" => {
+                    if !seen.insert("master") {
+                        self.bad_keys.push(line.to_string());
+                    }
+                    self.master = true
+                }
+                "off" | "false" => {
+                    if !seen.insert("master") {
+                        self.bad_keys.push(line.to_string());
+                    }
+                    self.master = false
+                }
+                _ => {
+                    self.bad_keys.push(line.to_string());
+                    self.extra.push(line.to_string());
+                }
             },
             "node" => {
                 if plain.is_empty() {
@@ -293,6 +363,9 @@ impl FleetConf {
             k if k.starts_with("cmd ") => {
                 let target = k[4..].trim().to_string();
                 if !target.is_empty() && !value.is_empty() {
+                    if cmd_for.contains_key(&target) {
+                        self.bad_keys.push(line.to_string());
+                    }
                     cmd_for.insert(target, (value, line.to_string()));
                 } else {
                     self.extra.push(line.to_string());
@@ -302,24 +375,42 @@ impl FleetConf {
                 let target = k[10..].trim().to_string();
                 match (Transport::parse(&plain), target.is_empty()) {
                     (Some(tr), false) => {
-                        side_for.entry(target).or_default().transport = Some((tr, line.to_string()))
+                        let sd = side_for.entry(target).or_default();
+                        if sd.transport.is_some() {
+                            self.bad_keys.push(line.to_string());
+                        }
+                        sd.transport = Some((tr, line.to_string()));
                     }
-                    _ => self.extra.push(line.to_string()),
+                    _ => {
+                        self.bad_keys.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
                 }
             }
             k if k.starts_with("port ") => {
                 let target = k[5..].trim().to_string();
                 match (plain.parse::<u16>().ok(), target.is_empty()) {
                     (Some(p), false) if p > 0 => {
-                        side_for.entry(target).or_default().port = Some((p, line.to_string()))
+                        let sd = side_for.entry(target).or_default();
+                        if sd.port.is_some() {
+                            self.bad_keys.push(line.to_string());
+                        }
+                        sd.port = Some((p, line.to_string()));
                     }
-                    _ => self.extra.push(line.to_string()),
+                    _ => {
+                        self.bad_keys.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
                 }
             }
             k if k.starts_with("token ") => {
                 let target = k[6..].trim().to_string();
                 if !target.is_empty() && !value.is_empty() {
-                    side_for.entry(target).or_default().token = Some((value, line.to_string()));
+                    let sd = side_for.entry(target).or_default();
+                    if sd.token.is_some() {
+                        self.bad_keys.push(line.to_string());
+                    }
+                    sd.token = Some((value, line.to_string()));
                 } else {
                     self.extra.push(line.to_string());
                 }
@@ -353,21 +444,45 @@ impl FleetConf {
             out.push_str(&format!("node = {}\n", n.target));
         }
         for n in &self.nodes {
-            if let Some(c) = &n.cmd {
-                out.push_str(&format!("cmd {} = {}\n", n.target, c));
+            // 原文优先:留存的行原文重新解析出的值与当前状态一致就原样
+            // 回写(手写的行尾注释保得住,哪怕值恰好等于默认值——手写行
+            // 是用户亲手落的,不替他做主删);值被 CLI/合并改过就回落规范
+            // 形,规范形仍按"默认值省略"的既定规则走
+            match self.raw_side_line("cmd", n) {
+                Some(raw) => out.push_str(&format!("{raw}\n")),
+                None => {
+                    if let Some(c) = &n.cmd {
+                        out.push_str(&format!("cmd {} = {}\n", n.target, c));
+                    }
+                }
             }
-            if n.transport != Transport::Ssh {
-                out.push_str(&format!(
-                    "transport {} = {}\n",
-                    n.target,
-                    n.transport.label()
-                ));
+            match self.raw_side_line("transport", n) {
+                Some(raw) => out.push_str(&format!("{raw}\n")),
+                None => {
+                    if n.transport != Transport::Ssh {
+                        out.push_str(&format!(
+                            "transport {} = {}\n",
+                            n.target,
+                            n.transport.label()
+                        ));
+                    }
+                }
             }
-            if n.port != DEFAULT_PORT {
-                out.push_str(&format!("port {} = {}\n", n.target, n.port));
+            match self.raw_side_line("port", n) {
+                Some(raw) => out.push_str(&format!("{raw}\n")),
+                None => {
+                    if n.port != DEFAULT_PORT {
+                        out.push_str(&format!("port {} = {}\n", n.target, n.port));
+                    }
+                }
             }
-            if let Some(t) = &n.token {
-                out.push_str(&format!("token {} = {}\n", n.target, t));
+            match self.raw_side_line("token", n) {
+                Some(raw) => out.push_str(&format!("{raw}\n")),
+                None => {
+                    if let Some(t) = &n.token {
+                        out.push_str(&format!("token {} = {}\n", n.target, t));
+                    }
+                }
             }
         }
         // alert 行回写原文(不是 source() 的规范形):手写的行尾注释、
@@ -381,6 +496,21 @@ impl FleetConf {
             out.push('\n');
         }
         out
+    }
+
+    /// 留存的 side 行原文里,找与该节点当前值仍一致的那条(→ 原样回写,
+    /// 行尾注释保住;值变了 → None,回落规范形)
+    fn raw_side_line(&self, kind: &str, n: &NodeCfg) -> Option<&String> {
+        self.side_lines.iter().find(|l| match split_side_line(l) {
+            Some((k, tg, v, p)) if k == kind && tg == n.target => match kind {
+                "cmd" => n.cmd.as_deref() == Some(v.as_str()),
+                "token" => n.token.as_deref() == Some(v.as_str()),
+                "transport" => Transport::parse(&p) == Some(n.transport),
+                "port" => p.parse::<u16>().ok() == Some(n.port),
+                _ => false,
+            },
+            _ => false,
+        })
     }
 
     /// 原子保存;测试环境 no-op,不写宿主真实 fleet.conf(与主 config 同款纪律)
@@ -442,6 +572,28 @@ fn strip_inline_comment(v: &str) -> &str {
     }
 }
 
+/// 拆一行 side 行:`(cmd|transport|port|token) <target> = <value>`。
+/// 返回 (kind, target, 原样值, 剥注释值)——cmd/token 是自由文本用原样值,
+/// transport/port 用剥注释值;解析侧与 --save 的原文比对共用同一语法
+fn split_side_line(line: &str) -> Option<(&'static str, String, String, String)> {
+    let t = line.trim();
+    let (key, value) = t.split_once('=')?;
+    let key = key.trim();
+    let (kind, target) = match key {
+        k if k.starts_with("cmd ") => ("cmd", k[4..].trim()),
+        k if k.starts_with("transport ") => ("transport", k[10..].trim()),
+        k if k.starts_with("port ") => ("port", k[5..].trim()),
+        k if k.starts_with("token ") => ("token", k[6..].trim()),
+        _ => return None,
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let value = value.trim().to_string();
+    let plain = strip_inline_comment(&value).trim().to_string();
+    Some((kind, target.to_string(), value, plain))
+}
+
 /// 原子写;新文件显式 0600(节点表是内网拓扑),既有文件权限存续
 fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -460,6 +612,9 @@ fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<(
             .mode(0o600)
             .open(&tmp)?;
         f.write_all(content.as_bytes())?;
+        // rename 前落盘:断电/崩溃不许把空/半截文件换进正主(fleet.conf
+        // 暴露内网拓扑,坏了只能靠手重建)
+        f.sync_all()?;
         // 永远 0600:继承既有权限会把历史上 world-readable 的文件一直留宽。
         // chmod 失败要报错,不许带着宽权限文件 rename 出去
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
@@ -608,6 +763,50 @@ mod tests {
             c.extra.iter().any(|l| l.contains("ProxyCommand")),
             "原行保留在 extra,--save 不得静默丢弃"
         );
+    }
+
+    #[test]
+    fn inline_comments_on_side_lines_survive_save() {
+        let c = FleetConf::parse(
+            "node = air\ntransport air = http # tunnel\nport air = 8000 # serve\n",
+        );
+        let out = c.content();
+        assert!(out.contains("transport air = http # tunnel"), "{out}");
+        assert!(out.contains("port air = 8000 # serve"), "{out}");
+        // 回写往返:原文重新解析得到同一状态,且不产生任何警告
+        let again = FleetConf::parse(&out);
+        assert_eq!(again.nodes[0].transport, Transport::Http);
+        assert_eq!(again.nodes[0].port, 8000);
+        assert!(again.bad_keys.is_empty() && again.bad_nodes.is_empty());
+        // 值变了(transport 改回 ssh)→ 旧行不得残留误导
+        let mut c2 = FleetConf::parse("node = air\ntransport air = http # tunnel\n");
+        c2.nodes[0].transport = Transport::Ssh;
+        let out2 = c2.content();
+        assert!(
+            !out2.contains("transport"),
+            "transport 回退后不得再出现 transport 行: {out2}"
+        );
+    }
+
+    #[test]
+    fn duplicate_and_bad_known_keys_warn() {
+        let c = FleetConf::parse("interval = 3\ninterval = 9\ninterval = abc\ntimeout = xyz\n");
+        assert_eq!(c.interval, 9, "重复键按后者生效");
+        assert_eq!(c.timeout, 15, "坏值用默认");
+        assert_eq!(
+            c.bad_keys.len(),
+            3,
+            "一个重复 + 两个坏值都要警告: {:?}",
+            c.bad_keys
+        );
+        assert!(
+            c.extra.iter().any(|l| l.contains("interval = abc")),
+            "坏值原行保留在 extra,--save 不丢"
+        );
+        // side 行重复(token)同类:后者生效 + 警告
+        let c2 = FleetConf::parse("node = air\ntoken air = a\ntoken air = b\n");
+        assert_eq!(c2.bad_keys.len(), 1, "{:?}", c2.bad_keys);
+        assert_eq!(c2.nodes[0].token.as_deref(), Some("b"));
     }
 
     #[test]
