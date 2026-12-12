@@ -211,6 +211,16 @@ struct RuleState {
     /// 沿用上一段的 last_sent/refires 让退避继续管着(每 4 拍一个
     /// Fire+Clear 循环会把预算吃穿);够久 = 真新的一段,从零开始
     cleared_at: Option<u64>,
+    /// 当前激活段是不是"新的一段事"(激活时过了 settle 门):新段的
+    /// Fire/Clear 都进预算;抖动段的两侧都静默(状态照常推进,只是
+    /// 不再吃预算位)——否则悬在阈值上的规则每 8s 一个 Clear,20 条
+    /// 预算 3 分钟见底,别的规则被静默一小时
+    fresh: bool,
+    /// NewDevice 上次实际通告过的设备集(逗号连 id):settle 门按规则
+    /// 压抖动,但设备是按台算的事件——同一台来回出没要压,另一台新
+    /// 设备是不同的事件,不得被上一台的抖动窗口吞掉(基线见即入,
+    /// 吞了就永远没人知道)
+    last_devices: Option<String>,
 }
 
 /// 告警引擎:规则集 + 每状态键的状态
@@ -365,6 +375,8 @@ impl AlertEngine {
                     last_sent: None,
                     refires: 0,
                     cleared_at: None,
+                    fresh: false,
+                    last_devices: None,
                     last_message: String::new(),
                 });
                 match v {
@@ -391,17 +403,24 @@ impl AlertEngine {
                 };
                 if st.active_since.is_none() && st.hits >= hyst {
                     st.active_since = Some(now);
-                    // 距上次解除不足一个基础冷却 = 抖动:沿用上一段的
-                    // last_sent/refires,让退避继续管着——否则一个抖动
-                    // 规则每 4 拍白吃 Fire+Clear 两个预算位,还把别的
-                    // 规则的通知挤出小时窗口。够久 = 真新的一段事,从
-                    // 零开始(立即 Fire、基础冷却)
-                    if st
+                    // settle 判定:距上次解除不足一个基础冷却 = 抖动,
+                    // 沿用上一段的 last_sent/refires,让退避继续管着。
+                    // NewDevice 是按台算的事件:设备集与上次通告不同 =
+                    // 另一台新设备,不得被上一台的抖动窗口吞掉(基线见
+                    // 即入,吞了就永远没人知道)
+                    let settled = st
                         .cleared_at
-                        .is_none_or(|t| now.saturating_sub(t) >= self.cooldown_s)
-                    {
+                        .is_none_or(|t| now.saturating_sub(t) >= self.cooldown_s);
+                    let sig = fresh_ids.join(",");
+                    let device_changed = matches!(rule, AlertRule::NewDevice)
+                        && st.last_devices.as_deref() != Some(&sig);
+                    st.fresh = settled || device_changed;
+                    if st.fresh {
                         st.last_sent = None;
                         st.refires = 0;
+                        if matches!(rule, AlertRule::NewDevice) {
+                            st.last_devices = Some(sig);
+                        }
                     }
                 }
                 // 激活期间每个"成立拍"都刷新现状话术:详情弹窗/行内富化
@@ -410,16 +429,15 @@ impl AlertEngine {
                 if st.active_since.is_some() && holding {
                     st.last_message = tail;
                 }
-                // 迟滞解除。解除通知与 Fire/ReFire 共享同一小时预算
-                // (sent_win):预算耗尽就只回状态、不发通知——状态是
-                // 事实(TUI 照样显示已解除),通知才是要省的稀缺品。
-                // 不设冷却:解除是已冷却事件的收尾,再压一拍只会让
-                // "已恢复"迟到。refires 在这里不清零:抖动很快再激活
-                // 时要沿用退避,重置挪到了激活分支的 settle 判定
+                // 迟滞解除。解除通知与 Fire 一样受 settle 门:抖动段的
+                // 两侧都静默(它的 Fire 被压了,解除也吃掉一个预算位的话,
+                // 悬在阈值上的规则每 8s 一个 Clear,20 条预算 3 分钟见底,
+                // 别的规则被静默一小时);真正新段的解除照发。状态照常
+                // 复位,TUI 不受影响
                 if st.active_since.is_some() && st.misses >= hyst {
                     st.active_since = None;
                     st.cleared_at = Some(now);
-                    if (self.sent_win.len() as u32) < self.max_per_hour {
+                    if st.fresh && (self.sent_win.len() as u32) < self.max_per_hour {
                         self.sent_win.push_back(now);
                         events.push(AlertEvent::Clear(key.clone()));
                     }
@@ -797,6 +815,84 @@ mod tests {
         let _ = eng.evaluate(&hot_n, 100);
         let ev = eng.evaluate(&hot_n, 105);
         assert!(matches!(ev.first(), Some(AlertEvent::Fire(_, _))), "{ev:?}");
+    }
+
+    #[test]
+    fn flap_episodes_keep_their_clear_quiet() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeTx(100.0)], false);
+        let hot = sample(0.0, 500.0);
+        let cold = sample(10.0, 0.0);
+        let hot_n = [node_eval("a", Some(&hot), None, 0)];
+        let cold_n = [node_eval("a", Some(&cold), None, 0)];
+        // 第一段(settled):Fire + Clear 各占一个预算位
+        let _ = eng.evaluate(&hot_n, 0);
+        assert!(matches!(
+            eng.evaluate(&hot_n, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        let _ = eng.evaluate(&cold_n, 10);
+        assert!(matches!(
+            eng.evaluate(&cold_n, 15).first(),
+            Some(AlertEvent::Clear(_))
+        ));
+        // 抖动段:Fire 与 Clear 两侧都静默——预算位停在第一段的两条
+        let _ = eng.evaluate(&hot_n, 20);
+        let _ = eng.evaluate(&hot_n, 25); // 激活(flap),Fire 被压
+        let _ = eng.evaluate(&cold_n, 30);
+        assert!(
+            eng.evaluate(&cold_n, 35).is_empty(),
+            "抖动段的解除不得发通知"
+        );
+        assert_eq!(eng.sent_win.len(), 2, "预算位停在第一段的两条");
+        // 第二个抖动段同样静默
+        let _ = eng.evaluate(&hot_n, 40);
+        let _ = eng.evaluate(&hot_n, 45);
+        let _ = eng.evaluate(&cold_n, 50);
+        assert!(eng.evaluate(&cold_n, 55).is_empty(), "第二个抖动段同样静默");
+        assert_eq!(eng.sent_win.len(), 2);
+    }
+
+    #[test]
+    fn new_device_distinct_device_beats_the_flap_window() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NewDevice], false);
+        let ok = sample(0.0, 0.0);
+        let mk = |ip: &str, mac: Option<&str>| crate::snapshot::NeighborSnapshot {
+            ip: ip.into(),
+            mac: mac.map(str::to_string),
+            hostname: None,
+            iface: "en0".into(),
+            is_gateway: false,
+            is_self: false,
+            tracked: false,
+        };
+        let mut snap = model::fixture::snap("h", 0.0, 0.0);
+        for now in [0u64, 1, 2] {
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+            assert!(eng.evaluate(&nodes, now).is_empty(), "预热期静默");
+        }
+        // 设备 A 上线 → Fire;下线 → Clear
+        snap.lan.neighbours.push(mk("192.168.1.9", Some("aa:bb")));
+        let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+        assert!(matches!(
+            eng.evaluate(&nodes, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        let empty = model::fixture::snap("h", 0.0, 0.0);
+        let nodes = [node_eval("a", Some(&ok), Some(&empty), 0)];
+        assert!(matches!(
+            eng.evaluate(&nodes, 10).first(),
+            Some(AlertEvent::Clear(_))
+        ));
+        // 基础冷却内另一台新设备 B 上线:不同的事件,不得被上一台的
+        // 抖动窗口吞掉(基线见即入,吞了就永远没人知道)
+        snap.lan.neighbours.push(mk("192.168.1.11", None));
+        let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+        let ev = eng.evaluate(&nodes, 20);
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, AlertEvent::Fire(_, m) if m.contains("192.168.1.11"))),
+            "另一台新设备必须通告: {ev:?}"
+        );
     }
 
     #[test]
