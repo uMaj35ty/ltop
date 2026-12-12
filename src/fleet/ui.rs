@@ -179,7 +179,12 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
         match m.kind {
             MouseEventKind::ScrollUp => scroll_modal(ui, -1),
             MouseEventKind::ScrollDown => scroll_modal(ui, 1),
-            MouseEventKind::Down(MouseButton::Left) if !inside => close_modal(ui),
+            MouseEventKind::Down(MouseButton::Left) if !inside => {
+                // 关弹窗的这一下不进双击窗口:否则紧接着同位置的第二次
+                // 点击会被当成双击,把刚关掉的详情又打开(评审轮 4 实指)
+                ui.last_click = None;
+                close_modal(ui);
+            }
             _ => {}
         }
         return;
@@ -913,10 +918,15 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     let stack = stack_bands(view);
 
     // 节点状态条:每台一个 ▲ 在线 / ▼ 失败 / … 首轮未回,选中的加粗;
-    // 在线节点用它的堆叠身份色(= 图例),回落 Σ 时保持 hi()
+    // 在线节点用它的堆叠身份色(= 图例),回落 Σ 时保持 hi()。
+    // 超宽按整条丢弃(与 footer 丢整个键同一习惯,不把名字拦腰截断),
+    // 尾巴补 dim 的 +N 告诉用户还有几台没画出来
     let dimc = palette().dim;
+    let avail = chunks[0].width as usize;
     let mut strip: Vec<Span> = vec![Span::styled(" ", dim())];
-    for t in &view.order {
+    let mut used = 1usize;
+    let mut dropped = 0usize;
+    for (i, t) in view.order.iter().enumerate() {
         let band_col = stack
             .as_ref()
             .and_then(|(_, _, colors)| colors.get(t).copied());
@@ -929,10 +939,17 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
         if *t == ui.sel_target {
             st = st.add_modifier(Modifier::BOLD);
         }
-        strip.push(Span::styled(
-            format!("{mark}{}  ", crate::sanitize_text(t)),
-            st,
-        ));
+        let text = format!("{mark}{}  ", crate::sanitize_text(t));
+        let w = disp_w(&text);
+        if used + w > avail && strip.len() > 1 {
+            dropped = view.order.len() - i;
+            break;
+        }
+        used += w;
+        strip.push(Span::styled(text, st));
+    }
+    if dropped > 0 {
+        strip.push(Span::styled(format!("+{dropped}"), dim()));
     }
     f.render_widget(Paragraph::new(Line::from(strip)), chunks[0]);
 
@@ -1613,7 +1630,17 @@ fn draw_alerts(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: b
     } else {
         ui.sel_alert.clone()
     };
-    let sel_idx = sel_key.and_then(|k| sorted.iter().position(|a| a.key == k));
+    let mut sel_idx = sel_key.and_then(|k| sorted.iter().position(|a| a.key == k));
+    // 选中键失效(告警已解除,键不在列表里)≠"没选":无高亮、Enter 静默
+    // 无效的死键。持焦时重新锚到首行并回写,键照旧随列表存续
+    if focused && sel_idx.is_none() {
+        ui.sel_alert = sorted.first().map(|a| a.key.clone());
+        sel_idx = if ui.sel_alert.is_some() {
+            Some(0)
+        } else {
+            None
+        };
+    }
     // 滚动几何与鼠标命中(alert_at)同源:一行一告警的钳制
     let (n, off, vis) = alerts_geom(ui, view, inner);
     ui.scroll[BOX_ALERTS] = off;

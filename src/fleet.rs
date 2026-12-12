@@ -243,14 +243,14 @@ fn alert_notice(ev: alerts::AlertEvent, zh: bool) -> (String, String) {
             ("⚠ ltop fleet".to_string(), m)
         }
         alerts::AlertEvent::Clear(k) => {
-            // 只取到规则原文的话,解除通知就没说是哪台节点恢复了
-            let target = ui::split_key(&k).1;
+            // 节点和规则都报:一台挂着多条规则时,"已解除"才说得清是哪条
+            let (rule, target) = ui::split_key(&k);
             (
                 "✓ ltop fleet".to_string(),
                 crate::pick_s(
                     zh,
-                    &format!("resolved: {target}"),
-                    &format!("已解除:{target}"),
+                    &format!("resolved: {target} — {rule}"),
+                    &format!("已解除:{target}({rule})"),
                 ),
             )
         }
@@ -669,6 +669,20 @@ pub fn run(args: &[String]) -> Result<()> {
             )
         );
     }
+    for bad in &conf.bad_keys {
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                &format!(
+                    "ltop fleet: config line with a bad value or a duplicate key (default kept / later line wins; the line stays in the file): {bad}"
+                ),
+                &format!(
+                    "ltop fleet: 配置行值非法或键重复(沿用默认/以靠后的行为准;原行仍保留在文件里):{bad}"
+                )
+            )
+        );
+    }
     let interval = clamp_secs(opts.interval.unwrap_or(conf.interval));
     let timeout = clamp_secs(opts.timeout.unwrap_or(conf.timeout));
     let master = conf.master;
@@ -967,6 +981,21 @@ fn run_tui(
                 .modifiers
                 .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
             match k.code {
+                // 弹窗开着时 q 先关弹窗(主 TUI 同款习惯):一记 q 直接
+                // 退出整个 TUI,失去的却是正在看的详情;真要退还有 Ctrl-C
+                KeyCode::Char('q')
+                    if ui.help || ui.detail.is_some() || ui.alert_detail.is_some() =>
+                {
+                    if ui.help {
+                        ui.help = false;
+                    } else if ui.detail.is_some() {
+                        ui.detail = None;
+                        ui.detail_scroll = 0;
+                    } else {
+                        ui.alert_detail = None;
+                        ui.alert_detail_scroll = 0;
+                    }
+                }
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                 // 帮助弹窗:只收关闭键与上下滚动
@@ -1295,7 +1324,10 @@ mod tests {
             true,
         );
         assert_eq!(t, "✓ ltop fleet");
-        assert_eq!(b, "已解除:user@host", "解除通知要报节点");
+        assert_eq!(
+            b, "已解除:user@host(alert node-down)",
+            "解除通知要报节点和规则"
+        );
         let (t, b) = alert_notice(
             alerts::AlertEvent::ReFire("r@a".into(), "still".into()),
             false,
