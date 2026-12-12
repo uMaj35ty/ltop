@@ -240,11 +240,15 @@ fn apply_round(
 fn alert_notice(ev: alerts::AlertEvent, zh: bool) -> (String, String) {
     match ev {
         alerts::AlertEvent::Fire(_, m) | alerts::AlertEvent::ReFire(_, m) => {
-            ("⚠ ltop fleet".to_string(), m)
+            // 话术进通知与 stdout:proc 名/节点名来自 fleet.conf(用户手
+            // 写),出口统一过一道 sanitize(状态话术内部已sanitize 远端
+            // 字符串,这里是最后的闸门)
+            ("⚠ ltop fleet".to_string(), crate::sanitize_text(&m))
         }
         alerts::AlertEvent::Clear(k) => {
             // 节点和规则都报:一台挂着多条规则时,"已解除"才说得清是哪条
             let (rule, target) = ui::split_key(&k);
+            let (rule, target) = (crate::sanitize_text(&rule), crate::sanitize_text(&target));
             (
                 "✓ ltop fleet".to_string(),
                 crate::pick_s(
@@ -614,7 +618,23 @@ pub fn run(args: &[String]) -> Result<()> {
     // 节点表:CLI 覆盖配置;--save 把生效表写回 fleet.conf
     let mut conf = cfg::FleetConf::load();
     if let Some(hosts) = &opts.hosts {
-        conf.merge_hosts(hosts);
+        let dropped = conf.merge_hosts(hosts);
+        if dropped > 0 {
+            eprintln!(
+                "{}",
+                crate::pick_s(
+                    zh,
+                    &format!(
+                        "ltop fleet: node table is full ({}) — {dropped} --host entries not polled and not saved",
+                        cfg::MAX_NODES
+                    ),
+                    &format!(
+                        "ltop fleet: 节点表已满({})——{dropped} 个 --host 未参与轮询也未保存",
+                        cfg::MAX_NODES
+                    )
+                )
+            );
+        }
     }
     if conf.nodes.is_empty() {
         bail!(
@@ -681,6 +701,8 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     for bad in &conf.bad_alerts {
+        // 原行来自用户手写的 conf:进终端前过 sanitize(控制符不许落终端)
+        let bad = crate::sanitize_text(bad);
         eprintln!(
             "{}",
             crate::pick_s(
@@ -691,7 +713,9 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
     for bad in &conf.bad_nodes {
-        // 拒绝原因从行本身推:target 以 `-` 开头 vs 节点表已满(64 上限)
+        // 原行进终端前过 sanitize;拒绝原因从行本身推:target 以 `-` 开头
+        // / 节点表已满(64 上限)/ 重复节点(首见为准,这行是输家)
+        let bad = crate::sanitize_text(bad);
         let target = bad.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
         let msg = if cfg::NodeCfg::target_rejected(target) {
             crate::pick_s(
@@ -701,6 +725,16 @@ pub fn run(args: &[String]) -> Result<()> {
                 ),
                 &format!(
                     "ltop fleet: 已拒绝的节点行——target 不能以 '-' 开头(ssh 会把它当成自己的选项):{bad}"
+                ),
+            )
+        } else if conf.nodes.iter().any(|n| n.target == target) {
+            crate::pick_s(
+                zh,
+                &format!(
+                    "ltop fleet: duplicate node line — the first one wins, this line is dropped on the next save: {bad}"
+                ),
+                &format!(
+                    "ltop fleet: 重复的节点行——以首见为准,这行下次 --save 会被收敛掉:{bad}"
                 ),
             )
         } else {
@@ -719,6 +753,7 @@ pub fn run(args: &[String]) -> Result<()> {
         eprintln!("{msg}");
     }
     for bad in &conf.bad_keys {
+        let bad = crate::sanitize_text(bad);
         eprintln!(
             "{}",
             crate::pick_s(
@@ -865,13 +900,16 @@ fn render_alerts(state: &FleetShared, zh: bool) -> String {
     let label = crate::pick_s(zh, "active alerts", "活跃告警");
     out.push_str(&format!("{label}: {}\n", state.alerts.len()));
     for a in &state.alerts {
+        // rule/target 来自 fleet.conf(用户手写):进终端前过 sanitize
+        let (rule, target) = (
+            crate::sanitize_text(&a.rule),
+            crate::sanitize_text(&a.target),
+        );
         if a.message.is_empty() {
-            out.push_str(&format!("  ⚠ {} — {}\n", a.rule, a.target));
+            out.push_str(&format!("  ⚠ {rule} — {target}\n"));
         } else {
             out.push_str(&format!(
-                "  ⚠ {} — {} ({})\n",
-                a.rule,
-                a.target,
+                "  ⚠ {rule} — {target} ({})\n",
                 crate::sanitize_text(&a.message)
             ));
         }
@@ -1163,12 +1201,14 @@ fn render(state: &FleetShared, zh: bool) -> String {
         "top talker"
     ));
     for target in &state.order {
+        // target 来自 fleet.conf(用户手写):进终端前过 sanitize
+        let shown = crate::sanitize_text(target);
         let Some(r) = state.samples.get(target) else {
-            out.push_str(&format!("{} …\n", pad_w(target, 24)));
+            out.push_str(&format!("{} …\n", pad_w(&shown, 24)));
             continue;
         };
         match &r.error {
-            Some(e) => out.push_str(&format!("{} ⚠ {}\n", pad_w(&r.target, 24), e.text())),
+            Some(e) => out.push_str(&format!("{} ⚠ {}\n", pad_w(&shown, 24), e.text())),
             None => {
                 let (tn, tv) = r
                     .top

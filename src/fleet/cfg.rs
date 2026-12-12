@@ -311,13 +311,26 @@ impl FleetConf {
         let value = value.trim();
         let plain = strip_inline_comment(value).trim().to_string();
         let value = value.to_string();
+        // 标量已知键的重复处理统一收口:输家(被顶掉的前一行)进警告,
+        // 赢家(当前行)的原文占住 kept_lines 的位——留下的是最后一次
+        // 手写,警告报的正是被删的那行,两边说得一致
+        macro_rules! scalar_seen {
+            ($key:expr) => {{
+                match seen.insert($key, line.to_string()) {
+                    Some(prev) => {
+                        if let Some(pos) = self.kept_lines.iter().position(|l| l == &prev) {
+                            self.kept_lines[pos] = line.to_string();
+                        }
+                        self.bad_keys.push(prev);
+                    }
+                    None => self.kept_lines.push(line.to_string()),
+                }
+            }};
+        }
         match key {
             "interval" => {
                 if let Ok(n) = plain.parse::<u64>() {
-                    match seen.insert("interval", line.to_string()) {
-                        Some(prev) => self.bad_keys.push(prev),
-                        None => self.kept_lines.push(line.to_string()),
-                    }
+                    scalar_seen!("interval");
                     self.interval = n.max(1);
                 } else {
                     self.bad_keys.push(line.to_string());
@@ -326,10 +339,7 @@ impl FleetConf {
             }
             "timeout" => {
                 if let Ok(n) = plain.parse::<u64>() {
-                    match seen.insert("timeout", line.to_string()) {
-                        Some(prev) => self.bad_keys.push(prev),
-                        None => self.kept_lines.push(line.to_string()),
-                    }
+                    scalar_seen!("timeout");
                     self.timeout = n.max(1);
                 } else {
                     self.bad_keys.push(line.to_string());
@@ -338,17 +348,11 @@ impl FleetConf {
             }
             "master" => match plain.as_str() {
                 "on" | "true" => {
-                    match seen.insert("master", line.to_string()) {
-                        Some(prev) => self.bad_keys.push(prev),
-                        None => self.kept_lines.push(line.to_string()),
-                    }
+                    scalar_seen!("master");
                     self.master = true
                 }
                 "off" | "false" => {
-                    match seen.insert("master", line.to_string()) {
-                        Some(prev) => self.bad_keys.push(prev),
-                        None => self.kept_lines.push(line.to_string()),
-                    }
+                    scalar_seen!("master");
                     self.master = false
                 }
                 _ => {
@@ -366,7 +370,10 @@ impl FleetConf {
                     self.bad_nodes.push(line.to_string());
                     self.extra.push(line.to_string());
                 } else if self.nodes.iter().any(|n| n.target == plain) {
-                    // 重复节点按首见为准(dedupe,不重复轮询)
+                    // 重复节点按首见为准(dedupe,不重复轮询):第二行是
+                    // 被丢弃的输家,警告留档——它可能带着行尾注释,下次
+                    // --save 会被收敛掉
+                    self.bad_nodes.push(line.to_string());
                 } else if self.nodes.len() < MAX_NODES {
                     self.nodes.push(NodeCfg::ssh(&plain));
                     self.kept_lines.push(line.to_string());
@@ -582,8 +589,10 @@ impl FleetConf {
     /// 与 CLI --host 合并:CLI 条目追加在后、按 target 去重、CLI 的 cmd 优先。
     /// transport/port 只认 CLI **显式**给的值(transport_set/port_set):
     /// Ssh 与 7777 既是默认又是合法选项,把默认当显式会让
-    /// `--transport ssh --save` 永远改不回 ssh
-    pub fn merge_hosts(&mut self, hosts: &[NodeCfg]) {
+    /// `--transport ssh --save` 永远改不回 ssh。返回因 64 台硬顶没进表
+    /// 的 CLI 主机数(调用方警告,不许静默丢)
+    pub fn merge_hosts(&mut self, hosts: &[NodeCfg]) -> usize {
+        let mut dropped = 0usize;
         for h in hosts {
             match self.nodes.iter_mut().find(|n| n.target == h.target) {
                 Some(n) => {
@@ -603,10 +612,13 @@ impl FleetConf {
                 None => {
                     if self.nodes.len() < MAX_NODES {
                         self.nodes.push(h.clone());
+                    } else {
+                        dropped += 1;
                     }
                 }
             }
         }
+        dropped
     }
 }
 
