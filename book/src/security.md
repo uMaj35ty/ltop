@@ -60,7 +60,8 @@ output, and the eBPF snapshot reader caps file size.
 cannot happen at all. ltop never stores, asks for, or forwards passwords or
 passphrases — the one-time key installation (`ltop fleet setup <target>`)
 hands the terminal to `ssh-copy-id`, and any password prompt belongs to
-ssh, not ltop. There is no `password =` field in `fleet.conf`.
+ssh, not ltop. There is no `password =` field in `fleet.conf` and none
+will be added.
 
 - **No credential library**: fleet shells out to the system `ssh`; host-key
   verification is never relaxed (no `StrictHostKeyChecking=no` escape hatch;

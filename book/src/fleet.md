@@ -219,7 +219,12 @@ Anti-spam is built in: a rule must hold for **2 consecutive rounds**
 (hysteresis) before firing, sends a *resolved* notification when it
 clears, and a rolling window caps everything at 20 notifications per
 hour — fires, refires and resolved notices share that budget, and a
-flapping rule cannot exceed it from the resolve side either. `node-down`
+flapping rule cannot exceed it from the resolve side either. Crossing
+again within one base cooldown of a resolve counts as the same flap: it
+reuses the running backoff instead of firing immediately, so a hovering
+rule cannot starve the other rules' notifications; only a resolve that
+has settled for a full base cooldown starts a fresh episode.
+`node-down`
 is exempt from the hysteresis (an unreachable node cannot flap): it
 fires after 3 consecutive failed rounds and clears one round after
 recovery. While an alert stays active its re-notify cooldown **doubles
@@ -239,7 +244,10 @@ notifications never carry raw remote stderr.
 |---|---|
 | `--host <TARGET>` | node to poll, repeatable; overrides `fleet.conf` for this run |
 | `--cmd <COMMAND>` | remote command for the most recent `--host` (default `ltop --json`) |
-| `--save` | persist the effective node list to `fleet.conf` |
+| `--transport <T>` | `ssh` (default) or `http` for the most recent `--host`; `http` pulls the node's `ltop serve` through an `ssh -W` tunnel |
+| `--port <N>` | serve port for the most recent http host (default 7777) |
+| `--token <HEX>` | serve Bearer token for the most recent http host (required for http; node side: `~/.local/state/ltop/serve-token`) |
+| `--save` | persist the effective node list to `fleet.conf`; explicit `--transport`/`--port` values override the config, unset ones keep it |
 | `--once` | one round, non-interactive, exit |
 | `--interval <S>` | seconds between rounds (default 5, min 1) |
 | `--timeout <S>` | per-node pull timeout (default 15) |

@@ -96,21 +96,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **A flapping rule can no longer starve the other rules' notifications**:
+  every re-activation used to reset the refire backoff, so a rule hovering
+  at its threshold spent two budget slots (immediate Fire + unconditional
+  Clear) per ~4-beat flap cycle and saturated the shared hourly window.
+  Re-crossing within one base cooldown of a resolve is now treated as the
+  same flap: it reuses the running backoff (no immediate notification, no
+  budget spent); only a resolve that has settled for a full base cooldown
+  starts a fresh episode with an immediate Fire.
+- **Duplicate-key warnings now name the loser**: the superseded line (the
+  one that will be dropped by the next save) is warned, not the winner
+  that just took effect.
+- **Node lines beyond the 64-node cap are no longer silently deleted by
+  `--save`**: they warn ("node table is full") and stay in the file, and
+  a 65th `--host` on the CLI is rejected outright.
+- **Inline comments survive `--save` on `node =` and the scalar keys**
+  (`interval`/`timeout`/`master`) too — the raw line is re-emitted while
+  its value matches, same as the per-node side lines.
+- **`--save` no longer writes a token-less http node**: the http-requires-
+  token check now runs before the file write, so an exploratory
+  `--transport http --save` without `--token` fails loudly instead of
+  poisoning fleet.conf for every later run.
 - **Resolved notifications now name the rule**, not just the node —
   with several rules on one node, `已解除:node(alert node tx > 1G)` says
   which one recovered.
 - **The fleet TUI `q` closes an open popup first** instead of quitting
   the whole view (the main TUI's habit); quit is still `q` on the empty
-  state and `Ctrl-C`. A click that closes a popup no longer counts as
-  the first half of a double-click, so the immediate second click on the
-  same row cannot reopen the popup it just closed.
+  state and `Ctrl-C`. Every popup close (outside click, `q`, `esc`,
+  `enter`) goes through the same path: scroll positions reset and the
+  double-click window clears, so the click right after a keyboard close
+  cannot reopen the popup.
 - **A resolved alert no longer leaves a dead selection** in ³alerts:
   with the box focused and the selected key gone from the list (alert
   recovered), the view re-anchors to the first row instead of showing no
   highlight and silently ignoring Enter.
 - **The ¹fleet status strip (the stack legend) degrades whole entries**:
   nodes that do not fit are dropped entirely with a dim `+N` marker
-  instead of clipping the next name mid-word.
+  instead of clipping the next name mid-word (the one exception: a
+  single name wider than the whole strip still clips; the strip reserves
+  width for the marker by dropping entries from the tail, and skips the
+  marker entirely when nothing fits).
 - **fleet.conf survives the machine losing power**: the atomic write
   fsyncs the temp file before the rename, so a crash can no longer
   rename an empty or half-written file into place.
@@ -123,7 +148,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   silently: a non-numeric `interval`, an unknown `master` value, an
   unparseable `transport`/`port`, a duplicate known key (the later line
   wins), and an unreadable fleet.conf (defaults used) all print one
-  stderr line each; the original line stays in the file.
+  stderr line each. A bad-value line stays in the file verbatim; a
+  duplicate line is converged away by the next `--save`.
 - **Rate thresholds must be positive**: `alert node rx > -5M` (or `> 0`)
   — an always-firing rule — is rejected and lands in the warned
   "unrecognized alert line" bucket instead of silently firing forever.
