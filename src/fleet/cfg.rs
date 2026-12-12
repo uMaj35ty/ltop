@@ -126,13 +126,17 @@ pub struct FleetConf {
     /// 被拒绝的节点行(target 以 `-` 开头,会被 ssh 当成自己的选项;
     /// 启动时警告一次,原行进 extra 原样保留)
     pub bad_nodes: Vec<String>,
-    /// 值非法或重复的已知键行(启动时警告一次,原行进 extra 原样保留;
-    /// 值非法用默认,重复按后者生效——警告是让用户知道文件里有行没生效)
+    /// 值非法或重复的已知键行(启动时警告一次;值非法的原行进 extra 原样
+    /// 保留,重复行只警告——下次 --save 由规范形收敛掉)
     pub bad_keys: Vec<String>,
     /// 已归属节点的 cmd/transport/port/token 行原文:--save 时值未变就
     /// 原样回写(行尾注释保得住),值变了回落规范形。孤儿行不在这里,
     /// 在 extra 原样保留
     pub side_lines: Vec<String>,
+    /// 首次生效的标量行(interval/timeout/master)与 node 行原文:同样
+    /// 值未变即原样回写,行尾注释保得住(重复行的输家不在这里,在
+    /// bad_keys 警告后由下次 --save 收敛)
+    pub kept_lines: Vec<String>,
     /// 未认识的行(含注释),保存时原样回写
     pub extra: Vec<String>,
 }
@@ -150,6 +154,7 @@ impl Default for FleetConf {
             bad_nodes: Vec::new(),
             bad_keys: Vec::new(),
             side_lines: Vec::new(),
+            kept_lines: Vec::new(),
             extra: Vec::new(),
         }
     }
@@ -195,8 +200,10 @@ impl FleetConf {
         let mut cmd_for: HashMap<String, (String, String)> = HashMap::new();
         // transport/port/token 同款暂存(cmd 之外的节点侧属性)
         let mut side_for: HashMap<String, SideFor> = HashMap::new();
-        // 已见过的标量已知键:重复行警告用(值仍按后者生效)
-        let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+        // 已见过的标量已知键 → 其当前生效行的原文:重复行警告报"被顶掉
+        // 的前一行"(它才是未生效的那个),当前行生效、原文进 kept_lines
+        let mut seen: std::collections::HashMap<&'static str, String> =
+            std::collections::HashMap::new();
         for line in text.lines() {
             conf.apply_line(line, &mut cmd_for, &mut side_for, &mut seen);
         }
@@ -265,7 +272,7 @@ impl FleetConf {
         line: &str,
         cmd_for: &mut HashMap<String, (String, String)>,
         side_for: &mut HashMap<String, SideFor>,
-        seen: &mut std::collections::HashSet<&'static str>,
+        seen: &mut std::collections::HashMap<&'static str, String>,
     ) {
         let t = line.trim();
         // 自己写出的 header:认识它,不进 extra(否则每轮 save 多一行)
@@ -307,8 +314,9 @@ impl FleetConf {
         match key {
             "interval" => {
                 if let Ok(n) = plain.parse::<u64>() {
-                    if !seen.insert("interval") {
-                        self.bad_keys.push(line.to_string());
+                    match seen.insert("interval", line.to_string()) {
+                        Some(prev) => self.bad_keys.push(prev),
+                        None => self.kept_lines.push(line.to_string()),
                     }
                     self.interval = n.max(1);
                 } else {
@@ -318,8 +326,9 @@ impl FleetConf {
             }
             "timeout" => {
                 if let Ok(n) = plain.parse::<u64>() {
-                    if !seen.insert("timeout") {
-                        self.bad_keys.push(line.to_string());
+                    match seen.insert("timeout", line.to_string()) {
+                        Some(prev) => self.bad_keys.push(prev),
+                        None => self.kept_lines.push(line.to_string()),
                     }
                     self.timeout = n.max(1);
                 } else {
@@ -329,14 +338,16 @@ impl FleetConf {
             }
             "master" => match plain.as_str() {
                 "on" | "true" => {
-                    if !seen.insert("master") {
-                        self.bad_keys.push(line.to_string());
+                    match seen.insert("master", line.to_string()) {
+                        Some(prev) => self.bad_keys.push(prev),
+                        None => self.kept_lines.push(line.to_string()),
                     }
                     self.master = true
                 }
                 "off" | "false" => {
-                    if !seen.insert("master") {
-                        self.bad_keys.push(line.to_string());
+                    match seen.insert("master", line.to_string()) {
+                        Some(prev) => self.bad_keys.push(prev),
+                        None => self.kept_lines.push(line.to_string()),
                     }
                     self.master = false
                 }
@@ -358,15 +369,21 @@ impl FleetConf {
                     // 重复节点按首见为准(dedupe,不重复轮询)
                 } else if self.nodes.len() < MAX_NODES {
                     self.nodes.push(NodeCfg::ssh(&plain));
+                    self.kept_lines.push(line.to_string());
+                } else {
+                    // 64 台硬顶:入不了表的行既不轮询也不静默消失——
+                    // 警告 + 原行保留,--save 不替用户删手写行
+                    self.bad_nodes.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
             }
             k if k.starts_with("cmd ") => {
                 let target = k[4..].trim().to_string();
                 if !target.is_empty() && !value.is_empty() {
-                    if cmd_for.contains_key(&target) {
-                        self.bad_keys.push(line.to_string());
+                    // 重复行:被顶掉的前一行是"未生效"的那个,警告报它
+                    if let Some((_, old)) = cmd_for.insert(target, (value, line.to_string())) {
+                        self.bad_keys.push(old);
                     }
-                    cmd_for.insert(target, (value, line.to_string()));
                 } else {
                     self.extra.push(line.to_string());
                 }
@@ -376,10 +393,9 @@ impl FleetConf {
                 match (Transport::parse(&plain), target.is_empty()) {
                     (Some(tr), false) => {
                         let sd = side_for.entry(target).or_default();
-                        if sd.transport.is_some() {
-                            self.bad_keys.push(line.to_string());
+                        if let Some((_, old)) = sd.transport.replace((tr, line.to_string())) {
+                            self.bad_keys.push(old);
                         }
-                        sd.transport = Some((tr, line.to_string()));
                     }
                     _ => {
                         self.bad_keys.push(line.to_string());
@@ -392,10 +408,9 @@ impl FleetConf {
                 match (plain.parse::<u16>().ok(), target.is_empty()) {
                     (Some(p), false) if p > 0 => {
                         let sd = side_for.entry(target).or_default();
-                        if sd.port.is_some() {
-                            self.bad_keys.push(line.to_string());
+                        if let Some((_, old)) = sd.port.replace((p, line.to_string())) {
+                            self.bad_keys.push(old);
                         }
-                        sd.port = Some((p, line.to_string()));
                     }
                     _ => {
                         self.bad_keys.push(line.to_string());
@@ -407,10 +422,9 @@ impl FleetConf {
                 let target = k[6..].trim().to_string();
                 if !target.is_empty() && !value.is_empty() {
                     let sd = side_for.entry(target).or_default();
-                    if sd.token.is_some() {
-                        self.bad_keys.push(line.to_string());
+                    if let Some((_, old)) = sd.token.replace((value, line.to_string())) {
+                        self.bad_keys.push(old);
                     }
-                    sd.token = Some((value, line.to_string()));
                 } else {
                     self.extra.push(line.to_string());
                 }
@@ -434,14 +448,28 @@ impl FleetConf {
         let mut out = String::new();
         out.push_str(HEADER_LINE);
         out.push('\n');
-        out.push_str(&format!("interval = {}\n", self.interval));
-        out.push_str(&format!("timeout = {}\n", self.timeout));
-        out.push_str(&format!(
-            "master = {}\n",
-            if self.master { "on" } else { "off" }
-        ));
+        // 标量与 node 行:原文优先(行尾注释保得住),值对不上回落规范形
+        for (key, cur) in [
+            ("interval", self.interval.to_string()),
+            ("timeout", self.timeout.to_string()),
+        ] {
+            match self.raw_scalar_line(key, &cur) {
+                Some(raw) => out.push_str(&format!("{raw}\n")),
+                None => out.push_str(&format!("{key} = {cur}\n")),
+            }
+        }
+        match self.raw_scalar_line("master", if self.master { "on" } else { "off" }) {
+            Some(raw) => out.push_str(&format!("{raw}\n")),
+            None => out.push_str(&format!(
+                "master = {}\n",
+                if self.master { "on" } else { "off" }
+            )),
+        }
         for n in &self.nodes {
-            out.push_str(&format!("node = {}\n", n.target));
+            match self.raw_node_line(&n.target) {
+                Some(raw) => out.push_str(&format!("{raw}\n")),
+                None => out.push_str(&format!("node = {}\n", n.target)),
+            }
         }
         for n in &self.nodes {
             // 原文优先:留存的行原文重新解析出的值与当前状态一致就原样
@@ -510,6 +538,24 @@ impl FleetConf {
                 _ => false,
             },
             _ => false,
+        })
+    }
+
+    /// kept_lines 里找与当前标量值仍一致的原文(interval/timeout/master)
+    fn raw_scalar_line(&self, key: &str, current: &str) -> Option<&String> {
+        self.kept_lines.iter().find(|l| {
+            l.trim_start().starts_with(key)
+                && l.split_once('=')
+                    .is_some_and(|(_, v)| strip_inline_comment(v.trim()).trim() == current)
+        })
+    }
+
+    /// kept_lines 里找 target 仍一致的 node 行原文
+    fn raw_node_line(&self, target: &str) -> Option<&String> {
+        self.kept_lines.iter().find(|l| {
+            l.trim_start().starts_with("node ")
+                && l.split_once('=')
+                    .is_some_and(|(_, v)| strip_inline_comment(v.trim()).trim() == target)
         })
     }
 
@@ -799,14 +845,67 @@ mod tests {
             "一个重复 + 两个坏值都要警告: {:?}",
             c.bad_keys
         );
+        // 重复警告报"被顶掉的输家"(interval = 3),不是生效的赢家
+        assert!(
+            c.bad_keys.iter().any(|l| l.contains("interval = 3")),
+            "输家进警告: {:?}",
+            c.bad_keys
+        );
+        assert!(
+            !c.bad_keys.iter().any(|l| l.contains("interval = 9")),
+            "赢家不进警告: {:?}",
+            c.bad_keys
+        );
         assert!(
             c.extra.iter().any(|l| l.contains("interval = abc")),
             "坏值原行保留在 extra,--save 不丢"
         );
-        // side 行重复(token)同类:后者生效 + 警告
-        let c2 = FleetConf::parse("node = air\ntoken air = a\ntoken air = b\n");
+        // side 行重复(token)同类:后者生效 + 警告报输家
+        let c2 = FleetConf::parse("node = air\ntoken air = a # first\ntoken air = b\n");
         assert_eq!(c2.bad_keys.len(), 1, "{:?}", c2.bad_keys);
+        assert!(
+            c2.bad_keys[0].contains("a # first"),
+            "输家(带注释的旧行)进警告: {:?}",
+            c2.bad_keys
+        );
         assert_eq!(c2.nodes[0].token.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn scalar_and_node_inline_comments_survive_save() {
+        let c = FleetConf::parse(
+            "interval = 3 # fast\ntimeout = 20\ntimeout = 20\nmaster = on # default\nnode = air # my laptop\n",
+        );
+        let out = c.content();
+        assert!(out.contains("interval = 3 # fast"), "{out}");
+        assert!(out.contains("master = on # default"), "{out}");
+        assert!(out.contains("node = air # my laptop"), "{out}");
+        // timeout 写了两次但值相同:第二次是重复行(警告),输家的原文不得
+        // 出现;生效值 20 的原文(第一次)也不在——它被顶掉了,规范形顶上
+        assert!(out.contains("timeout = 20\n"), "{out}");
+        // 回写往返稳定
+        let again = FleetConf::parse(&out);
+        assert_eq!(again.interval, 3);
+        assert_eq!(again.nodes[0].target, "air");
+    }
+
+    #[test]
+    fn over_cap_node_lines_are_rejected_but_preserved() {
+        let mut text = String::new();
+        for i in 0..MAX_NODES + 2 {
+            text.push_str(&format!("node = h{i}\n"));
+        }
+        let c = FleetConf::parse(&text);
+        assert_eq!(c.nodes.len(), MAX_NODES, "只收前 64 台");
+        assert_eq!(c.bad_nodes.len(), 2, "超出的行警告");
+        assert!(
+            c.extra
+                .iter()
+                .filter(|l| l.starts_with("node = h6"))
+                .count()
+                >= 2,
+            "超容量的原行保留在 extra,--save 不替用户删"
+        );
     }
 
     #[test]

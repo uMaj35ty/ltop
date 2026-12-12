@@ -334,6 +334,10 @@ OPTIONS:
     --port <N>        serve port for the most recent http host (default 7777)
     --token <HEX>     serve Bearer token for the most recent http host
                       (required; node side: ~/.local/state/ltop/serve-token)
+                      like --cmd, --transport/--port/--token given before
+                      any --host arm the default for later hosts; explicit
+                      --transport/--port values override fleet.conf on
+                      --save, unset ones keep it
     --save            persist the effective node list to fleet.conf
     --once            one round and exit, non-interactive (default: TUI
                       when on a terminal, else the same table-per-round
@@ -417,6 +421,16 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                             zh,
                             "--host target may not start with '-' (ssh would parse it as an option)",
                             "--host 的 target 不能以 '-' 开头(ssh 会把它当成自己的选项)"
+                        )
+                    );
+                }
+                if hosts.len() >= cfg::MAX_NODES {
+                    bail!(
+                        "{}",
+                        crate::pick_s(
+                            zh,
+                            &format!("--host: node table is capped at {} nodes", cfg::MAX_NODES),
+                            &format!("--host: 节点表上限 {} 台", cfg::MAX_NODES)
                         )
                     );
                 }
@@ -612,6 +626,27 @@ pub fn run(args: &[String]) -> Result<()> {
             )
         );
     }
+    // token 校验必须在 --save 之前:一次试探性的 `--transport http --save`
+    // (忘了 --token)不能把没 token 的 http 节点写进 fleet.conf——写进去
+    // 之后每一轮都起不来,只能手工修文件
+    for n in &conf.nodes {
+        if n.transport == cfg::Transport::Http && n.token.is_none() {
+            bail!(
+                "{}",
+                crate::pick_s(
+                    zh,
+                    &format!(
+                        "ltop fleet: node {} uses transport http but has no token — put `token {} = <hex>` in fleet.conf (the token is in the node's ~/.local/state/ltop/serve-token)",
+                        n.target, n.target
+                    ),
+                    &format!(
+                        "ltop fleet: 节点 {} 用了 http 传输但没有 token——在 fleet.conf 写 `token {} = <hex>`(token 在节点 ~/.local/state/ltop/serve-token)",
+                        n.target, n.target
+                    ),
+                )
+            );
+        }
+    }
     if opts.save {
         conf.save().map_err(|e| {
             anyhow::anyhow!(
@@ -656,8 +691,9 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
     for bad in &conf.bad_nodes {
-        eprintln!(
-            "{}",
+        // 拒绝原因从行本身推:target 以 `-` 开头 vs 节点表已满(64 上限)
+        let target = bad.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
+        let msg = if cfg::NodeCfg::target_rejected(target) {
             crate::pick_s(
                 zh,
                 &format!(
@@ -665,9 +701,22 @@ pub fn run(args: &[String]) -> Result<()> {
                 ),
                 &format!(
                     "ltop fleet: 已拒绝的节点行——target 不能以 '-' 开头(ssh 会把它当成自己的选项):{bad}"
-                )
+                ),
             )
-        );
+        } else {
+            crate::pick_s(
+                zh,
+                &format!(
+                    "ltop fleet: node table is full ({} nodes) — this line is not polled but stays in the file: {bad}",
+                    cfg::MAX_NODES
+                ),
+                &format!(
+                    "ltop fleet: 节点表已满({} 台)——这行不参与轮询,原行仍保留在文件里:{bad}",
+                    cfg::MAX_NODES
+                ),
+            )
+        };
+        eprintln!("{msg}");
     }
     for bad in &conf.bad_keys {
         eprintln!(
@@ -675,10 +724,10 @@ pub fn run(args: &[String]) -> Result<()> {
             crate::pick_s(
                 zh,
                 &format!(
-                    "ltop fleet: config line with a bad value or a duplicate key (default kept / later line wins; the line stays in the file): {bad}"
+                    "ltop fleet: config line not in effect — a bad value keeps the default, a duplicate key keeps the later line: {bad}"
                 ),
                 &format!(
-                    "ltop fleet: 配置行值非法或键重复(沿用默认/以靠后的行为准;原行仍保留在文件里):{bad}"
+                    "ltop fleet: 配置行未生效——值非法沿用默认,键重复以靠后的行为准:{bad}"
                 )
             )
         );
@@ -686,25 +735,6 @@ pub fn run(args: &[String]) -> Result<()> {
     let interval = clamp_secs(opts.interval.unwrap_or(conf.interval));
     let timeout = clamp_secs(opts.timeout.unwrap_or(conf.timeout));
     let master = conf.master;
-    // http 节点必须带 token(serve 的 Bearer 门禁没有免认证形态)
-    for n in &conf.nodes {
-        if n.transport == cfg::Transport::Http && n.token.is_none() {
-            bail!(
-                "{}",
-                crate::pick_s(
-                    zh,
-                    &format!(
-                        "ltop fleet: node {} uses transport http but has no token — put `token {} = <hex>` in fleet.conf (the token is in the node's ~/.local/state/ltop/serve-token)",
-                        n.target, n.target
-                    ),
-                    &format!(
-                        "ltop fleet: 节点 {} 用了 http 传输但没有 token——在 fleet.conf 写 `token {} = <hex>`(token 在节点 ~/.local/state/ltop/serve-token)",
-                        n.target, n.target
-                    ),
-                )
-            );
-        }
-    }
     let nodes: Vec<cfg::NodeCfg> = conf.nodes.clone();
 
     // --once 永远走非交互(脚本/CI 语义);tty 上默认 TUI,否则逐轮打印
@@ -982,26 +1012,20 @@ fn run_tui(
                 .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
             match k.code {
                 // 弹窗开着时 q 先关弹窗(主 TUI 同款习惯):一记 q 直接
-                // 退出整个 TUI,失去的却是正在看的详情;真要退还有 Ctrl-C
+                // 退出整个 TUI,失去的却是正在看的详情;真要退还有 Ctrl-C。
+                // 关闭走 close_modal:滚动位归零、双击余温清掉,与鼠标
+                // 关闭同一条收敛路径
                 KeyCode::Char('q')
                     if ui.help || ui.detail.is_some() || ui.alert_detail.is_some() =>
                 {
-                    if ui.help {
-                        ui.help = false;
-                    } else if ui.detail.is_some() {
-                        ui.detail = None;
-                        ui.detail_scroll = 0;
-                    } else {
-                        ui.alert_detail = None;
-                        ui.alert_detail_scroll = 0;
-                    }
+                    ui::close_modal(&mut ui);
                 }
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                 // 帮助弹窗:只收关闭键与上下滚动
                 _ if ui.help => match k.code {
                     KeyCode::Char('h') | KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => {
-                        ui.help = false
+                        ui::close_modal(&mut ui)
                     }
                     KeyCode::Up => ui.help_scroll = ui.help_scroll.saturating_sub(1),
                     KeyCode::Down => ui.help_scroll = ui.help_scroll.saturating_add(1),
@@ -1009,30 +1033,23 @@ fn run_tui(
                 },
                 // 详情弹窗:esc / enter 关,↑↓ 滚动;其余按键不透传到背后的表
                 _ if ui.detail.is_some() => match k.code {
-                    KeyCode::Esc | KeyCode::Enter => {
-                        ui.detail = None;
-                        ui.detail_scroll = 0;
-                    }
+                    KeyCode::Esc | KeyCode::Enter => ui::close_modal(&mut ui),
                     KeyCode::Up => ui.detail_scroll = ui.detail_scroll.saturating_sub(1),
                     KeyCode::Down => ui.detail_scroll = ui.detail_scroll.saturating_add(1),
                     _ => {}
                 },
                 // 告警详情弹窗:esc 关,enter 跳该节点详情,↑↓ 滚
                 _ if ui.alert_detail.is_some() => match k.code {
-                    KeyCode::Esc => {
-                        ui.alert_detail = None;
-                        ui.alert_detail_scroll = 0;
-                    }
+                    KeyCode::Esc => ui::close_modal(&mut ui),
                     KeyCode::Enter => {
                         if let Some(a) = view
                             .alerts
                             .iter()
                             .find(|a| ui.alert_detail.as_deref() == Some(a.key.as_str()))
                         {
-                            ui.alert_detail = None;
+                            ui::close_modal(&mut ui);
                             ui.sel_target = a.target.clone();
                             ui.detail = Some(a.target.clone());
-                            ui.detail_scroll = 0;
                         }
                     }
                     KeyCode::Up => {
@@ -1251,6 +1268,17 @@ mod tests {
                 "{bad:?} 必须被拒"
             );
         }
+    }
+
+    #[test]
+    fn host_table_cap_is_enforced() {
+        let cap = crate::fleet::cfg::MAX_NODES;
+        let mut args = vec![];
+        for i in 0..cap + 1 {
+            args.push("--host".into());
+            args.push(format!("h{i}"));
+        }
+        assert!(parse_args(&args).is_err(), "第 {} 台必须被拒", cap + 1);
     }
 
     #[test]
