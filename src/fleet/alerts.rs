@@ -5,11 +5,13 @@
 //!   独立状态,状态键 = `{规则原文}@{target}`;
 //! - **迟滞用轮次不用秒**:连续 `hysteresis` 轮成立才触发(默认 2),
 //!   回落也连续 `hysteresis` 轮才解除——防单轮抖动,且与 poll 模型同构
-//!   可测;node-down 例外:连续失败本身就是 miss 计数,阈值独立(默认 3);
+//!   可测;两类豁免:new-device(瞬时事件,看见即触发)与 node-down
+//!   (节点已失联,不存在抖动;阈值由 node_down_rounds 独立把关,默认 3);
 //! - **触发/重提/解除三事件**:触发立即通知,持续期间每 `cooldown_s`
 //!   重提一次(默认 10min),回落发解除通知;
-//! - **每小时上限**:全局滚动窗口,默认 20 条——告警风暴时宁可漏报
-//!   也不轰炸系统通知中心。
+//! - **每小时上限**:全局滚动窗口,默认 20 条,Fire/ReFire/Clear 共享
+//!   ——告警风暴时宁可漏报也不轰炸系统通知中心(预算耗尽只压通知,
+//!   引擎状态照常推进,TUI 显示不受影响)。
 
 use std::collections::HashMap;
 
@@ -367,9 +369,11 @@ impl AlertEngine {
                         st.hits = 0;
                     }
                 }
-                // 迟滞触发(new-device 是瞬时事件:看见即触发,下轮
-                // 不再出现即解除——用迟滞会把一次性事件吃掉)
-                let hyst = if matches!(rule, AlertRule::NewDevice) {
+                // 迟滞触发。两类豁免:new-device 是瞬时事件(看见即触发,
+                // 下轮不再出现即解除——用迟滞会把一次性事件吃掉);
+                // node-down 的节点已经失联,不存在"抖动"可言,迟滞纯粹
+                // 把通知再拖几拍——阈值本身由 node_down_rounds 把关
+                let hyst = if matches!(rule, AlertRule::NewDevice | AlertRule::NodeDown) {
                     1
                 } else {
                     self.hysteresis.max(1)
@@ -385,11 +389,18 @@ impl AlertEngine {
                 if st.active_since.is_some() && holding {
                     st.last_message = tail;
                 }
-                // 迟滞解除
+                // 迟滞解除。解除通知与 Fire/ReFire 共享同一小时预算
+                // (sent_win):预算耗尽就只回状态、不发通知——状态是
+                // 事实(TUI 照样显示已解除),通知才是要省的稀缺品。
+                // 不设冷却:解除是已冷却事件的收尾,再压一拍只会让
+                // "已恢复"迟到;抖动规则两侧都进预算,防轰炸才是真的
                 if st.active_since.is_some() && st.misses >= hyst {
                     st.active_since = None;
                     st.refires = 0;
-                    events.push(AlertEvent::Clear(key.clone()));
+                    if (self.sent_win.len() as u32) < self.max_per_hour {
+                        self.sent_win.push_back(now);
+                        events.push(AlertEvent::Clear(key.clone()));
+                    }
                     continue;
                 }
                 // 发送决策:激活中 + 本轮仍成立 + (未发过 | 退避冷却
@@ -700,11 +711,53 @@ mod tests {
         let n = [node_eval("a", Some(&bad), None, 1)];
         assert!(eng.evaluate(&n, 0).is_empty());
         let n = [node_eval("a", Some(&bad), None, 3)];
-        assert!(eng.evaluate(&n, 2).is_empty(), "迟滞第 1 轮");
+        // 连续失败第 3 轮即触发:node-down 豁免迟滞(失联的节点不会抖,
+        // 迟滞只是把通知往后拖),阈值由 node_down_rounds 把关
         assert!(matches!(
-            eng.evaluate(&n, 5).first(),
+            eng.evaluate(&n, 2).first(),
             Some(AlertEvent::Fire(_, _))
         ));
+    }
+
+    #[test]
+    fn clear_notifications_share_the_hourly_budget() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeTx(100.0)], false);
+        let hot = sample(0.0, 500.0);
+        let cold = sample(10.0, 0.0);
+        let hot_n = [node_eval("a", Some(&hot), None, 0)];
+        let cold_n = [node_eval("a", Some(&cold), None, 0)];
+        // 激活并触发(Fire 占一个预算位)
+        let _ = eng.evaluate(&hot_n, 0);
+        assert!(matches!(
+            eng.evaluate(&hot_n, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        // 回落两轮 → Clear(同样占预算)
+        let _ = eng.evaluate(&cold_n, 10);
+        assert!(matches!(
+            eng.evaluate(&cold_n, 15).first(),
+            Some(AlertEvent::Clear(_))
+        ));
+        assert_eq!(eng.sent_win.len(), 2, "Fire 与 Clear 都进预算");
+        // 填满预算:再走一轮完整 抖动→解除。Fire 与 Clear 都必须闭嘴,
+        // 但引擎状态照常推进(通知可以省,状态不能谎)
+        while (eng.sent_win.len() as u32) < eng.max_per_hour {
+            eng.sent_win.push_back(6000);
+        }
+        let _ = eng.evaluate(&hot_n, 100);
+        let _ = eng.evaluate(&hot_n, 105); // 第 2 拍:激活,Fire 被预算压住
+        let _ = eng.evaluate(&cold_n, 110);
+        let ev = eng.evaluate(&cold_n, 115); // 解除拍:Clear 被预算压住
+        assert!(
+            ev.iter().all(|e| !matches!(e, AlertEvent::Clear(_))),
+            "小时内达上限后解除不得再发通知: {ev:?}"
+        );
+        let st = eng.states.values().next().expect("rule state exists");
+        assert!(
+            st.active_since.is_none(),
+            "解除必须复位状态: active_since={:?}",
+            st.active_since
+        );
     }
 
     #[test]

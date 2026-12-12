@@ -501,8 +501,12 @@ mod tests {
             5,
             "退避中不重拉;r 拉了第 4 次;第 11 秒排期又拉一次"
         );
-        assert_eq!(fire_at, Some(4), "连续 3 拍失联 + 2 拍迟滞 → 第 4 拍触发");
-        assert_eq!(clear_at, Some(11), "成功后 2 拍迟滞 → 第 11 拍解除");
+        assert_eq!(
+            fire_at,
+            Some(3),
+            "连续 3 拍失联即触发(node-down 豁免迟滞,阈值只由 node_down_rounds 把关)"
+        );
+        assert_eq!(clear_at, Some(10), "成功后 1 拍解除(同豁免)");
         let g = shared.lock().unwrap();
         assert!(g.samples.get("bad").is_some_and(|x| x.error.is_none()));
         assert_eq!(g.round, 11);
