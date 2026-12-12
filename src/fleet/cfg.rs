@@ -73,6 +73,11 @@ pub struct NodeCfg {
     pub port: u16,
     /// serve 的 Bearer token(仅 http 传输)
     pub token: Option<String>,
+    /// transport/port 是 CLI 显式给的(--transport/--port)还是默认值:
+    /// merge_hosts 只认显式值——Ssh 既是默认又是合法选项,把默认当
+    /// 显式会让 `--transport ssh --save` 永远改不回 ssh
+    pub transport_set: bool,
+    pub port_set: bool,
 }
 
 impl NodeCfg {
@@ -83,7 +88,17 @@ impl NodeCfg {
             transport: Transport::Ssh,
             port: DEFAULT_PORT,
             token: None,
+            transport_set: false,
+            port_set: false,
         }
+    }
+
+    /// target 是否可以直接进 ssh argv。ssh 用 getopt 解析参数,前导 `-`
+    /// 的 target 会被当成 ssh 自己的选项,排在钉死的加固旗标之后(后者
+    /// 的 -o 覆盖前者),最坏可跑本地 ProxyCommand。setup 一侧早已拒绝,
+    /// 这里是 conf/CLI 共用的同一道门
+    pub(crate) fn target_rejected(target: &str) -> bool {
+        target.starts_with('-')
     }
 }
 
@@ -108,6 +123,9 @@ pub struct FleetConf {
     pub alert_lines: Vec<String>,
     /// 语法不认识的 alert 行(启动时警告一次,原行进 extra)
     pub bad_alerts: Vec<String>,
+    /// 被拒绝的节点行(target 以 `-` 开头,会被 ssh 当成自己的选项;
+    /// 启动时警告一次,原行进 extra 原样保留)
+    pub bad_nodes: Vec<String>,
     /// 未认识的行(含注释),保存时原样回写
     pub extra: Vec<String>,
 }
@@ -122,6 +140,7 @@ impl Default for FleetConf {
             alerts: Vec::new(),
             alert_lines: Vec::new(),
             bad_alerts: Vec::new(),
+            bad_nodes: Vec::new(),
             extra: Vec::new(),
         }
     }
@@ -259,6 +278,12 @@ impl FleetConf {
             "node" => {
                 if plain.is_empty() {
                     self.extra.push(line.to_string());
+                } else if NodeCfg::target_rejected(&plain) {
+                    // 前导 `-` 会进 ssh argv 被 getopt 当成选项(排在钉死
+                    // 的加固旗标之后,可覆盖它们)——拒绝该节点,原行保留
+                    // 在文件里,启动时警告一次
+                    self.bad_nodes.push(line.to_string());
+                    self.extra.push(line.to_string());
                 } else if self.nodes.iter().any(|n| n.target == plain) {
                     // 重复节点按首见为准(dedupe,不重复轮询)
                 } else if self.nodes.len() < MAX_NODES {
@@ -378,7 +403,10 @@ impl FleetConf {
         Ok(())
     }
 
-    /// 与 CLI --host 合并:CLI 条目追加在后、按 target 去重、CLI 的 cmd 优先
+    /// 与 CLI --host 合并:CLI 条目追加在后、按 target 去重、CLI 的 cmd 优先。
+    /// transport/port 只认 CLI **显式**给的值(transport_set/port_set):
+    /// Ssh 与 7777 既是默认又是合法选项,把默认当显式会让
+    /// `--transport ssh --save` 永远改不回 ssh
     pub fn merge_hosts(&mut self, hosts: &[NodeCfg]) {
         for h in hosts {
             match self.nodes.iter_mut().find(|n| n.target == h.target) {
@@ -386,10 +414,10 @@ impl FleetConf {
                     if h.cmd.is_some() {
                         n.cmd = h.cmd.clone();
                     }
-                    if h.transport != Transport::Ssh {
+                    if h.transport_set {
                         n.transport = h.transport;
                     }
-                    if h.port != DEFAULT_PORT {
+                    if h.port_set {
                         n.port = h.port;
                     }
                     if h.token.is_some() {
@@ -508,6 +536,8 @@ mod tests {
             transport: Transport::Ssh,
             port: DEFAULT_PORT,
             token: None,
+            transport_set: false,
+            port_set: false,
         };
         c.merge_hosts(&[
             cli_host("air", None),
@@ -523,6 +553,61 @@ mod tests {
             "CLI cmd 优先"
         );
         assert_eq!(c.nodes[2].cmd.as_deref(), Some("/opt/ltop --json"));
+    }
+
+    #[test]
+    fn merge_hosts_only_overrides_with_explicit_cli_values() {
+        // conf 里 air 是 http 节点;CLI 想改回 ssh——默认值不得当显式值
+        // (旧版 `--transport ssh --save` 改不动,静默写回 http)
+        let mut c = FleetConf::parse(
+            "node = air\ntransport air = http\nport air = 8000\ntoken air = abc\n",
+        );
+        let cli = NodeCfg {
+            target: "air".into(),
+            cmd: None,
+            transport: Transport::Ssh,
+            port: DEFAULT_PORT,
+            token: None,
+            transport_set: true,
+            port_set: false,
+        };
+        c.merge_hosts(&[cli]);
+        let n = &c.nodes[0];
+        assert_eq!(
+            n.transport,
+            Transport::Ssh,
+            "显式 --transport ssh 覆盖 http"
+        );
+        assert_eq!(n.port, 8000, "没给 --port 就保持 conf 的端口");
+        assert_eq!(n.token.as_deref(), Some("abc"), "没给 --token 就保持");
+        // 反向:显式端口也要能覆盖
+        let mut c2 = FleetConf::parse("node = air\n");
+        c2.merge_hosts(&[NodeCfg {
+            target: "air".into(),
+            cmd: None,
+            transport: Transport::Http,
+            port: 9000,
+            token: None,
+            transport_set: true,
+            port_set: true,
+        }]);
+        let n2 = &c2.nodes[0];
+        assert_eq!(n2.transport, Transport::Http);
+        assert_eq!(n2.port, 9000);
+    }
+
+    #[test]
+    fn dash_target_node_lines_are_rejected_but_preserved() {
+        // ssh 用 getopt 解析 argv:前导 `-` 的 target 会变成 ssh 自己的
+        // 选项,最坏可跑本地 ProxyCommand——拒绝入表,原行保留并警告
+        let c = FleetConf::parse("node = -oProxyCommand=calc\nnode = air\n");
+        assert_eq!(c.nodes.len(), 1, "air 照常入表");
+        assert_eq!(c.nodes[0].target, "air");
+        assert_eq!(c.bad_nodes.len(), 1, "前导 - 的行启动时警告");
+        assert!(
+            c.extra.iter().any(|l| l.contains("ProxyCommand")),
+            "原行保留在 extra,--save 不得静默丢弃"
+        );
     }
 
     #[test]

@@ -384,9 +384,13 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
     let mut hosts: Vec<cfg::NodeCfg> = Vec::new();
     let mut cmd = cfg::DEFAULT_CMD.to_string();
     // 最近一个 --host 的 http 侧属性(--transport/--port/--token 同 --cmd
-    // 的配对规则;其前则成为后续主机的默认)
+    // 的配对规则;其前则成为后续主机的默认)。*_set = 值是显式给的:
+    // merge_hosts 只认显式值,Ssh/7777 既是默认又是合法选项,把默认当
+    // 显式会让 `--transport ssh --save` 永远改不回 ssh
     let mut transport = cfg::Transport::Ssh;
+    let mut transport_set = false;
     let mut port = cfg::DEFAULT_PORT;
+    let mut port_set = false;
     let mut token: Option<String> = None;
     let mut once = false;
     let mut interval = None;
@@ -406,18 +410,32 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                     "--host 需要一个目标",
                 ))?;
                 reject_control_chars(v)?;
+                if cfg::NodeCfg::target_rejected(v) {
+                    bail!(
+                        "{}",
+                        crate::pick_s(
+                            zh,
+                            "--host target may not start with '-' (ssh would parse it as an option)",
+                            "--host 的 target 不能以 '-' 开头(ssh 会把它当成自己的选项)"
+                        )
+                    );
+                }
                 hosts.push(cfg::NodeCfg {
                     target: v.clone(),
                     cmd: Some(cmd.clone()).filter(|c| *c != cfg::DEFAULT_CMD),
                     transport,
                     port,
                     token: token.clone(),
+                    transport_set,
+                    port_set,
                 });
-                // cmd 保持"其前则成为后续主机的默认"(帮助有写);transport/
+                // cmd 保持"其前则成为后续主机的默认"(帮助所说);transport/
                 // port/token 只属于刚入表的这台,不许泄给之后的 --host
                 // (旧版会把 air 的 token 静默配到 fedora 上)
                 transport = cfg::Transport::Ssh;
+                transport_set = false;
                 port = cfg::DEFAULT_PORT;
+                port_set = false;
                 token = None;
                 i += 1;
             }
@@ -449,8 +467,14 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                 // --host"),不许再把值 arm 给之后的 --host;还没有 host:
                 // 才成为后续主机的默认
                 match hosts.last_mut() {
-                    Some(h) => h.transport = tr,
-                    None => transport = tr,
+                    Some(h) => {
+                        h.transport = tr;
+                        h.transport_set = true;
+                    }
+                    None => {
+                        transport = tr;
+                        transport_set = true;
+                    }
                 }
                 i += 1;
             }
@@ -465,8 +489,14 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                         "--port 需要一个 TCP 端口号",
                     ))?;
                 match hosts.last_mut() {
-                    Some(h) => h.port = p,
-                    None => port = p,
+                    Some(h) => {
+                        h.port = p;
+                        h.port_set = true;
+                    }
+                    None => {
+                        port = p;
+                        port_set = true;
+                    }
                 }
                 i += 1;
             }
@@ -622,6 +652,20 @@ pub fn run(args: &[String]) -> Result<()> {
                 zh,
                 &format!("ltop fleet: unrecognized alert line ignored: {bad}"),
                 &format!("ltop fleet: 无法识别的告警行已忽略:{bad}")
+            )
+        );
+    }
+    for bad in &conf.bad_nodes {
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                &format!(
+                    "ltop fleet: rejected node line — target may not start with '-' (ssh would parse it as an option): {bad}"
+                ),
+                &format!(
+                    "ltop fleet: 已拒绝的节点行——target 不能以 '-' 开头(ssh 会把它当成自己的选项):{bad}"
+                )
             )
         );
     }
@@ -1166,6 +1210,18 @@ mod tests {
             );
         }
         assert!(parse_args(&arglist(&["--host", "a b", "--cmd", "x y"])).is_ok());
+    }
+
+    #[test]
+    fn dash_prefixed_host_is_rejected() {
+        // ssh 用 getopt 解析:target 里的前导 `-` 会变成 ssh 自己的选项,
+        // 排在本程序钉死的加固旗标之后(可覆盖它们)
+        for bad in ["-oProxyCommand=calc", "-", "--foo"] {
+            assert!(
+                parse_args(&arglist(&["--host", bad])).is_err(),
+                "{bad:?} 必须被拒"
+            );
+        }
     }
 
     #[test]
