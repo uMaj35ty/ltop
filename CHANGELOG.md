@@ -29,9 +29,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `--once` and non-tty stdout keep a table-per-round CLI output (the
   future headless daemon shape). The Σ graphs are **stacked per node** —
   each alive node a fixed identity-colored band (layer order = node
-  declaration order, thickness = its share of the beat; >8 alive nodes
-  fall back to the plain Σ line), and the per-node status strip doubles
-  as the legend. The three boxes abut into a lattice like
+  declaration order, thickness = its share of the beat; 6–8 alive nodes
+  stack the declaration-order top five and fold the rest into a dim
+  "other" band; >8 fall back to the plain Σ line), and the per-node
+  status strip doubles as the legend. The three boxes abut into a lattice like
   the main monitor's (³alerts is a full-width strip along the bottom), so
   every frame line runs from one window edge to the other; on narrow
   terminals the footer drops whole keys instead of cutting a label.
@@ -73,10 +74,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **Threshold alerts with system notifications**: `alert node
   rx/tx > <rate>`, `alert proc <name> net > <rate>`, `alert conn ip <ip>`,
   `alert new-device` (instant, first-sight baseline) and `alert node-down`
-  (3 missed rounds) in `fleet.conf`; hysteresis (2 consecutive rounds),
+  (3 missed rounds, exempt from hysteresis — an unreachable node cannot
+  flap) in `fleet.conf`; hysteresis (2 consecutive rounds),
   a 10-minute re-notify cooldown that doubles on each refire (capped at
   16×, so persistent alerts yield the hourly budget to new fires),
-  resolved notifications, and a rolling 20-per-hour cap. Delivery is a
+  resolved notifications, and a rolling 20-per-hour cap shared by fires,
+  refires and resolved notices. Delivery is a
   zero-dependency shell-out
   (`notify-send` / macOS `osascript`); a missing notifier never blocks
   polling. Active alerts show as `⚠ N` in the ¹fleet title, as one
@@ -96,10 +99,75 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **The shipped `ltop-serve.user.service` could not do its first start**:
   `ProtectSystem=strict` + `ProtectHome=read-only` left the token dir
   unwritable, so `ltop serve` exited EROFS and `Restart=on-failure`
-  crash-looped. Both unit templates now carve their write targets back
-  out (`ReadWritePaths=%h/.local/state/ltop` for serve, `%t` for the
-  fleet daemon's ControlMaster socket in `/run/user`, which the same
-  sandbox also sealed off) — both verified live under systemd 262.
+  crash-looped. Both unit templates carve their write targets back out —
+  the fleet daemon's ControlMaster socket dir via `ReadWritePaths=%t`
+  (`/run/user`, which always exists) and serve via `StateDirectory=ltop`
+  (the next entry covers why the earlier `ReadWritePaths=` attempt was
+  not enough).
+- **The serve unit still crash-looped on a truly fresh node**: the
+  `ReadWritePaths=%h/.local/state/ltop` carve-out is resolved by systemd
+  during mount-namespace setup, *before* exec, and fails the whole unit
+  when the directory does not exist yet — which is exactly a fresh
+  node's first start. With `RestartSec=5` the default start-rate limit
+  never trips, so the loop was infinite. (The earlier "verified live"
+  claim was tested on a machine where the directory already existed.)
+  The unit now uses `StateDirectory=ltop`, which creates
+  `~/.local/state/ltop` before the sandbox applies and exposes it
+  read-write.
+- **Resolved notifications bypassed the anti-storm budget**: the
+  hysteresis-clear branch emitted `Clear` before the hourly-cap check
+  and the notification dispatcher had no limit of its own, so one
+  threshold-flapping rule could send uncapped "resolved" notices
+  forever — the budget capped only the fire side. Resolved notices now
+  share the same rolling hourly window; the engine state still resets,
+  so the TUI stays truthful even when a notice is dropped.
+- **The busy-503 drain was not actually bounded at 500 ms**: the accept
+  loop set the socket read timeout (5 s) before the busy check, and
+  `read_head`'s own deadline only applies *between* reads — a silent
+  client's first read blocked for the full socket timeout, so every
+  overflow connection stalled the accept thread for 5 s and a slow
+  trickle of them could keep new clients out indefinitely. The read
+  timeout is now shortened to the drain deadline before answering busy.
+- **`--transport ssh --save` could not revert an http node**: the merge
+  treated an unset CLI flag as the default value, and `Transport::Ssh`
+  (like port 7777) is both the default and a legal explicit choice — the
+  old `transport`/`port` lines were silently written back. Explicit CLI
+  values are now tracked and override the config; unset values keep it.
+- **node-down fired a round later than documented**: the 3-miss
+  threshold was additionally gated by the general 2-round hysteresis
+  (only new-device was exempt), so the notification landed on the 4th
+  consecutive failed round — an unreachable node cannot flap, so the
+  extra hysteresis was pure delay. node-down now fires on the 3rd miss
+  and clears one round after recovery.
+- **Dash-prefixed node targets reached the ssh argv verbatim**: ssh
+  parses its argv with getopt, so a `fleet.conf`/`--host` target
+  starting with `-` became ssh's own option — positioned after the
+  pinned hardening flags and able to override them (worst case, a local
+  `ProxyCommand`). `setup` already rejected these; polling does too now
+  (the CLI rejects with an error; a config line is refused with a
+  startup warning and preserved verbatim in the file).
+- **Mirror-interface dedupe missed one-directional traffic**: the gate
+  registered an interface only when `rx > 0`, so during an upload-only
+  window (`rx = 0`, `tx > 0`) a bonded node's mirrored interface
+  double-counted tx. Any interface with traffic in either direction is
+  now registered.
+- **A 5xx from serve was reported as "not a schema-v1 snapshot"**: the
+  http error classification only special-cased 4xx auth failures. A 503
+  (busy, prewarm) now reports "node serve overloaded" with the status
+  line as the hint, instead of sending the user off to check the schema.
+- **An empty serve-token file bricked `ltop serve`**: a truncated or
+  half-written token file (crash between create and write) failed the
+  `create_new` on every start with a misleading "cannot create token
+  file" — and under the unit, restart forever. An existing but empty
+  file is now reset 0600 with a fresh token, printed once as on first
+  generation.
+- **Docs claims corrected**: the stacked-graph chapter said ">8 alive
+  nodes fall back to Σ" and skipped the 6–8 regime (declaration-order
+  top-5 + a dim "other" band); a `stack_bands` doc comment described a
+  traffic-ranked stacking that the code deliberately does not do
+  (declaration order was chosen so bands never re-color); and the book's
+  Security → Fleet section — which the fleet chapters point at for the
+  token threat model — never mentioned serve or the token.
 - **Mouse hit-testing could select the wrong row** (review round, proven
   with real SGR sequences through tmux): clicking a nodes row while the
   box was unfocused mapped rows with the focused two-line selection

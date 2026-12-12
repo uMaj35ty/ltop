@@ -56,10 +56,11 @@ same `[key] label` footer. Three boxes:
   history), **stacked per node**: every alive node gets a fixed
   identity-colored band (layer order = declaration order, band thickness
   = its share of the beat's Σ), so who is eating the bandwidth is
-  readable straight off the graph; with more than eight alive nodes the
-  graphs fall back to the plain Σ line. The status strip doubles as the
-  legend — one `▲` (up, in the node's band color) / `▼` (failed) / `…`
-  (first round pending) per node
+  readable straight off the graph. With six to eight alive nodes the
+  five declaration-order nodes stack and the rest collapse into one dim
+  "other" band; beyond eight the graphs fall back to the plain Σ line.
+  The status strip doubles as the legend — one `▲` (up, in the node's
+  band color) / `▼` (failed) / `…` (first round pending) per node
 - **²nodes** — the node table. The selected row keeps its own numbers
   under their headers and gains a second line with what the table cannot
   hold (hostname, OS, ltop version, interface, LAN/disk counts)
@@ -215,8 +216,12 @@ alert node-down            # node unreachable for 3 consecutive rounds
 Anti-spam is built in: a rule must hold for **2 consecutive rounds**
 (hysteresis) before firing, sends a *resolved* notification when it
 clears, and a rolling window caps everything at 20 notifications per
-hour. While an alert stays active its re-notify cooldown **doubles on
-every refire** (10 min → 20 → 40 …, capped at 16×), so a persistently
+hour — fires, refires and resolved notices share that budget, and a
+flapping rule cannot exceed it from the resolve side either. `node-down`
+is exempt from the hysteresis (an unreachable node cannot flap): it
+fires after 3 consecutive failed rounds and clears one round after
+recovery. While an alert stays active its re-notify cooldown **doubles
+on every refire** (10 min → 20 → 40 …, capped at 16×), so a persistently
 down node cannot crowd new alerts out of the budget; while a node is
 unreachable its snapshot rules freeze (no stale-data refires or clears).
 `alert new-device` is deliberately instant (first sight seeds the

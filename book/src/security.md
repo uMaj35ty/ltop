@@ -78,6 +78,18 @@ ssh, not ltop. There is no `password =` field in `fleet.conf`.
   echoed raw. `fleet.conf` is written 0600 (it reveals LAN topology);
   ControlMaster sockets live under `XDG_RUNTIME_DIR`.
 - Node count is capped at 64.
+- **`ltop serve` adds exactly one credential**: a 128-bit Bearer token,
+  stored 0600 at `~/.local/state/ltop/serve-token`, and node targets may
+  not start with `-` (a dash-prefixed target would be parsed by ssh as
+  its own option, overriding ltop's pinned hardening flags). The token
+  authorizes one thing only — reading the live snapshot via `GET /json`.
+  The endpoint binds `127.0.0.1` by default and the manager reaches it
+  through an `ssh -W` tunnel, so nothing new faces the network; if you
+  pass `--bind` to expose it directly (Tailnet/LAN), the token becomes
+  the sole gate on a read-only feed and anyone who can reach the port
+  can guess without limit — put it behind something that rate-limits,
+  or don't expose it. There is no write, exec, or config endpoint: the
+  worst case for a leaked token is that your metrics become readable.
 
 ## Reporting a vulnerability
 

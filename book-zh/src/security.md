@@ -67,6 +67,15 @@ LAN 盒会主动查询本地网络:
   `fleet.conf` 以 0600 落盘(它暴露内网拓扑);ControlMaster socket 在
   `XDG_RUNTIME_DIR` 下。
 - 节点数上限 64。
+- **`ltop serve` 只引入一份凭据**:128 位 Bearer token,0600 存于
+  `~/.local/state/ltop/serve-token`;且节点 target 不许以 `-` 开头
+  (前导 `-` 会被 ssh 当成自己的选项,覆盖 ltop 钉死的加固旗标)。
+  token 只授权一件事——经 `GET /json` 读实时快照。端点默认绑
+  `127.0.0.1`,管理机经 `ssh -W` 隧道到达,网络面没有新增暴露;若用
+  `--bind` 直接暴露(Tailnet/局域网),token 就是这份只读数据流唯一
+  的门,能摸到端口的任何人都可以不限次猜测——要么放在有限速的东西
+  后面,要么别暴露。没有写、执行或配置端点:token 泄漏的最坏后果是
+  指标被别人读到。
 
 ## 漏洞上报
 
