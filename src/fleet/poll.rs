@@ -166,6 +166,15 @@ pub fn pull_http(
                 sample: failed_parts(&n.target, fail_parts(zh, FailKind::Auth, &n.target, "")),
                 raw: None,
             },
+            // 5xx:节点 serve 过载/降级(503 busy、预热期不可用)——
+            // 快照本身没坏,归类成"不是快照"会把人引去查 schema
+            Err(e) if e.starts_with("http status 5") => NodeRound {
+                sample: failed_parts(
+                    &n.target,
+                    fail_parts(zh, FailKind::Overloaded, &n.target, &e),
+                ),
+                raw: None,
+            },
             Err(e) => NodeRound {
                 sample: failed_parts(
                     &n.target,

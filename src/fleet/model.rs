@@ -52,6 +52,9 @@ pub enum FailKind {
     TooBig,
     /// serve 端 401/403:fleet.conf 的 token 与节点 serve-token 不一致
     Auth,
+    /// serve 端 5xx:节点过载/降级(503 busy 等)——快照没问题,别把人
+    /// 引去查 schema
+    Overloaded,
     /// 超过单节点拉取时限
     Timeout,
     /// 其余(本地 ssh 缺失等)
@@ -145,6 +148,7 @@ pub fn fail_parts(zh: bool, kind: FailKind, target: &str, detail: &str) -> NodeF
         }
         FailKind::TooBig => crate::pick_s(zh, "output over the 8 MiB cap", "输出超过 8 MiB 上限"),
         FailKind::Auth => crate::pick_s(zh, "serve token mismatch", "serve token 不一致"),
+        FailKind::Overloaded => crate::pick_s(zh, "node serve overloaded", "节点 serve 过载"),
         FailKind::Timeout => crate::pick_s(zh, "pull timed out", "拉取超时"),
         FailKind::Other => crate::pick_s(zh, "pull failed", "拉取失败"),
     };
@@ -237,7 +241,9 @@ pub fn aggregate(target: &str, snap: &Snapshot, latency_ms: u64) -> NodeSample {
             continue;
         }
         let key = (i.rx_bps.to_bits(), i.tx_bps.to_bits());
-        if i.rx_bps > 0.0 && !i.mac.is_empty() {
+        // 登记条件是"有流量"(任一方向非零):只看 rx 的话,上传-only
+        // 窗口(rx=0/tx>0)的口不进表,它的镜像口会把 tx 重复计一次
+        if (i.rx_bps > 0.0 || i.tx_bps > 0.0) && !i.mac.is_empty() {
             let dup = counted
                 .iter()
                 .any(|(m, r, t)| *m == i.mac && (*r, *t) == key);
@@ -577,5 +583,31 @@ mod tests {
         let n = aggregate("t", &s, 1);
         assert_eq!(n.rx, 107.0, "镜像口去重后 = en0 + eth1");
         assert_eq!(n.tx, 53.0);
+    }
+
+    #[test]
+    fn aggregate_dedupes_mirrored_interfaces_with_one_silent_direction() {
+        // 上传-only 窗口:主口 rx=0/tx>0,镜像口同 MAC 同速率——去重门
+        // 若只看 rx,镜像口进不了表,tx 被计两遍(评审轮 4 实指)
+        let mut s = fixture::snap("n", 0.0, 50.0);
+        s.net.interfaces[0].rx_bps = 0.0;
+        s.net.interfaces[0].mac = "aa:aa".into();
+        s.net.interfaces.push(crate::snapshot::IfaceSnapshot {
+            name: "bond0".into(),
+            operstate: "up".into(),
+            speed_mbps: None,
+            duplex: None,
+            mac: "aa:aa".into(),
+            addresses: vec![],
+            rx_bps: 0.0,
+            tx_bps: 50.0,
+            session_rx: 0,
+            session_tx: 0,
+            alive_rx: 0,
+            alive_tx: 0,
+        });
+        let n = aggregate("t", &s, 1);
+        assert_eq!(n.rx, 0.0);
+        assert_eq!(n.tx, 50.0, "tx 只算一份,镜像口不得重复");
     }
 }
