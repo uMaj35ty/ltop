@@ -207,6 +207,10 @@ struct RuleState {
     /// 让给新告警——否则常离线节点的 node-down 每 10min 一提,一小
     /// 时就把 20 条预算吃光,新告警的通知被静默丢弃(实测复现)
     refires: u32,
+    /// 最近一次解除的时刻:再激活时,距它不足一个基础冷却 = 抖动,
+    /// 沿用上一段的 last_sent/refires 让退避继续管着(每 4 拍一个
+    /// Fire+Clear 循环会把预算吃穿);够久 = 真新的一段,从零开始
+    cleared_at: Option<u64>,
 }
 
 /// 告警引擎:规则集 + 每状态键的状态
@@ -360,6 +364,7 @@ impl AlertEngine {
                     active_since: None,
                     last_sent: None,
                     refires: 0,
+                    cleared_at: None,
                     last_message: String::new(),
                 });
                 match v {
@@ -386,8 +391,18 @@ impl AlertEngine {
                 };
                 if st.active_since.is_none() && st.hits >= hyst {
                     st.active_since = Some(now);
-                    st.last_sent = None;
-                    st.refires = 0;
+                    // 距上次解除不足一个基础冷却 = 抖动:沿用上一段的
+                    // last_sent/refires,让退避继续管着——否则一个抖动
+                    // 规则每 4 拍白吃 Fire+Clear 两个预算位,还把别的
+                    // 规则的通知挤出小时窗口。够久 = 真新的一段事,从
+                    // 零开始(立即 Fire、基础冷却)
+                    if st
+                        .cleared_at
+                        .is_none_or(|t| now.saturating_sub(t) >= self.cooldown_s)
+                    {
+                        st.last_sent = None;
+                        st.refires = 0;
+                    }
                 }
                 // 激活期间每个"成立拍"都刷新现状话术:详情弹窗/行内富化
                 // 显示的是当前测量,不是上次通知时刻的旧值;失联冻结期
@@ -399,10 +414,11 @@ impl AlertEngine {
                 // (sent_win):预算耗尽就只回状态、不发通知——状态是
                 // 事实(TUI 照样显示已解除),通知才是要省的稀缺品。
                 // 不设冷却:解除是已冷却事件的收尾,再压一拍只会让
-                // "已恢复"迟到;抖动规则两侧都进预算,防轰炸才是真的
+                // "已恢复"迟到。refires 在这里不清零:抖动很快再激活
+                // 时要沿用退避,重置挪到了激活分支的 settle 判定
                 if st.active_since.is_some() && st.misses >= hyst {
                     st.active_since = None;
-                    st.refires = 0;
+                    st.cleared_at = Some(now);
                     if (self.sent_win.len() as u32) < self.max_per_hour {
                         self.sent_win.push_back(now);
                         events.push(AlertEvent::Clear(key.clone()));
@@ -726,6 +742,61 @@ mod tests {
             eng.evaluate(&n, 2).first(),
             Some(AlertEvent::Fire(_, _))
         ));
+    }
+
+    #[test]
+    fn flap_reactivation_keeps_backoff_and_budget() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeTx(100.0)], false);
+        let hot = sample(0.0, 500.0);
+        let cold = sample(10.0, 0.0);
+        let hot_n = [node_eval("a", Some(&hot), None, 0)];
+        let cold_n = [node_eval("a", Some(&cold), None, 0)];
+        // 第一段:激活并 Fire(占 1 个预算位)
+        let _ = eng.evaluate(&hot_n, 0);
+        assert!(matches!(
+            eng.evaluate(&hot_n, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        // 解除
+        let _ = eng.evaluate(&cold_n, 10);
+        assert!(matches!(
+            eng.evaluate(&cold_n, 15).first(),
+            Some(AlertEvent::Clear(_))
+        ));
+        // 一个基础冷却内又成立 = 抖动:沿用上一段退避——不再立即通知,
+        // 一个预算位都不吃(否则 4 拍一个 Fire+Clear 循环把预算吃穿,
+        // 别的规则被静默)
+        let _ = eng.evaluate(&hot_n, 20);
+        let ev = eng.evaluate(&hot_n, 25);
+        assert!(ev.is_empty(), "抖动再激活不得立即通知: {ev:?}");
+        assert_eq!(eng.sent_win.len(), 2, "抖动循环不消耗预算");
+        // 基础冷却过后:ReFire 语义,退避继续管
+        let ev = eng.evaluate(&hot_n, 700);
+        assert!(
+            matches!(ev.first(), Some(AlertEvent::ReFire(_, _))),
+            "{ev:?}"
+        );
+    }
+
+    #[test]
+    fn settled_reactivation_starts_fresh() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeTx(100.0)], false);
+        eng.cooldown_s = 60;
+        let hot = sample(0.0, 500.0);
+        let cold = sample(10.0, 0.0);
+        let hot_n = [node_eval("a", Some(&hot), None, 0)];
+        let cold_n = [node_eval("a", Some(&cold), None, 0)];
+        let _ = eng.evaluate(&hot_n, 0);
+        assert!(matches!(
+            eng.evaluate(&hot_n, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        let _ = eng.evaluate(&cold_n, 10);
+        let _ = eng.evaluate(&cold_n, 15); // 解除
+                                           // 超过一个基础冷却后才再成立 = 新的一段事:立即 Fire,不是 ReFire
+        let _ = eng.evaluate(&hot_n, 100);
+        let ev = eng.evaluate(&hot_n, 105);
+        assert!(matches!(ev.first(), Some(AlertEvent::Fire(_, _))), "{ev:?}");
     }
 
     #[test]
