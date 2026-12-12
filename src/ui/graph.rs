@@ -297,7 +297,9 @@ pub fn braille_graph(
                         prev = Some((x, y));
                     }
                 }
-                GraphMode::Solid | GraphMode::Block => unreachable!(),
+                // Solid/Block 是像素走线,不走盲文分支;今天不可达,
+                // 但新加 GraphMode 时别让这里变成 panic——静默跳过
+                GraphMode::Solid | GraphMode::Block => {}
             }
             // braille dot bits: char c = dot columns 2c (x0) + 2c+1 (x1)
             const X0: [u32; 4] = [0x01, 0x02, 0x04, 0x40];
