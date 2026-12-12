@@ -60,6 +60,18 @@ fn safe_remote_path(p: &str) -> Option<String> {
     .then(|| p.to_string())
 }
 
+/// 打印给用户复制粘贴的 shell 行里,target 一律过这一道:常见 target
+/// 字符集直通,其余(空白/$/引号/! 等对 shell 有意的字符)套单引号壳
+/// ——`'` 之外单引号内的 $/反引号全部失效
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | ':' | '/' | '+'))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// setup 参数(纯函数):`setup <target> [--cmd <remote>]`。--cmd 给
 /// 离开默认 PATH 的节点(macOS 上验证与硬化行都要用全路径,轮询侧
 /// `--save` 落盘的也是它)
@@ -162,10 +174,12 @@ pub fn run(args: &[String]) -> Result<()> {
             crate::pick_s(
                 zh,
                 &format!(
-                    "[2/4] ssh-copy-id not found — run this yourself, then re-run setup:\n  cat {pubkey:?} | ssh {target} 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'"
+                    "[2/4] ssh-copy-id not found — run this yourself, then re-run setup:\n  cat {pubkey:?} | ssh {qt} 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'",
+                    qt = shell_quote(&target)
                 ),
                 &format!(
-                    "[2/4] 找不到 ssh-copy-id — 请自行执行后重跑 setup:\n  cat {pubkey:?} | ssh {target} 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'"
+                    "[2/4] 找不到 ssh-copy-id — 请自行执行后重跑 setup:\n  cat {pubkey:?} | ssh {qt} 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'",
+                    qt = shell_quote(&target)
                 )
             )
         );
@@ -269,8 +283,14 @@ pub fn run(args: &[String]) -> Result<()> {
         "\n{}",
         crate::pick_s(
             zh,
-            &format!("done — add the node with: ltop fleet --host {target} --save"),
-            &format!("完成 — 用以下命令入表: ltop fleet --host {target} --save")
+            &format!(
+                "done — add the node with: ltop fleet --host {qt} --save",
+                qt = shell_quote(&target)
+            ),
+            &format!(
+                "完成 — 用以下命令入表: ltop fleet --host {qt} --save",
+                qt = shell_quote(&target)
+            )
         )
     );
     Ok(())
