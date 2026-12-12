@@ -151,11 +151,18 @@ fn scroll_modal(ui: &mut UiState, d: i32) {
     }
 }
 
-fn close_modal(ui: &mut UiState) {
+pub(crate) fn close_modal(ui: &mut UiState) {
     ui.help = false;
     ui.detail = None;
     ui.alert_detail = None;
     ui.popup_rect = None;
+    // 弹窗关闭的所有路径(鼠标点外、键盘 q/esc/enter)都收敛到这里:
+    // 不留双击余温(键盘关闭后 400ms 内同位置单击会把刚关的弹窗又点开),
+    // 滚动位置一并归零——下次打开从头顶开始
+    ui.last_click = None;
+    ui.help_scroll = 0;
+    ui.detail_scroll = 0;
+    ui.alert_detail_scroll = 0;
 }
 
 /// 鼠标事件入口(事件循环把所有 Mouse 事件交到这里)。优先级:弹窗
@@ -949,7 +956,26 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
         strip.push(Span::styled(text, st));
     }
     if dropped > 0 {
-        strip.push(Span::styled(format!("+{dropped}"), dim()));
+        // +N 自己也要占宽:装不下就从尾部撤整条给它让位(撤掉的计入 N),
+        // 不许让已画好的条目把标记顶出屏幕,标记被截成半个 + 等于没画。
+        // N 每撤一条都会变大,宽度要在循环内重算
+        loop {
+            let marker = format!("+{dropped}");
+            let mw = disp_w(&marker);
+            if strip.len() <= 1 || used + mw <= avail {
+                if strip.len() > 1 {
+                    strip.push(Span::styled(marker, dim()));
+                }
+                break;
+            }
+            match strip.pop() {
+                Some(sp) => {
+                    used -= disp_w(&sp.content);
+                    dropped += 1;
+                }
+                None => break,
+            }
+        }
     }
     f.render_widget(Paragraph::new(Line::from(strip)), chunks[0]);
 
