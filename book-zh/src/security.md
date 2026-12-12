@@ -65,7 +65,8 @@ LAN 盒会主动查询本地网络:
 - **远端字符串按敌意输入处理**:主机名/进程名/ssh stderr 在落终端前一律
   净化(剥控制符)并截断;stderr 只做子串分类,从不原样回显。
   `fleet.conf` 以 0600 落盘(它暴露内网拓扑);ControlMaster socket 在
-  `XDG_RUNTIME_DIR` 下。
+  `XDG_RUNTIME_DIR` 下(mac 没有它,回落到每用户 TMPDIR——同样是 0700
+  目录、0600 socket)。
 - 节点数上限 64。
 - **`ltop serve` 只引入一份凭据**:128 位 Bearer token,0600 存于
   `~/.local/state/ltop/serve-token`;且节点 target 不许以 `-` 开头

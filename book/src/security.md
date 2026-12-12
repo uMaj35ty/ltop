@@ -77,7 +77,8 @@ will be added.
   stderr are sanitized (control characters stripped) and truncated before
   reaching the terminal; stderr is classified by substring match, never
   echoed raw. `fleet.conf` is written 0600 (it reveals LAN topology);
-  ControlMaster sockets live under `XDG_RUNTIME_DIR`.
+  ControlMaster sockets live under `XDG_RUNTIME_DIR` (macOS, which has
+  none, falls back to the per-user TMPDIR — same 0700 dir, 0600 socket).
 - Node count is capped at 64.
 - **`ltop serve` adds exactly one credential**: a 128-bit Bearer token,
   stored 0600 at `~/.local/state/ltop/serve-token`, and node targets may

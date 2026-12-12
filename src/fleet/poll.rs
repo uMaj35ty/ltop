@@ -7,6 +7,8 @@
 //!
 //! ControlMaster(auto + ControlPersist)让后续轮次复用已认证连接,
 //! 每轮成本从完整握手降到毫秒级;socket 放 XDG_RUNTIME_DIR(0700)。
+//! mac 没有 XDG_RUNTIME_DIR 时回落 TMPDIR(/var/folders/…/T,同样是
+//! 每用户 0700 的目录,socket 0600)。
 
 use std::io::Read;
 use std::path::PathBuf;

@@ -90,6 +90,10 @@ ltop report <watch 打印的路径> --json   # ~2 KB 摘要(单文件)
 
 ## 功能
 
+- **`ltop fleet`(0.3.0-beta)**——多机聚合一屏:逐节点堆叠 rx/tx 图、
+  节点表、带系统通知的阈值告警;走加固的纯密钥 ssh,或经 `ssh -W` 隧道
+  拉 `ltop serve` 的毫秒级 HTTP 第二来源;`ltop fleet setup <目标>` 是
+  配钥 doctor。Beta——用法见手册的 Fleet 章与 CHANGELOG。
 - **六盒,各司一职**——NET(每网卡盲文图表、链路状态、累计流量)·
   LAN(自动发现的邻居,带每对端连接数/速率/字节)· DISK I/O + DISKS
   (速率图表、设备树、容量条)· CONNS(系统全部 socket,真实逐连接

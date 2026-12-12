@@ -51,7 +51,7 @@ Linux 上这意味着 eBPF 助手没在跑——查 `ltop --json` 的 `meta.udp_
 ## CONNS 里有个叫 "n/a" 的组（旧版本显示 uid:4294967295）
 
 macOS 上的对应情形: 非特权的 ltop 只能归属**你自己用户**的 socket
-（libproc，与 Linux 读自己的 /proc/<pid>/fd 同语义）。其他用户、系统守护
+（libproc，与 Linux 读自己的 `/proc/<pid>/fd` 同语义）。其他用户、系统守护
 进程和内核的连接看得到流量，但归不到进程，于是聚在 `n/a` 组里——0.2.12
 起如此; 旧版本把哨兵值原样打成 `uid:4294967295`，是同一个桶。这是权限
 边界，不是数据缺失。想看归属，用 `sudo ltop` 跑一次即可（root 能枚举

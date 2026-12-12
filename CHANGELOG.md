@@ -93,6 +93,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **`deploy/ltop-fleet.user.service`**: systemd *user* unit template for
   the headless fleet daemon (hardened sandbox, notifications degrade
   gracefully without a session).
+- **Security documentation for the fleet surface**: SECURITY.md and the
+  books' Security → Fleet chapter cover the key-only model, the
+  force-command recommendation, the serve token threat model and the
+  dash-target rule; the Fleet chapters document flags, keys and alert
+  semantics in both languages, and the READMEs name the beta feature set.
 
 ### Fixed
 
@@ -101,15 +106,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   at its threshold spent two budget slots (immediate Fire + unconditional
   Clear) per ~4-beat flap cycle and saturated the shared hourly window.
   Re-crossing within one base cooldown of a resolve is now treated as the
-  same flap: it reuses the running backoff (no immediate notification, no
-  budget spent); only a resolve that has settled for a full base cooldown
-  starts a fresh episode with an immediate Fire.
+  same flap: it reuses the running backoff and **both** of its
+  notifications (fire and resolve) stay quiet — the hovering rule costs at
+  most one Fire+Clear pair per settled cycle and cannot spend the shared
+  budget from either side; only a resolve that has settled for a full base
+  cooldown starts a fresh episode with an immediate Fire.
+- **A genuinely new device is no longer swallowed by the flap window**:
+  `new-device` damps per device — another new device arriving within one
+  base cooldown of the previous resolve is a different event and is
+  announced (it would otherwise be baseline-seeded silently and never
+  mentioned anywhere).
+- **fleet.conf-derived strings are sanitized on every terminal exit**: the
+  startup warning lines (bad alert/node/key lines), the CLI table's node
+  column, the CLI alert lines and the notification bodies all pass through
+  `sanitize_text` now — a hand-edited conf line containing ANSI escapes
+  can no longer inject them into the terminal.
 - **Duplicate-key warnings now name the loser**: the superseded line (the
   one that will be dropped by the next save) is warned, not the winner
-  that just took effect.
+  that just took effect; for equal-value duplicates the surviving raw is
+  the last one written.
 - **Node lines beyond the 64-node cap are no longer silently deleted by
-  `--save`**: they warn ("node table is full") and stay in the file, and
-  a 65th `--host` on the CLI is rejected outright.
+  `--save`**: they warn ("node table is full") and stay in the file, a
+  65th `--host` on the CLI is rejected outright, and CLI hosts beyond a
+  full table warn with the count instead of silently dropping.
+- **Duplicate `node =` lines warn** (first wins, the loser is converged
+  away by the next save) instead of vanishing silently.
+- **A new `GraphMode` cannot panic the chart**: the braille branch's
+  `unreachable!()` for pixel modes became a silent skip.
 - **Inline comments survive `--save` on `node =` and the scalar keys**
   (`interval`/`timeout`/`master`) too — the raw line is re-emitted while
   its value matches, same as the per-node side lines.
@@ -306,46 +329,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   is a table per round, and the SKILL's http example uses the real
   `transport <node> = http` syntax.
 
-### Changed
-
-- **Per-node polling with a fixed beat**: each node is pulled on its own
-  schedule and lands as soon as it answers — one slow or dead node (a
-  retired mDNS name can cost ~10 s per pull) no longer holds the round;
-  the graphs, the round counter and alert evaluation advance every
-  `interval` seconds regardless. Failed nodes retry with a growing
-  backoff (×2, ×4, … capped at max(interval, 30 s)) instead of hammering every beat;
-  **space** pauses polling (in-flight pulls still land), **r** pulls
-  every idle node at once, and `-` / `+` retune the beat live. Rate
-  rules only evaluate fresh samples, so a node answering slower than the
-  beat can neither fire on a stale spike nor clear on stale calm.
-  `--once` keeps the pull-all-in-parallel-then-exit semantics. Measured
-  against real nodes: with a 10 s stalling node in the list, the CLI now
-  prints exactly one table per `interval` (was ~12 s per round at
-  interval 2).
-- **Least-capability ssh argv**: every pull adds `ForwardAgent=no`,
-  `ClearAllForwardings=yes`, `PermitLocalCommand=no` and `-T`, so
-  nothing in the user's ssh config can hand the manager's agent, ports
-  or X11 to a node, and no `LocalCommand` runs on the manager.
-- **serde_json 1.0.157**: picks up the two `RawValue` deserialization
-  fixes (RUSTSEC-2026-0649 / RUSTSEC-2026-0650) — fleet parses snapshots
-  fetched over ssh, i.e. data from other machines.
-- **Quit no longer waits on dying ssh sessions**: after a timeout or
-  stop kill, the pull's pipes are drained with a 150 ms cap instead of
-  waiting for the remote side to tear the channel down (measured
-  ~0.7 s); quitting the TUI/CLI now takes ~0.2 s even with pulls in
-  flight (was ~0.75 s).
-- Poller hardening: per-node ssh children are killed on pull timeout (no
-  orphan accumulation), pipes are read concurrently (a full pipe cannot
-  stall the child), ControlMaster/ControlPersist reuses authenticated
-  connections across rounds (socket in `XDG_RUNTIME_DIR`, 0600).
-- ssh stderr is classified into actionable bilingual hints (missing key →
-  setup, host key, key permissions, resolve, unreachable, remote command
-  missing/old node, bad snapshot, timeout); details are sanitized and
-  truncated before display. A failed row shows the reason and, when it
-  fits, the next step; selecting it adds the raw detail and when the node
-  last answered, and the CLI prints the full line.
-
-### Fixed
 
 - **The fleet TUI no longer eats keypresses.** The per-node ssh children
   inherited the TUI's stdin and forwarded it to the remote side, so while
@@ -409,6 +392,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   now actually tested; the TUI no longer panics on tiny terminals
   (≤ 5 columns tripped out-of-bounds buffer writes — a 1..=60 × 1..=15
   sweep over all popup states guards it).
+
+### Changed
+
+- **Per-node polling with a fixed beat**: each node is pulled on its own
+  schedule and lands as soon as it answers — one slow or dead node (a
+  retired mDNS name can cost ~10 s per pull) no longer holds the round;
+  the graphs, the round counter and alert evaluation advance every
+  `interval` seconds regardless. Failed nodes retry with a growing
+  backoff (×2, ×4, … capped at max(interval, 30 s)) instead of hammering every beat;
+  **space** pauses polling (in-flight pulls still land), **r** pulls
+  every idle node at once, and `-` / `+` retune the beat live. Rate
+  rules only evaluate fresh samples, so a node answering slower than the
+  beat can neither fire on a stale spike nor clear on stale calm.
+  `--once` keeps the pull-all-in-parallel-then-exit semantics. Measured
+  against real nodes: with a 10 s stalling node in the list, the CLI now
+  prints exactly one table per `interval` (was ~12 s per round at
+  interval 2).
+- **Least-capability ssh argv**: every pull adds `ForwardAgent=no`,
+  `ClearAllForwardings=yes`, `PermitLocalCommand=no` and `-T`, so
+  nothing in the user's ssh config can hand the manager's agent, ports
+  or X11 to a node, and no `LocalCommand` runs on the manager.
+- **serde_json 1.0.157**: picks up the two `RawValue` deserialization
+  fixes (RUSTSEC-2026-0649 / RUSTSEC-2026-0650) — fleet parses snapshots
+  fetched over ssh, i.e. data from other machines.
+- **Quit no longer waits on dying ssh sessions**: after a timeout or
+  stop kill, the pull's pipes are drained with a 150 ms cap instead of
+  waiting for the remote side to tear the channel down (measured
+  ~0.7 s); quitting the TUI/CLI now takes ~0.2 s even with pulls in
+  flight (was ~0.75 s).
+- Poller hardening: per-node ssh children are killed on pull timeout (no
+  orphan accumulation), pipes are read concurrently (a full pipe cannot
+  stall the child), ControlMaster/ControlPersist reuses authenticated
+  connections across rounds (socket in `XDG_RUNTIME_DIR`, 0600).
+- ssh stderr is classified into actionable bilingual hints (missing key →
+  setup, host key, key permissions, resolve, unreachable, remote command
+  missing/old node, bad snapshot, timeout); details are sanitized and
+  truncated before display. A failed row shows the reason and, when it
+  fits, the next step; selecting it adds the raw detail and when the node
+  last answered, and the CLI prints the full line.
 
 ## [0.2.13] - 2026-10-31
 

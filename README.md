@@ -100,6 +100,12 @@ combination. Details: [AI agents on the docs](https://umaj35ty.github.io/ltop/do
 
 ## Features
 
+- **`ltop fleet` (0.3.0-beta)** — aggregate several machines into one
+  view: per-node stacked rx/tx charts, a node table and threshold alerts
+  with system notifications, over hardened key-only ssh (or a
+  millisecond `ltop serve` HTTP second source through an `ssh -W`
+  tunnel); `ltop fleet setup <target>` is the key doctor. Beta — see the
+  manual's Fleet chapter and the CHANGELOG.
 - **Six boxes, one job each** — NET (per-NIC braille charts, link state,
   cumulative traffic) · LAN (auto-discovered neighbours with per-peer
   connection count, rate and bytes) · DISK I/O + DISKS (rate charts,
