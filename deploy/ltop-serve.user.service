@@ -32,13 +32,16 @@ Restart=on-failure
 RestartSec=5
 # serve only reads local system state and answers HTTP on one port; it
 # needs no privileges and writes nothing outside the user's state dir
-# (the token file). The sandbox below makes everything read-only, so the
-# state dir must be carved back out — without this line the first start
-# cannot write the token and the unit crash-loops.
+# (the token file). StateDirectory creates ~/.local/state/ltop (under
+# $XDG_STATE_HOME) before the sandbox is applied and exposes it read-write.
+# ReadWritePaths cannot do this job: it fails the whole unit at mount-
+# namespace setup when the directory does not exist yet — which is exactly
+# a fresh node's first start, and with RestartSec=5 the start-rate limit
+# never trips, so the unit would crash-loop forever.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/state/ltop
+StateDirectory=ltop
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictSUIDSGID=true

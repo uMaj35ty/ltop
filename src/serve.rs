@@ -163,14 +163,18 @@ pub fn run(args: &[String]) -> Result<()> {
             std::thread::sleep(Duration::from_millis(25));
             continue;
         };
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
         if live.load(Ordering::Relaxed) >= MAX_CONNS {
             // 超限 503 也要先清掉请求头(短时限):不读就回包 = 客户端
-            // 只见 RST,连 503 都收不到
+            // 只见 RST,连 503 都收不到。read timeout 必须在这里先调短:
+            // read_head 的总时限只在两次 read 之间生效,沉默客户端的
+            // 首个 read 会阻塞到 socket timeout——不调短的话 accept
+            // 线程每条溢出连接被拖满 5s,滴注连接即可把新连接拖死
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
             crate::httpwire::serve_busy(&mut s);
             continue;
         }
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         live.fetch_add(1, Ordering::Relaxed);
         let (token, payload) = (token.clone(), Arc::clone(&payload));
         let live = Arc::clone(&live);
@@ -244,13 +248,16 @@ fn sampler(
 /// token 文件(0600):不存在则生成 32 位十六进制并打印——只在生成时
 /// 打印一次,之后从文件读(不在日志里重复出现)
 fn ensure_token(zh: bool) -> Result<String> {
-    let path = token_path();
-    if let Ok(t) = std::fs::read_to_string(&path) {
+    ensure_token_at(&token_path(), zh)
+}
+
+fn ensure_token_at(path: &std::path::Path, zh: bool) -> Result<String> {
+    if let Ok(t) = std::fs::read_to_string(path) {
         let t = t.trim().to_string();
         if !t.is_empty() {
             // 备份恢复/别的工具建的文件可能权限过宽:启动即归一到 0600
             // (与 SECURITY.md "stored 0600" 的承诺对齐)
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
             return Ok(t);
         }
     }
@@ -266,24 +273,48 @@ fn ensure_token(zh: bool) -> Result<String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
+            // 建文件即 0600:token 内容不许先以 0644 落盘再收紧
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                // 建文件即 0600:token 内容不许先以 0644 落盘再收紧
                 .mode(0o600)
-                .open(&path)
+                .open(path)
+            {
+                Ok(f) => Ok(f),
+                // 恢复路径:文件在但读不出 token(手工截断过,或上次建
+                // 后没写成崩了)——不能让一个空文件把 serve 永久锁死:
+                // 0600 截断重写,新 token 打印出来让用户重新分发
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(path)
+                }
+                Err(e) => Err(e),
+            }
         }
         #[cfg(not(unix))]
         {
-            std::fs::OpenOptions::new()
+            match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&path)
+                .open(path)
+            {
+                Ok(f) => Ok(f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(path)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
-    .with_context(|| format!("cannot create token file {}", path.display()))?;
+    .with_context(|| format!("cannot create or reset token file {}", path.display()))?;
     f.write_all(token.as_bytes())?;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     println!(
         "{}",
         crate::pick_s(
@@ -351,5 +382,33 @@ mod tests {
                 .hostname,
             "serve-e2e"
         );
+    }
+
+    /// 崩溃/手工截断留下的空 token 文件:恢复成新 token,而不是永久锁死
+    #[test]
+    fn empty_token_file_is_reset_not_fatal() {
+        let dir = std::env::temp_dir().join(format!("ltop-serve-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("serve-token");
+        // 建了文件但内容没写成(空)
+        std::fs::write(&p, "").unwrap();
+        let t = ensure_token_at(&p, false).expect("empty file must be reset, not fatal");
+        assert_eq!(t.len(), 32);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), t);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "重写路径也要 0600");
+        }
+        // 只有空白同样按"无 token"处理
+        std::fs::write(&p, "   \n").unwrap();
+        let t2 = ensure_token_at(&p, false).unwrap();
+        assert_eq!(t2.len(), 32);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), t2);
+        // 常规路径:已有内容直接读回,不重写
+        std::fs::write(&p, "abcd").unwrap();
+        assert_eq!(ensure_token_at(&p, false).unwrap(), "abcd");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
