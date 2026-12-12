@@ -70,7 +70,13 @@ pub fn parse_rate(s: &str) -> Option<f64> {
         };
         (&t[..t.len() - if m == 1.0 { 0 } else { 1 }], m)
     };
-    num.trim().parse::<f64>().ok().map(|v| v * mult)
+    // 阈值必须为正:0 或负数 = 永远成立的规则,静默进引擎只会制造一条
+    // 天天响的告警。拒绝后整行落 bad_alerts,启动时有警告
+    num.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|v| v * mult)
+        .filter(|v| *v > 0.0)
 }
 
 /// 阈值的规范展示(自动挑单位,整数商不带小数;规则原文回写用)
@@ -593,6 +599,9 @@ mod tests {
         assert_eq!(parse_rate("10 KB"), Some(10_000.0));
         assert_eq!(parse_rate("abc"), None);
         assert_eq!(parse_rate(""), None);
+        // 非正阈值一律拒绝:0/负数 = 永远成立的规则
+        assert_eq!(parse_rate("0"), None);
+        assert_eq!(parse_rate("-5M"), None);
         assert_eq!(rate_str(50_000_000.0), "50M");
         assert_eq!(rate_str(1_000_000.0), "1M");
         assert_eq!(rate_str(1500.0), "1.5K");
