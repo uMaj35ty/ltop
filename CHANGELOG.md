@@ -96,6 +96,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Resolved notifications now name the rule**, not just the node —
+  with several rules on one node, `已解除:node(alert node tx > 1G)` says
+  which one recovered.
+- **The fleet TUI `q` closes an open popup first** instead of quitting
+  the whole view (the main TUI's habit); quit is still `q` on the empty
+  state and `Ctrl-C`. A click that closes a popup no longer counts as
+  the first half of a double-click, so the immediate second click on the
+  same row cannot reopen the popup it just closed.
+- **A resolved alert no longer leaves a dead selection** in ³alerts:
+  with the box focused and the selected key gone from the list (alert
+  recovered), the view re-anchors to the first row instead of showing no
+  highlight and silently ignoring Enter.
+- **The ¹fleet status strip (the stack legend) degrades whole entries**:
+  nodes that do not fit are dropped entirely with a dim `+N` marker
+  instead of clipping the next name mid-word.
+- **fleet.conf survives the machine losing power**: the atomic write
+  fsyncs the temp file before the rename, so a crash can no longer
+  rename an empty or half-written file into place.
+- **Hand-written inline comments on `transport`/`port` (and the free-text
+  `cmd`/`token`) lines survive `--save`**: the original line is kept and
+  re-emitted verbatim as long as its parsed value still matches the
+  node's state; once a value changes, the canonical form replaces it.
+  (Orphan lines already kept their raw form.)
+- **Config lines that cannot work warn at startup** instead of failing
+  silently: a non-numeric `interval`, an unknown `master` value, an
+  unparseable `transport`/`port`, a duplicate known key (the later line
+  wins), and an unreadable fleet.conf (defaults used) all print one
+  stderr line each; the original line stays in the file.
+- **Rate thresholds must be positive**: `alert node rx > -5M` (or `> 0`)
+  — an always-firing rule — is rejected and lands in the warned
+  "unrecognized alert line" bucket instead of silently firing forever.
+- **`fleet setup`'s copy-paste fallback lines quote the target**: the
+  printed `ssh <target> …` and `ltop fleet --host <target> --save` lines
+  wrap anything outside the plain host charset in single quotes, so a
+  target with spaces or shell metacharacters pastes safely.
 - **The shipped `ltop-serve.user.service` could not do its first start**:
   `ProtectSystem=strict` + `ProtectHome=read-only` left the token dir
   unwritable, so `ltop serve` exited EROFS and `Restart=on-failure`

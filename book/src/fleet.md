@@ -93,6 +93,8 @@ zoom the focused box.
   process to the clipboard (OSC 52) — ltop only *copies* the command, your
   terminal executes it
 - **h** / **?** help, **esc** close popups / leave zoom, **q** quit
+  (with a popup open, `q` closes the popup first — same habit as the
+  main view)
 
 Nodes appear in the table from the first frame (`…` until their first
 round lands). A failed row blanks its numbers and explains itself in
