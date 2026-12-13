@@ -87,6 +87,9 @@ zoom the focused box.
   snapshot
 - **s** cycle sort: config order → rx → tx → procs → conns (descending,
   failed nodes sink)
+- **n** cycle the ¹fleet graph: stacked per-node bands → hybrid (bands +
+  a Σ trace line riding the top) → plain Σ line; with more than eight
+  alive nodes every mode renders the plain Σ line
 - **space** pause / resume background polling, **r** pull one round now
 - **- / +** poll interval: shorter / longer (stepped 1 s … 60 s)
 - **c** copy `ssh <node> 'kill <pid>'` for the selected node's most active

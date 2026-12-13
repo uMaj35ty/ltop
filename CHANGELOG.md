@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **¹fleet graph modes (`n`)**: the Σ chart cycles stacked per-node
+  bands → hybrid (bands + a Σ trace line riding the top, the main
+  monitor's hybrid treatment applied to the stacked chart) → a plain Σ
+  line; with more than eight alive nodes every mode renders the plain
+  Σ line. The header shows the current mode (`n graph …`) and the help
+  lists the key.
+
 - **`ltop fleet` — SSH multi-node aggregation** (0.3.0-beta branch): the
   manager polls each node's `ltop --json` (schema v1, additive-only
   contract; nodes need any ltop ≥ 0.2.3, no new software) and aggregates

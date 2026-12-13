@@ -663,11 +663,15 @@ mod block_tests {
 /// 阻尼峰值,段和即 Σ。格子颜色 = 格内点数最多的段(并列取更靠下的
 /// 段);一格一色,段间边界允许有一格的混色近似。与 braille_graph
 /// 不同,这里不看 GraphMode——堆叠本身就是面积语义,一律实心渲染。
+/// 堆叠盲文图(`line` = Some(线色) 时为 hybrid 形态:沿总顶界
+/// boundary[s][n] 画一条 2 点粗的插值折线);线点所在格整格用线色——盲文
+/// 字符一格一色,线骑在堆叠顶上时,该格的段点会被线色盖住
 pub(crate) fn braille_stacked(
     series: &[(Vec<f64>, Color)],
     width: usize,
     height: usize,
     max: f64,
+    line: Option<Color>,
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
     let height = height.max(1);
@@ -708,13 +712,45 @@ pub(crate) fn braille_stacked(
         })
         .collect();
 
+    // Σ 描线(line=Some):沿总顶界 boundary[s][n] 的插值折线,2 点粗,
+    // 与主监视器 hybrid 同款;样本 s 占子格 s(左子列=偶数样本)
+    let mut line_dots: Vec<Vec<bool>> = Vec::new();
+    if line.is_some() {
+        let mut dots = vec![vec![false; dots_h]; width];
+        let mut prev: Option<(usize, usize)> = None;
+        let mut last;
+        for s in 0..width {
+            let y = boundary[s][n].min(dots_h - 1);
+            if let Some((ps, py)) = prev {
+                last = py;
+                for (ss, col) in dots.iter_mut().enumerate().take(s + 1).skip(ps + 1) {
+                    let t = (ss - ps) as f32 / (s - ps) as f32;
+                    let yy = (py as f32 + (y as f32 - py as f32) * t).round() as usize;
+                    for y2 in last.min(yy)..=last.max(yy) {
+                        col[y2.min(dots_h - 1)] = true;
+                    }
+                    last = yy;
+                }
+            }
+            dots[s][y] = true;
+            if y + 1 < dots_h {
+                dots[s][y + 1] = true;
+            }
+            prev = Some((s, y));
+        }
+        line_dots = dots;
+    }
+
     let mut out = Vec::with_capacity(height);
     for l in 0..height {
         let mut spans: Vec<Span> = Vec::new();
-        let mut run: Option<(usize, String)> = None;
+        // run 键 = (段索引, 是否线格):线格必须独立成段,否则会被并进
+        // 段色 run 用错色
+        let mut run: Option<(usize, bool, String)> = None;
         for c in 0..width {
             let mut bits = 0u32;
             let mut per = vec![0u32; n];
+            let mut line_here = false;
             let samples = [
                 (X0, if c == 0 { None } else { Some(c - 1) }), // 基线空位
                 (X1, Some(c)),
@@ -723,6 +759,12 @@ pub(crate) fn braille_stacked(
                 let Some(s) = s else { continue };
                 for (j, &xb) in xbits.iter().enumerate() {
                     let y = dots_h - 1 - (l * 4 + j); // 自底向上的点行
+                    if !line_dots.is_empty() && line_dots[s][y] {
+                        // Σ 线点优先占位:总顶界的轨迹比段的边界更值得显示
+                        bits |= xb;
+                        line_here = true;
+                        continue;
+                    }
                     for k in 0..n {
                         if y < boundary[s][k + 1] {
                             bits |= xb;
@@ -742,17 +784,27 @@ pub(crate) fn braille_stacked(
             }
             let ch = char::from_u32(0x2800 + bits).unwrap_or(' ');
             match &mut run {
-                Some((k, buf)) if *k == band => buf.push(ch),
+                Some((k, lflag, buf)) if *k == band && *lflag == line_here => buf.push(ch),
                 _ => {
-                    if let Some((k, buf)) = run.take() {
-                        spans.push(Span::styled(buf, Style::new().fg(series[k].1)));
+                    if let Some((k, lflag, buf)) = run.take() {
+                        let col = if lflag {
+                            line.unwrap_or(series[k].1)
+                        } else {
+                            series[k].1
+                        };
+                        spans.push(Span::styled(buf, Style::new().fg(col)));
                     }
-                    run = Some((band, ch.to_string()));
+                    run = Some((band, line_here, ch.to_string()));
                 }
             }
         }
-        if let Some((k, buf)) = run.take() {
-            spans.push(Span::styled(buf, Style::new().fg(series[k].1)));
+        if let Some((k, lflag, buf)) = run.take() {
+            let col = if lflag {
+                line.unwrap_or(series[k].1)
+            } else {
+                series[k].1
+            };
+            spans.push(Span::styled(buf, Style::new().fg(col)));
         }
         out.push(Line::from(spans));
     }
@@ -793,7 +845,7 @@ mod stacked_tests {
         // 高 2(8 点),max=100:a=b=50 → 各 4 点;a 在底、b 叠上。
         // 左列=前样本(c=0 是基线空位),右列=本样本
         let (a, b) = (Color::Green, Color::Cyan);
-        let lines = braille_stacked(&[(vec![50.0; 4], a), (vec![50.0; 4], b)], 4, 2, 100.0);
+        let lines = braille_stacked(&[(vec![50.0; 4], a), (vec![50.0; 4], b)], 4, 2, 100.0, None);
         assert_eq!(lines.len(), 2);
         let cs = cells(&lines, &[a, b]);
         // 底行:char0 右列满(⢸),之后左右都满(⣿)——全是段 a
@@ -811,7 +863,13 @@ mod stacked_tests {
     fn stacked_left_pads_short_series() {
         // b 的历史只有 2 个样本:前两列只有 a 的带,后两列 b 才叠上来
         let (a, b) = (Color::Green, Color::Cyan);
-        let lines = braille_stacked(&[(vec![50.0; 4], a), (vec![50.0, 50.0], b)], 4, 2, 100.0);
+        let lines = braille_stacked(
+            &[(vec![50.0; 4], a), (vec![50.0, 50.0], b)],
+            4,
+            2,
+            100.0,
+            None,
+        );
         let cs = cells(&lines, &[a, b]);
         // 底行:全程都是 a(⢸⣿⣿⣿)
         assert_eq!(flat(&lines[1]), "⢸⣿⣿⣿");
@@ -826,12 +884,12 @@ mod stacked_tests {
     fn stacked_boundary_uses_cumulative_rounding() {
         let (a, b) = (Color::Green, Color::Cyan);
         // a=b=30,max=60:各 4 点;宽度 2
-        let lines = braille_stacked(&[(vec![30.0; 2], a), (vec![30.0; 2], b)], 2, 2, 60.0);
+        let lines = braille_stacked(&[(vec![30.0; 2], a), (vec![30.0; 2], b)], 2, 2, 60.0, None);
         let cs = cells(&lines, &[a, b]);
         assert_eq!(cs[1][0], (0, '\u{28b8}'), "底行:段 a");
         assert_eq!(cs[0][0], (1, '\u{28b8}'), "顶行:段 b");
         // a=0 b=100:b 独占全部点
-        let lines = braille_stacked(&[(vec![0.0; 2], a), (vec![100.0; 2], b)], 2, 2, 100.0);
+        let lines = braille_stacked(&[(vec![0.0; 2], a), (vec![100.0; 2], b)], 2, 2, 100.0, None);
         let cs = cells(&lines, &[a, b]);
         assert!(cs.iter().all(|row| row.iter().all(|(k, _)| *k == 1)));
     }
@@ -845,6 +903,7 @@ mod stacked_tests {
             1,
             2,
             3.0,
+            None,
         );
         let cs = cells(&lines, &[a, b, c]);
         // 底行 4 点:y0-2 在 a,y3 落 b → 多数段 a(⢸ = 右列满,左列是基线)
@@ -854,10 +913,38 @@ mod stacked_tests {
     }
 
     #[test]
+    fn hybrid_overlay_recolors_cells_on_the_total_trace() {
+        // 堆叠 + 描线(数据不贴顶,阻尼峰值>当前值的真实形态):线点所在
+        // 格换线色,段色的格子仍在(描线不许吞图)。height=4 时 a 占 y0-4、
+        // b 占 y5-9、Σ 线在 y9-10——中段字符三类并存
+        let (a, b, line) = (Color::Green, Color::Cyan, Color::Red);
+        let plain = braille_stacked(&[(vec![60.0; 4], a), (vec![60.0; 4], b)], 4, 4, 200.0, None);
+        let hybrid = braille_stacked(
+            &[(vec![60.0; 4], a), (vec![60.0; 4], b)],
+            4,
+            4,
+            200.0,
+            Some(line),
+        );
+        let cp = cells(&plain, &[a, b, line]);
+        let ch = cells(&hybrid, &[a, b, line]);
+        // 线色字符存在(hybrid 独有)
+        assert!(
+            ch.iter().flatten().any(|&(k, _)| k == 2),
+            "描线格必须用线色出现"
+        );
+        // 纯堆叠里没有线色
+        assert!(cp.iter().flatten().all(|&(k, _)| k != 2));
+        // 描线不许吞图:两段色的格子都还在
+        assert!(ch.iter().flatten().any(|&(k, _)| k == 0));
+        assert!(ch.iter().flatten().any(|&(k, _)| k == 1));
+    }
+
+    #[test]
     fn stacked_zero_max_and_empty_series_are_safe() {
         let (a, _b) = (Color::Green, Color::Cyan);
         // max 传 0(理论上不该发生):不崩,按 1 处理
-        let lines = braille_stacked(&[(vec![5.0; 2], a)], 2, 2, 0.0);
+        let lines = braille_stacked(&[(vec![5.0; 2], a)], 2, 2, 0.0, None);
         assert_eq!(lines.len(), 2);
         assert_eq!(
             flat(&lines[1]),
@@ -865,11 +952,11 @@ mod stacked_tests {
             "max=0 钳成 1:数据全到顶界"
         );
         // 空系列表:全空行
-        let lines = braille_stacked(&[], 3, 2, 100.0);
+        let lines = braille_stacked(&[], 3, 2, 100.0, None);
         assert_eq!(lines.len(), 2);
         assert!(lines.iter().all(|l| flat(l).chars().all(|c| c == ' ')));
         // 有限性:inf 数据被钳到顶界,不产生异常位(char0 左列是基线)
-        let lines = braille_stacked(&[(vec![f64::INFINITY; 2], a)], 2, 2, 100.0);
+        let lines = braille_stacked(&[(vec![f64::INFINITY; 2], a)], 2, 2, 100.0, None);
         assert_eq!(flat(&lines[1]), "\u{28b8}\u{28ff}");
     }
 }

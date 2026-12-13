@@ -1171,6 +1171,8 @@ fn run_tui(
                     ui.help_scroll = 0;
                 }
                 KeyCode::Char('s') => ui.sort = ui.sort.next(),
+                // Σ 图形态:stack(色带)→ hybrid(色带+Σ 描线)→ line(纯线)
+                KeyCode::Char('n') => ui.sum_mode = ui.sum_mode.next(),
                 KeyCode::Char(' ') => {
                     ui.paused = !ui.paused;
                     ctl.pause.store(ui.paused, Ordering::Relaxed);

@@ -401,8 +401,10 @@ pub struct UiState {
     pub focus: usize,
     /// z 键放大中的盒子(独占主区)
     pub zoom: Option<usize>,
-    /// Σ 走线的画法:跟随主 config 的 graph_net
+    /// Σ 走线的画法:跟随主 config 的 graph_net(只管 line 回落形态)
     pub graph: GraphMode,
+    /// ¹fleet Σ 形态(n 循环):stack/hybrid 走堆叠色带,line 才放弃
+    pub sum_mode: SumMode,
     /// 各盒子的滚动偏移(nodes 的偏移跟着选中行走,alerts 由 ↑↓/选中推)
     pub scroll: [usize; BOX_COUNT],
     /// ³alerts 选中行(锚 key,与 sel_target 同款防跳行;None = 未选)
@@ -437,6 +439,7 @@ impl UiState {
             focus: BOX_NODES,
             zoom: None,
             graph: Config::load().graph_net,
+            sum_mode: SumMode::Stack,
             scroll: [0; BOX_COUNT],
             sel_alert: None,
             alert_detail: None,
@@ -620,6 +623,34 @@ pub enum SortMode {
     Tx,
     Procs,
     Conns,
+}
+
+/// ¹fleet Σ 图形态:n 键循环;stack/hybrid 走堆叠色带(1..=8 节点),
+/// line 走纯 Σ 线(与 >8 节点回落同一条 braille_graph 路)。
+/// hybrid = 色带顶部叠一条 Σ 描线(总量轨迹,主监视器 hybrid 同款)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SumMode {
+    Stack,
+    Hybrid,
+    Line,
+}
+
+impl SumMode {
+    pub fn next(self) -> Self {
+        match self {
+            SumMode::Stack => SumMode::Hybrid,
+            SumMode::Hybrid => SumMode::Line,
+            SumMode::Line => SumMode::Stack,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SumMode::Stack => "stack",
+            SumMode::Hybrid => "hybrid",
+            SumMode::Line => "line",
+        }
+    }
 }
 
 impl SortMode {
@@ -902,6 +933,10 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
         text_s(format!("poll {}s", view.interval)),
         key_span("+"),
     ]);
+    rest.push(vec![
+        key_span("n"),
+        text_s(format!("graph {}", ui.sum_mode.label())),
+    ]);
     let inner = box_frame(
         f,
         area,
@@ -1008,7 +1043,7 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
             stacked: tx_st,
         },
     ] {
-        draw_plot(f, p, ui.graph);
+        draw_plot(f, p, ui.sum_mode, ui.graph);
     }
 }
 
@@ -1135,7 +1170,7 @@ fn stack_bands(view: &UiView) -> Option<(Bands, Bands, HashMap<String, Color>)> 
 }
 
 /// 一段 Σ 走线:`▼ RX 15.7KiB/s  peak 120KiB/s` 行头 + 盲文图
-fn draw_plot(f: &mut Frame, p: Plot<'_>, mode: GraphMode) {
+fn draw_plot(f: &mut Frame, p: Plot<'_>, sum: SumMode, mode: GraphMode) {
     let Plot {
         head,
         graph,
@@ -1163,14 +1198,23 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, mode: GraphMode) {
         ])),
         head,
     );
-    // 堆叠:每节点一段身份色,缩放仍用 Σ 的阻尼峰值;回落态走原 Σ 单系列
-    let lines = match &stacked {
-        Some(bands) if !bands.is_empty() => crate::ui::graph::braille_stacked(
-            bands,
-            graph.width as usize,
-            graph.height as usize,
-            GRAPH_FLOOR.max(peak),
-        ),
+    // 堆叠:每节点一段身份色,缩放仍用 Σ 的阻尼峰值;line 形态才放弃
+    // 色带;hybrid 在色带顶部叠一条本系列色的 Σ 描线
+    let lines = match (&stacked, sum) {
+        (Some(bands), s) if !bands.is_empty() && s != SumMode::Line => {
+            let line = if s == SumMode::Hybrid {
+                Some(col)
+            } else {
+                None
+            };
+            crate::ui::graph::braille_stacked(
+                bands,
+                graph.width as usize,
+                graph.height as usize,
+                GRAPH_FLOOR.max(peak),
+                line,
+            )
+        }
         _ => braille_graph(
             hist,
             graph.width as usize,
@@ -1847,6 +1891,10 @@ pub fn footer_spans(ui: &UiState, zh: bool, max_w: usize) -> Vec<Span<'static>> 
             key("↑↓", &tr("select", "选择")),
             key("enter", &tr("detail", "详情")),
             key("s", &format!("{}:{}", tr("order", "排序"), ui.sort.label())),
+            key(
+                "n",
+                &format!("{}:{}", tr("graph", "图"), ui.sum_mode.label()),
+            ),
             key("space", &tr("pause", "暂停")),
             key("Tab", ui.layout.label()),
             key("q", &tr("quit", "退出")),
@@ -2339,6 +2387,20 @@ fn popup(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sum_mode_cycles_stack_hybrid_line_back_to_stack() {
+        let m = super::SumMode::Stack;
+        assert_eq!(m.next().label(), "hybrid", "stack 的下一站是 hybrid");
+        assert_eq!(m.next().next().label(), "line");
+        assert_eq!(
+            m.next().next().next(),
+            super::SumMode::Stack,
+            "循环回 stack"
+        );
+        // 默认形态 = stack(现状色带,行为不变)
+        assert_eq!(super::UiState::new().sum_mode, super::SumMode::Stack);
+    }
+
     #[test]
     fn close_modal_clears_everything_including_the_double_click_window() {
         let mut ui = UiState::new();
