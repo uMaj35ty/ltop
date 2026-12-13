@@ -810,6 +810,22 @@ mod tests {
     }
 
     #[test]
+    fn merge_hosts_reports_cap_drops() {
+        // 64 台硬顶:多出来的 CLI 主机返回计数,不进表
+        let mut c = FleetConf::default();
+        for i in 0..MAX_NODES {
+            c.nodes.push(NodeCfg::ssh(&format!("h{i}")));
+        }
+        let dropped = c.merge_hosts(&[NodeCfg::ssh("extra")]);
+        assert_eq!(dropped, 1, "超容量的 --host 要计数");
+        assert_eq!(c.nodes.len(), MAX_NODES);
+        // 满表内合并已有节点不算丢
+        let dropped = c.merge_hosts(&[NodeCfg::ssh("h0")]);
+        assert_eq!(dropped, 0);
+        assert_eq!(c.nodes.len(), MAX_NODES);
+    }
+
+    #[test]
     fn dash_target_node_lines_are_rejected_but_preserved() {
         // ssh 用 getopt 解析 argv:前导 `-` 的 target 会变成 ssh 自己的
         // 选项,最坏可跑本地 ProxyCommand——拒绝入表,原行保留并警告

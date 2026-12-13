@@ -651,17 +651,17 @@ pub fn run(args: &[String]) -> Result<()> {
     // 之后每一轮都起不来,只能手工修文件
     for n in &conf.nodes {
         if n.transport == cfg::Transport::Http && n.token.is_none() {
+            // target 来自 conf(用户手写,只挡了前导 -):进终端前过 sanitize
+            let t = crate::sanitize_text(&n.target);
             bail!(
                 "{}",
                 crate::pick_s(
                     zh,
                     &format!(
-                        "ltop fleet: node {} uses transport http but has no token — put `token {} = <hex>` in fleet.conf (the token is in the node's ~/.local/state/ltop/serve-token)",
-                        n.target, n.target
+                        "ltop fleet: node {t} uses transport http but has no token — put `token {t} = <hex>` in fleet.conf (the token is in the node's ~/.local/state/ltop/serve-token)",
                     ),
                     &format!(
-                        "ltop fleet: 节点 {} 用了 http 传输但没有 token——在 fleet.conf 写 `token {} = <hex>`(token 在节点 ~/.local/state/ltop/serve-token)",
-                        n.target, n.target
+                        "ltop fleet: 节点 {t} 用了 http 传输但没有 token——在 fleet.conf 写 `token {t} = <hex>`(token 在节点 ~/.local/state/ltop/serve-token)",
                     ),
                 )
             );
@@ -1024,6 +1024,10 @@ fn run_tui(
                         s.view(&want, now, ctl.interval.load(Ordering::Relaxed))
                     })
             };
+            // SIGTERM/SIGHUP:走正常退出路径,终端由守卫还原
+            if crate::term_requested() {
+                return Ok(());
+            }
             // 展示序按当前排序模式算;选中/移动都锚定 target 字符串
             let displayed = ui::sorted_order(&view.order, &view.samples, ui.sort);
             terminal.draw(|f| ui::draw(f, &view, &mut ui, zh))?;
