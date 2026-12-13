@@ -52,6 +52,32 @@ fn parse_snapshot(text: &str) -> anyhow::Result<Snapshot> {
     Ok(snap)
 }
 
+/// serve 的 http 错误 → 失败分类(纯函数,测试钉住):401/403 是
+/// token 不对,5xx 是节点过载/降级(快照本身没坏,别把人引去查 schema),
+/// 其余按坏快照
+fn classify_http_err(e: &str) -> FailKind {
+    // 401/403 才是 token 不对——前缀宽到 "http status 40" 会把 404
+    // (路径错)也报成"token 不一致",把人引去对 token(新测试抓的)
+    if e.starts_with("http status 401") || e.starts_with("http status 403") {
+        FailKind::Auth
+    } else if e.starts_with("http status 5") {
+        FailKind::Overloaded
+    } else if e.contains("exceeds the") {
+        // 对端响应超 8 MiB 封顶:与 ssh 拉取端的 TooBig 同口径
+        FailKind::TooBig
+    } else {
+        FailKind::BadSnapshot
+    }
+}
+
+/// Auth 的 detail 为空(提示行自含指引);其余把状态行带出去
+fn classify_detail(kind: FailKind, e: &str) -> String {
+    match kind {
+        FailKind::Auth => String::new(),
+        _ => e.to_string(),
+    }
+}
+
 /// 拉取并聚合成样本(轮询主路径;延迟 = 管理机侧从发起到收到输出)。
 /// `stop` = UI 退出旗标:置位即 kill 子进程立刻收刀,不等这一轮跑满
 /// (否则按 q 后画面冻到本轮结束,实测节点可达挂住时最长到 timeout)。
@@ -163,27 +189,16 @@ pub fn pull_http(
     }
     match status {
         Some(st) if st.success() => match crate::httpwire::read_response(&out) {
-            // 401/403:token 不匹配——fleet.conf 的 token 与节点 serve-token
-            Err(e) if e.starts_with("http status 40") => NodeRound {
-                sample: failed_parts(&n.target, fail_parts(zh, FailKind::Auth, &n.target, "")),
-                raw: None,
-            },
-            // 5xx:节点 serve 过载/降级(503 busy、预热期不可用)——
-            // 快照本身没坏,归类成"不是快照"会把人引去查 schema
-            Err(e) if e.starts_with("http status 5") => NodeRound {
-                sample: failed_parts(
-                    &n.target,
-                    fail_parts(zh, FailKind::Overloaded, &n.target, &e),
-                ),
-                raw: None,
-            },
-            Err(e) => NodeRound {
-                sample: failed_parts(
-                    &n.target,
-                    fail_parts(zh, FailKind::BadSnapshot, &n.target, &e),
-                ),
-                raw: None,
-            },
+            Err(e) => {
+                let kind = classify_http_err(&e);
+                NodeRound {
+                    sample: failed_parts(
+                        &n.target,
+                        fail_parts(zh, kind, &n.target, &classify_detail(kind, &e)),
+                    ),
+                    raw: None,
+                }
+            }
             Ok(body) => match parse_snapshot(&String::from_utf8_lossy(&body)) {
                 Ok(snap) => NodeRound {
                     sample: aggregate(&n.target, &snap, start.elapsed().as_millis() as u64),
@@ -439,6 +454,26 @@ pub fn pull_raw(target: &str, cmd: &str, timeout: Duration, master: bool) -> Fet
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn http_error_classification_matches_serve_semantics() {
+        use super::classify_http_err;
+        use super::FailKind;
+        // 401/403 = token 不对(提示行自含指引,detail 留空)
+        assert_eq!(classify_http_err("http status 401"), FailKind::Auth);
+        assert_eq!(classify_http_err("http status 403"), FailKind::Auth);
+        // 5xx = 节点过载/降级——快照没坏,不把人引去查 schema
+        assert_eq!(classify_http_err("http status 503"), FailKind::Overloaded);
+        assert_eq!(classify_http_err("http status 500"), FailKind::Overloaded);
+        // 其余(404/畸形响应)按坏快照
+        assert_eq!(classify_http_err("http status 404"), FailKind::BadSnapshot);
+        assert_eq!(classify_http_err("unexpected body"), FailKind::BadSnapshot);
+        assert!(super::classify_detail(FailKind::Auth, "http status 401").is_empty());
+        assert_eq!(
+            super::classify_detail(FailKind::Overloaded, "http status 503"),
+            "http status 503"
+        );
+    }
+
     use super::*;
 
     #[test]

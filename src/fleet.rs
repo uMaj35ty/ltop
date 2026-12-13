@@ -605,6 +605,9 @@ pub fn run(args: &[String]) -> Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    // fleet TUI/CLI 都从这里分发:装上 SIGTERM/SIGHUP 旗标,外部 kill
+    // 走正常退出路径还原终端(主监视器在 lib.rs 装)
+    crate::install_term_flag();
     // `ltop fleet setup <target>`:密钥 doctor,独立路径,不进轮询
     if args.first().map(String::as_str) == Some("setup") {
         return setup::run(&args[1..]);
@@ -649,24 +652,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // token 校验必须在 --save 之前:一次试探性的 `--transport http --save`
     // (忘了 --token)不能把没 token 的 http 节点写进 fleet.conf——写进去
     // 之后每一轮都起不来,只能手工修文件
-    for n in &conf.nodes {
-        if n.transport == cfg::Transport::Http && n.token.is_none() {
-            // target 来自 conf(用户手写,只挡了前导 -):进终端前过 sanitize
-            let t = crate::sanitize_text(&n.target);
-            bail!(
-                "{}",
-                crate::pick_s(
-                    zh,
-                    &format!(
-                        "ltop fleet: node {t} uses transport http but has no token — put `token {t} = <hex>` in fleet.conf (the token is in the node's ~/.local/state/ltop/serve-token)",
-                    ),
-                    &format!(
-                        "ltop fleet: 节点 {t} 用了 http 传输但没有 token——在 fleet.conf 写 `token {t} = <hex>`(token 在节点 ~/.local/state/ltop/serve-token)",
-                    ),
-                )
-            );
-        }
-    }
+    ensure_http_tokens(&conf.nodes, zh)?;
     if opts.save {
         conf.save().map_err(|e| {
             anyhow::anyhow!(
@@ -929,6 +915,30 @@ fn unix_now() -> u64 {
 /// 键位沿用主 TUI 的习惯:↑↓ 选择 / ←→ 换焦点盒 / enter 详情 / s 排序 /
 /// space 暂停 / r 立即刷新 / - + 轮询间隔 / Tab 布局 / 1-3 显隐盒子 /
 /// z 放大 / c 复制 ssh kill 命令(OSC52,只复制不执行)/ h 帮助 / q 退出。
+/// http 节点必须带 token(serve 的 Bearer 门禁没有免认证形态);在
+/// --save 之前调用。target 来自 conf(用户手写,只挡了前导 -):进
+/// 终端前过 sanitize
+fn ensure_http_tokens(nodes: &[cfg::NodeCfg], zh: bool) -> Result<()> {
+    for n in nodes {
+        if n.transport == cfg::Transport::Http && n.token.is_none() {
+            let t = crate::sanitize_text(&n.target);
+            bail!(
+                "{}",
+                crate::pick_s(
+                    zh,
+                    &format!(
+                        "ltop fleet: node {t} uses transport http but has no token — put `token {t} = <hex>` in fleet.conf (the token is in the node's ~/.local/state/ltop/serve-token)",
+                    ),
+                    &format!(
+                        "ltop fleet: 节点 {t} 用了 http 传输但没有 token——在 fleet.conf 写 `token {t} = <hex>`(token 在节点 ~/.local/state/ltop/serve-token)",
+                    ),
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_tui(
     nodes: Vec<cfg::NodeCfg>,
     interval: u64,
@@ -1244,6 +1254,23 @@ fn render(state: &FleetShared, zh: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn http_node_without_token_is_rejected_before_any_save() {
+        let nodes = vec![cfg::NodeCfg::ssh("a"), {
+            let mut n = cfg::NodeCfg::ssh("b");
+            n.transport = cfg::Transport::Http;
+            n.token = None;
+            n
+        }];
+        let err = ensure_http_tokens(&nodes, false).expect_err("没 token 的 http 节点必须被拒");
+        assert!(err.to_string().contains("b"), "报错点名节点: {err}");
+        // 配了 token 的 http 节点放行
+        let mut ok = cfg::NodeCfg::ssh("c");
+        ok.transport = cfg::Transport::Http;
+        ok.token = Some("abcd".into());
+        assert!(ensure_http_tokens(&[ok], false).is_ok());
+    }
+
     use super::*;
 
     fn arglist(v: &[&str]) -> Vec<String> {

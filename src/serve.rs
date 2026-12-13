@@ -170,8 +170,13 @@ pub fn run(args: &[String]) -> Result<()> {
             // read_head 的总时限只在两次 read 之间生效,沉默客户端的
             // 首个 read 会阻塞到 socket timeout——不调短的话 accept
             // 线程每条溢出连接被拖满 5s,滴注连接即可把新连接拖死
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-            crate::httpwire::serve_busy(&mut s);
+            // 应答移到短命线程:accept 线程立刻回头接客——串行排水
+            // 时 70 条溢出连接能把合法客户端拖 3 秒(实弹实测),线程
+            // 各自 500ms 封顶,洪峰下线程数受排水速率自然约束
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                crate::httpwire::serve_busy(&mut s);
+            });
             continue;
         }
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));

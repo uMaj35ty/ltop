@@ -416,18 +416,38 @@ impl Config {
         let Some(path) = Self::path() else {
             return cfg;
         };
-        let Ok(content) = fs::read_to_string(path) else {
-            return cfg;
+        let content = match fs::read(&path).map(String::from_utf8) {
+            Ok(Ok(text)) => text,
+            // 文件在但读不动/不是 UTF-8:出声,不静默当没配置
+            Ok(Err(_)) => {
+                eprintln!(
+                    "ltop: config file is not valid UTF-8 — using defaults ({})",
+                    path.display()
+                );
+                return cfg;
+            }
+            Err(e) => {
+                eprintln!(
+                    "ltop: cannot read config — using defaults ({e}) ({})",
+                    path.display()
+                );
+                return cfg;
+            }
         };
         for line in content.lines() {
             cfg.apply_line(line);
         }
-        // 坏值行出声:静默回落等于"配置没生效"且没人知道(fleet 的同款纪律)
-        for bad in &cfg.bad_lines {
-            let bad = crate::sanitize_text(bad);
-            eprintln!(
-                "ltop: config line not in effect — bad value, default kept (the line stays in the file): {bad}"
-            );
+        // 坏值行出声:静默回落等于"配置没生效"且没人知道(fleet 的同款
+        // 纪律)。Config::load 每次运行会被调多次(App::new/boot),只警
+        // 告一次
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !cfg.bad_lines.is_empty() && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            for bad in &cfg.bad_lines {
+                let bad = crate::sanitize_text(bad);
+                eprintln!(
+                    "ltop: config line not in effect — bad value, default kept (the line stays in the file): {bad}"
+                );
+            }
         }
         cfg
     }
@@ -439,6 +459,44 @@ impl Config {
             return;
         };
         let (k, v) = (k.trim(), v.trim());
+        // 布尔键统一收口:只认 true/false,其余进坏值行(警告+保留)
+        macro_rules! bool_key {
+            ($field:expr) => {{
+                match v {
+                    "true" => $field = true,
+                    "false" => $field = false,
+                    _ => {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
+                }
+            }};
+        }
+        // 枚举键统一收口:值不在 label 集合里 = 坏值行(警告+保留)。
+        // label 必须与 collect 侧 *::label() 一致(conn_sort 的 "proc" 曾
+        // 只写不读——默认一翻就会静默回退,评审轮 8)
+        macro_rules! enum_key {
+            ($field:expr, {$($lit:literal => $variant:expr),* $(,)?}) => {{
+                match v {
+                    $($lit => $field = $variant,)*
+                    _ => {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
+                }
+            }};
+        }
+        macro_rules! num_key {
+            ($field:expr, $ty:ty, $lo:expr, $hi:expr) => {{
+                match v.parse::<$ty>() {
+                    Ok(x) => $field = x.clamp($lo, $hi),
+                    Err(_) => {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
+                }
+            }};
+        }
         match k {
             "lang" => match Lang::parse(v) {
                 Some(x) => self.lang = x,
@@ -455,12 +513,7 @@ impl Config {
                 }
             },
             "tick_ms" => {
-                if let Ok(x) = v.parse::<u64>() {
-                    self.tick_ms = x.clamp(250, 5000);
-                } else {
-                    self.bad_lines.push(line.to_string());
-                    self.extra.push(line.to_string());
-                }
+                num_key!(self.tick_ms, u64, 250, 5000);
             }
             "graph_net" => match parse_graph(v) {
                 Some(x) => self.graph_net = x,
@@ -477,94 +530,107 @@ impl Config {
                 }
             },
             "boxes" => {
-                for (i, c) in v.chars().take(6).enumerate() {
-                    self.boxes[i] = c == '1';
-                }
-                // never allow everything off
-                if !self.boxes.iter().any(|&b| b) {
-                    self.boxes = [true; 6];
-                }
-            }
-            "log_interval_ms" => {
-                if let Ok(x) = v.parse::<u64>() {
-                    self.log_interval_ms = x.clamp(1000, 3_600_000);
+                // 6 位 0/1 之外(长度不对/混入别的字符)按坏值行处理:
+                // all-off 守卫会把用户意图整个吞掉,得让他看见
+                if v.len() == 6 && v.chars().all(|c| c == '0' || c == '1') {
+                    for (i, c) in v.chars().enumerate() {
+                        self.boxes[i] = c == '1';
+                    }
+                    // never allow everything off:全关是用户意图无法兑现
+                    // 的形状,按坏值行出声,不许静默翻成全开
+                    if !self.boxes.iter().any(|&b| b) {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
                 } else {
                     self.bad_lines.push(line.to_string());
                     self.extra.push(line.to_string());
                 }
             }
+            "log_interval_ms" => {
+                num_key!(self.log_interval_ms, u64, 1000, 3_600_000);
+            }
             "log_retention_days" => {
-                if let Ok(x) = v.parse::<u32>() {
-                    self.log_retention_days = x;
-                }
+                num_key!(self.log_retention_days, u32, 0, u32::MAX);
             }
             "sweep_interval_s" => {
-                if let Ok(x) = v.parse::<u64>() {
-                    self.sweep_interval_s = x.clamp(5, 86_400);
-                }
+                num_key!(self.sweep_interval_s, u64, 5, 86_400);
             }
-            "sweep" => self.sweep = v == "true",
-            "log_tracked_only" => self.log_tracked_only = v == "true",
-            "allow_global_kill" => self.allow_global_kill = v == "true",
-            "allow_global_log" => self.allow_global_log = v == "true",
+            "sweep" => {
+                bool_key!(self.sweep);
+            }
+            "log_tracked_only" => {
+                bool_key!(self.log_tracked_only);
+            }
+            "allow_global_kill" => {
+                bool_key!(self.allow_global_kill);
+            }
+            "allow_global_log" => {
+                bool_key!(self.allow_global_log);
+            }
             "lan_sort" => {
-                self.lan_sort = match v {
+                enum_key!(self.lan_sort, {
                     "ip" => LanSort::Ip,
                     "host" => LanSort::Hostname,
                     "mac" => LanSort::Mac,
                     "iface" => LanSort::Iface,
-                    _ => self.lan_sort,
-                }
+                });
             }
-            "tombstone_ttl_ms" => {
-                if let Ok(v) = v.parse() {
-                    self.tombstone_ttl_ms = v;
+            "tombstone_ttl_ms" => match v.parse() {
+                Ok(x) => self.tombstone_ttl_ms = x,
+                Err(_) => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
+            },
+            "proc_expand_default" => {
+                bool_key!(self.proc_expand_default);
             }
-            "proc_expand_default" => self.proc_expand_default = v == "true",
-            "proc_exit_retention_min" => {
-                if let Ok(v) = v.parse() {
-                    self.proc_exit_retention_min = v;
+            "proc_exit_retention_min" => match v.parse() {
+                Ok(x) => self.proc_exit_retention_min = x,
+                Err(_) => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
+            },
+            "net_graph_coupled" => {
+                bool_key!(self.net_graph_coupled);
             }
-            "net_graph_coupled" => self.net_graph_coupled = v == "true",
             "net_graph_scale_ratio" => {
-                if let Ok(v) = v.parse::<u32>() {
-                    self.net_graph_scale_ratio = v.clamp(2, 20);
-                }
+                num_key!(self.net_graph_scale_ratio, u32, 2, 20);
             }
             "theme" => {
                 if !v.is_empty() {
                     self.theme = v.to_string();
                 }
             }
-            "theme_live_follow" => self.theme_live_follow = v == "true",
+            "theme_live_follow" => {
+                bool_key!(self.theme_live_follow);
+            }
             "conn_filter" => {
-                self.conn_filter = match v {
+                enum_key!(self.conn_filter, {
                     "all" => ConnFilter::All,
                     "lan" => ConnFilter::Lan,
                     "tcp" => ConnFilter::Tcp,
                     "udp" => ConnFilter::Udp,
-                    _ => self.conn_filter,
-                }
+                });
             }
             "conn_sort" => {
-                self.conn_sort = match v {
+                enum_key!(self.conn_sort, {
                     "name" => ConnSort::Name,
                     "rate" => ConnSort::Rate,
                     "sum" => ConnSort::Sum,
-                    _ => self.conn_sort,
-                }
+                    "proc" => ConnSort::Proc,
+                });
             }
             "proc_sort" => {
-                self.proc_sort = match v {
+                enum_key!(self.proc_sort, {
                     "name" => ProcSort::Name,
                     "net-sum" => ProcSort::NetSum,
                     "net-rate" => ProcSort::NetRate,
                     "disk-sum" => ProcSort::DiskSum,
                     "disk-rate" => ProcSort::DiskRate,
-                    _ => self.proc_sort,
-                }
+                });
             }
             _ => self.extra.push(line.to_string()),
         }
@@ -664,6 +730,44 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_labels_all_parse_back() {
+        // conn_sort 的 "proc" 曾只写不读(label 是 proc,解析只认
+        // name/rate/sum)——默认一翻就会静默回退所有 proc-sort 用户
+        let c = Config {
+            conn_sort: ConnSort::Proc,
+            ..Default::default()
+        };
+        let text = c.content();
+        let mut back = Config::default();
+        for line in text.lines() {
+            back.apply_line(line);
+        }
+        assert_eq!(
+            back.conn_sort,
+            ConnSort::Proc,
+            "自己写出的 label 必须能读回"
+        );
+        assert!(
+            back.bad_lines.is_empty(),
+            "自己写出的内容不得有坏值行: {:?}",
+            back.bad_lines
+        );
+    }
+
+    #[test]
+    fn bad_bool_and_enum_values_warn_and_stay() {
+        let mut c = Config::default();
+        c.apply_line("sweep = 1");
+        c.apply_line("conn_sort = procx");
+        c.apply_line("boxes = xyz");
+        assert_eq!(c.bad_lines.len(), 3, "{:?}", c.bad_lines);
+        assert!(c.extra.iter().any(|l| l.contains("sweep = 1")));
+        assert!(c.extra.iter().any(|l| l.contains("boxes = xyz")));
+        assert!(c.sweep, "坏值不改动默认");
+        assert!(c.boxes.iter().all(|&b| b), "all-off 守卫保住默认");
+    }
 
     #[test]
     fn content_preserves_extra_lines() {

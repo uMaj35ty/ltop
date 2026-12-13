@@ -435,11 +435,10 @@ impl AlertEngine {
                 if st.active_since.is_some() && holding {
                     st.last_message = tail;
                 }
-                // 迟滞解除。解除通知与 Fire 一样受 settle 门:抖动段的
-                // 两侧都静默(它的 Fire 被压了,解除也吃掉一个预算位的话,
-                // 悬在阈值上的规则每 8s 一个 Clear,20 条预算 3 分钟见底,
-                // 别的规则被静默一小时);真正新段的解除照发。状态照常
-                // 复位,TUI 不受影响
+                // 迟滞解除。解除通知跟着本段是否真的响过走(notified):
+                // 抖动段的两侧都静默,悬在阈值上的规则两侧都花不掉共享
+                // 预算;真正响过(发了 Fire/ReFire)的段必有收尾。状态
+                // 照常复位,TUI 不受影响
                 if st.active_since.is_some() && st.misses >= hyst {
                     st.active_since = None;
                     st.cleared_at = Some(now);
@@ -531,8 +530,9 @@ impl AlertEngine {
             AlertRule::ConnIp(ip) => ip.clone(),
             AlertRule::NewDevice => {
                 // id = "m:<mac>" | "i:<ip>@<iface>":剥掉前缀再展示。
-                // 重提拍 fresh_ids 是空的(设备首见那拍就进了基线)——
-                // 回落到本段上次通告过的设备集,不然重提通知报不出是谁
+                // 防御性回退:Hold(true) 对 new-device 意味着本拍确有新
+                // 设备,fresh_ids 理应非空;这里兜住未来判定改动后
+                // fresh_ids 为空的形状,报出本段上次通告过的设备集
                 let ids: Vec<String> = if fresh_ids.is_empty() {
                     st_last_devices
                         .unwrap_or_default()

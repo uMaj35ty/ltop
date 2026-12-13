@@ -665,14 +665,19 @@ Legacy session-* logs (v1, procs only) go to --replay. Arbitrary queries: jq.",
 
 /// 一行 cells:首列左对齐,其余右对齐,单空格分隔
 fn row(cells: &[String], widths: &[usize]) -> String {
+    use unicode_width::UnicodeWidthStr;
+    // 按显示宽度补位(fmt 的 width 数的是 char,CJK 名字会短算错位——
+    // trunc 已按宽度截好,这里补齐剩余)
     cells
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            let pad = widths[i].saturating_sub(c.width());
+            let fill = " ".repeat(pad);
             if i == 0 {
-                format!("{c:<width$}", width = widths[i])
+                format!("{c}{fill}")
             } else {
-                format!("{c:>width$}", width = widths[i])
+                format!("{fill}{c}")
             }
         })
         .collect::<Vec<_>>()

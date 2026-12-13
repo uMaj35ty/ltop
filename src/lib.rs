@@ -345,7 +345,8 @@ fn setup() -> Result<Tui> {
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
     if let Err(e) = r {
-        let _ = disable_raw_mode();
+        // 全量回滚:alt screen/mouse capture 哪步成了都要撤掉
+        let _ = restore();
         return Err(e.into());
     }
     match Terminal::new(CrosstermBackend::new(stdout())) {
@@ -1148,6 +1149,35 @@ fn prev_scale_ratio(cur: u32) -> u32 {
         .unwrap_or(*SCALE_STEPS.last().unwrap())
 }
 
+/// 点击的屏幕行 → 列表绝对下标(纯函数,测试钉住)。
+/// 选中行在表里占两行(ratatui 把它下面的行整体下移一行):点击落
+/// 在选中行之下时要吃掉这多余的一行,底边框(row == visible)与越界
+/// 一律 None——不许选中屏外的行
+fn click_row_to_index(
+    row: i32,
+    off: usize,
+    sel: Option<usize>,
+    visible: usize,
+    len: usize,
+    two_line: bool,
+) -> Option<usize> {
+    if row < 0 || row as usize >= visible {
+        return None;
+    }
+    let mut abs = off + row as usize;
+    // 选中行占两行的只有 PROCS/CONNS(两行浮层);LAN 单行行不吃位移。
+    // sel 用的是绘制时的可见性(未聚焦 = 不画浮层),映射同源
+    if two_line {
+        if let Some(si) = sel {
+            let sel_line = si.saturating_sub(off);
+            if si >= off && sel_line < visible && row as usize > sel_line {
+                abs = abs.saturating_sub(1);
+            }
+        }
+    }
+    (abs < len).then_some(abs)
+}
+
 fn handle_mouse(app: &mut App, m: &crossterm::event::MouseEvent) {
     use crossterm::event::MouseButton;
     // detail 弹窗打开时接管鼠标:单击字段行移动游标、双击复制字段值、
@@ -1264,33 +1294,37 @@ fn handle_mouse(app: &mut App, m: &crossterm::event::MouseEvent) {
             let mut on_row = false;
             if let Some((idx, rect)) = hit {
                 let row = m.row as i32 - (rect.y as i32 + 2); // border + header
-                let visible = (rect.height as usize).saturating_sub(3).max(1);
-                // 底边框不许选中屏外行
-                if row >= 0 && (row as usize) < visible {
-                    // 与绘制同源:off 以可见行数封顶(旧版用未封顶的 scroll,
-                    // 滚到底后点击错位)。选中行占两行,ratatui 把它下面的
-                    // 行整体下移一行——点中它下方的行要吃掉这多余的一行
-                    let off = ui::clamped_offset(app, idx, visible);
-                    let mut abs = off + row as usize;
-                    if let Some(si) = app.sel[idx] {
-                        let sel_line = si.saturating_sub(off);
-                        if si >= off && sel_line < visible && row as usize > sel_line {
-                            abs = abs.saturating_sub(1);
-                        }
+                                                              // mac 隐私提示占一行:LAN 的可视行数少一行(draw 同源),
+                                                              // 不然底行边界对不上,提示行能映射到邻居
+                let extra = if idx == app::BOX_LAN && app.lan.arp_blocked {
+                    1
+                } else {
+                    0
+                };
+                let visible = (rect.height as usize).saturating_sub(3 + extra).max(1);
+                let off = ui::clamped_offset(app, idx, visible);
+                // 未聚焦的盒不画两行选中浮层(draw 同源):映射的 sel 置 None
+                let draw_sel = if app.focus[idx] { app.sel[idx] } else { None };
+                let two_line = matches!(idx, app::BOX_PROCS | app::BOX_CONNS);
+                if let Some(abs) = click_row_to_index(
+                    row,
+                    off,
+                    draw_sel,
+                    visible,
+                    ui::list_len(app, idx),
+                    two_line,
+                ) {
+                    app.sel[idx] = Some(abs);
+                    // 单焦点:点亮一个盒即熄灭其余(与 p/c/l 键同语义)
+                    for (b, f) in app.focus.iter_mut().enumerate() {
+                        *f = b == idx;
                     }
-                    if abs < ui::list_len(app, idx) {
-                        app.sel[idx] = Some(abs);
-                        // 单焦点:点亮一个盒即熄灭其余(与 p/c/l 键同语义)
-                        for (b, f) in app.focus.iter_mut().enumerate() {
-                            *f = b == idx;
-                        }
-                        app.last_focus = idx;
-                        on_row = true;
-                        // 点击聚合父行:选中同时切换展开/折叠
-                        if idx == app::BOX_CONNS && ui::selected_is_agg(app, idx) {
-                            if let Some(key) = ui::selected_agg_key(app, idx) {
-                                ui::toggle_group(app, &key);
-                            }
+                    app.last_focus = idx;
+                    on_row = true;
+                    // 点击聚合父行:选中同时切换展开/折叠
+                    if idx == app::BOX_CONNS && ui::selected_is_agg(app, idx) {
+                        if let Some(key) = ui::selected_agg_key(app, idx) {
+                            ui::toggle_group(app, &key);
                         }
                     }
                 }
@@ -1743,6 +1777,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn click_row_to_index_accounts_for_the_two_line_selection() {
+        // 无选中:第 k 行屏幕位置就是第 k 项
+        assert_eq!(click_row_to_index(0, 0, None, 10, 20, true), Some(0));
+        assert_eq!(click_row_to_index(3, 0, None, 10, 20, true), Some(3));
+        // 选中项在屏幕内且点击在它下方:吃掉两行选中多出来的那一行
+        assert_eq!(click_row_to_index(7, 0, Some(5), 10, 20, true), Some(6));
+        // 点击选中行自己的两行:仍是它自己
+        assert_eq!(click_row_to_index(5, 0, Some(5), 10, 20, true), Some(5));
+        assert_eq!(click_row_to_index(6, 0, Some(5), 10, 20, true), Some(5));
+        // 点击在选中行上方:不受影响
+        assert_eq!(click_row_to_index(2, 0, Some(5), 10, 20, true), Some(2));
+        // 选中项滚出屏幕上方:不产生位移
+        assert_eq!(click_row_to_index(3, 5, Some(2), 10, 20, true), Some(8));
+        // 单行盒(LAN):不吃位移
+        assert_eq!(click_row_to_index(7, 0, Some(5), 10, 20, false), Some(7));
+        // 底边框(row == visible)与负行:None,不许选中屏外行
+        assert_eq!(click_row_to_index(10, 0, None, 10, 20, true), None);
+        assert_eq!(click_row_to_index(-1, 0, None, 10, 20, true), None);
+        // 越界(列表末尾之外)
+        assert_eq!(click_row_to_index(9, 0, None, 10, 5, true), None);
+    }
+
+    #[test]
     fn detail_popup_smoke_and_hit_test_outside_on_empty_data() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -1982,13 +2039,6 @@ mod tests {
                 .iter()
                 .any(|m| m.pid == pid && m.comm == name)
         }
-    }
-
-    /// 找一个 comm == name 且非 exclude 的存活 pid
-    fn find_running(name: &str, exclude: u32) -> Option<u32> {
-        all_pids()
-            .into_iter()
-            .find(|&p| p != exclude && pid_runs(p, name))
     }
 
     #[test]
@@ -2398,10 +2448,14 @@ mod tests {
         use crate::collect::proc::ProcRow;
         use crossterm::event::KeyCode;
 
+        // 唯一 marker(30.531):find_running 按 comm="sleep" 匹配,并行
+        // 测试里 start_cmd_launches_detached 也养着 sleep——按 cmdline
+        // 里的独特时长认领,不许认错进程
+        let marker = "30.531";
         let mut child = std::process::Command::new("sleep")
-            .arg("31")
+            .arg(marker)
             .spawn()
-            .expect("spawn sleep 31");
+            .expect("spawn sleep 30.531");
         let pid = child.id();
         let mut app = App::new(None);
         app.proc.procs.push(ProcRow {
@@ -2421,7 +2475,7 @@ mod tests {
             disk_wr: 0.0,
             uptime_s: None,
             alive: true,
-            cmdline: Some(vec!["sleep".into(), "31".into()]),
+            cmdline: Some(vec!["sleep".into(), "30.531".into()]),
         });
         app.menu = MenuState::Detail(app::BOX_PROCS, u64::from(pid));
         handle_key(&mut app, KeyCode::Char('s'), KeyModifiers::empty());
@@ -2449,7 +2503,23 @@ mod tests {
             child.try_wait().expect("poll").is_some(),
             "old instance terminated"
         );
-        let new_pid = find_running("sleep", pid).expect("relaunched sleep must be running");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let new_pid = loop {
+            if std::time::Instant::now() > deadline {
+                panic!("relaunched sleep must be running");
+            }
+            // 按 cmdline 的 marker 扫(排除老 pid):别的测试/user 的
+            // sleep 一律不认
+            if let Some(p) = all_pids().into_iter().find(|&p| {
+                p != pid
+                    && std::fs::read_to_string(format!("/proc/{p}/cmdline"))
+                        .map(|c| c.contains(marker))
+                        .unwrap_or(false)
+            }) {
+                break p;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
         kill_pid(new_pid);
     }
 }

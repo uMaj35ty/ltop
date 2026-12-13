@@ -157,6 +157,7 @@ pub(crate) fn respond_status<S: Write>(s: &mut S, status: u16) {
 fn respond<S: Write>(s: &mut S, status: u16, body: &[u8]) {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         431 => "Request Header Fields Too Large",
@@ -208,6 +209,12 @@ pub(crate) fn read_response(buf: &[u8]) -> Result<Vec<u8>, String> {
     });
     match len {
         Some(n) if n <= body.len() => Ok(body[..n].to_vec()),
+        // 对端声称的正文超过 8 MiB 封顶(读端按 cap 截停):自述原因,
+        // 别让调用方把超限误读成"撕裂响应"
+        Some(n) if n > MAX_BODY => Err(format!(
+            "response exceeds the {} MiB cap ({n})",
+            MAX_BODY / (1024 * 1024)
+        )),
         Some(n) => Err(format!("body shorter than content-length ({n})")),
         None => Ok(body.to_vec()),
     }

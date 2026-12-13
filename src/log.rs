@@ -204,6 +204,30 @@ pub(crate) fn json_str(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_failure_auto_stops_and_records_the_reason() {
+        let dir = std::env::temp_dir().join(format!("ltop-logtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = MonLog::new(Duration::from_millis(1000), 7, "h".into());
+        // 只读句柄:写入必失败(模拟盘满/句柄失效)
+        let path = dir.join("ro.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let ro = std::fs::OpenOptions::new().read(true).open(&path).unwrap();
+        log.file = Some((path.clone(), ro));
+        log.enabled = true;
+        // 用 fleet 的夹具(字段全,免手写 Meta)
+        let snap = crate::fleet::model::fixture::snap("h", 0.0, 0.0);
+        log.write_snapshot_v2(&snap);
+        assert!(!log.enabled, "写失败必须自动停");
+        assert!(
+            log.last_error.as_deref() == Some("write failed"),
+            "原因要落 last_error: {:?}",
+            log.last_error
+        );
+        assert!(log.file.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

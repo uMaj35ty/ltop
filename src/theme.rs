@@ -419,6 +419,20 @@ pub(crate) fn parse_btop_str(content: &str) -> Option<Palette> {
 
 fn parse_hex(s: &str) -> Option<Color> {
     let s = s.trim().trim_start_matches('#');
+    // btop 文档也接受十进制 RGB 三元组("255 255 255"):三个 0-255 的
+    // 十进制数,静默默认会把这种跟随主题整个带歪。带 # 前缀的不进来
+    if !s.contains('#') {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() == 3 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                parts[0].parse::<u8>(),
+                parts[1].parse::<u8>(),
+                parts[2].parse::<u8>(),
+            ) {
+                return Some(Color::Rgb(r, g, b));
+            }
+        }
+    }
     // 主题文件是用户可编辑的:非 ASCII 值按字节 len() 匹配后再定界切片
     // 会落在 char boundary 中间直接 panic(启动早期,panic 钩子尚未安装)
     if !s.is_ascii() {

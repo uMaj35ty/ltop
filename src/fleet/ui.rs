@@ -2338,6 +2338,29 @@ fn popup(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_modal_clears_everything_including_the_double_click_window() {
+        let mut ui = UiState::new();
+        ui.help = true;
+        ui.help_scroll = 3;
+        ui.last_click = Some((std::time::Instant::now(), 5, 5));
+        ui.popup_rect = Some(Rect::new(0, 0, 10, 10));
+        super::close_modal(&mut ui);
+        assert!(!ui.help);
+        assert_eq!(ui.help_scroll, 0);
+        assert!(ui.last_click.is_none(), "键盘关弹窗后双击窗口必须清掉");
+        assert!(ui.popup_rect.is_none());
+        // detail/alert_detail 同一条路径
+        let mut ui = UiState::new();
+        ui.detail = Some("n".into());
+        ui.detail_scroll = 2;
+        ui.alert_detail = Some("k".into());
+        super::close_modal(&mut ui);
+        assert!(ui.detail.is_none() && ui.alert_detail.is_none());
+        assert_eq!(ui.detail_scroll, 0);
+        assert_eq!(ui.alert_detail_scroll, 0);
+    }
+
     use super::*;
     use crate::fleet::model;
     use ratatui::backend::TestBackend;

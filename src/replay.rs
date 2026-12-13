@@ -150,6 +150,11 @@ pub fn load_file(path: &std::path::Path) -> Result<Session> {
             continue;
         };
         let procs = parse_procs(&line);
+        // 撕裂尾行(只写到一半)与完全不是对象内容的行不计样本——
+        // 只要有 "ts" 就算数的话,跟 report 的 skipped 口径对不上
+        if serde_json::from_str::<serde_json::Value>(&line).is_err() {
+            continue;
+        }
         ses.samples += 1;
         let dt = prev_ts.map_or(0, |t| ts.saturating_sub(t));
         let mut net_sum = 0u64;
