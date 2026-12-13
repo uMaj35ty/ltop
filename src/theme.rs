@@ -239,7 +239,7 @@ pub fn init() -> String {
         }
     }
     set(Palette::default(), "dracula");
-    "built-in (dracula fallback)".to_string()
+    "built-in (no explicit theme configured)".to_string()
 }
 
 fn omarchy_candidates() -> Vec<PathBuf> {

@@ -85,9 +85,13 @@ pub fn classify(stderr: &str, exit: Option<i32>) -> FailKind {
         || s.contains("Connection reset by peer")
         // ssh -W 隧道开不出来:节点没跑 serve,或 sshd 拒绝 direct-tcpip
         // (force-command 锁死命令的键与 -W 互斥,给的就是这类文案)。
-        // OpenSSH 的原文是小写 "stdio forwarding request failed: …"
+        // OpenSSH 的原文随版本大小写摇摆:小写 "stdio forwarding
+        // request failed: …" 与首字母大写 "Stdio forwarding request
+        // failed" 都见过
         || s.contains("stdio forwarding request failed")
         || s.contains("stdio forwarding failed")
+        || s.contains("Stdio forwarding request failed")
+        || s.contains("Stdio forwarding failed")
         || s.contains("open failed")
     {
         return FailKind::Unreachable;

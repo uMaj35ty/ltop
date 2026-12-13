@@ -104,6 +104,10 @@ fn parse_setup_args(args: &[String]) -> Result<(String, String)> {
                 cmd = Some(v);
                 i += 1;
             }
+            "-h" | "--help" => {
+                println!("{usage}");
+                std::process::exit(0);
+            }
             a if a.starts_with('-') => bail!("ltop fleet setup: unknown option {a}\n{usage}"),
             a if target.is_none() => target = Some(a.to_string()),
             _ => bail!("{usage}"),
@@ -122,8 +126,12 @@ pub fn run(args: &[String]) -> Result<()> {
     let Some(pubkey) = find_pubkey() else {
         bail!(crate::pick_s(
             zh,
-            "no public key in ~/.ssh — generate one first:\n  ssh-keygen -t ed25519 -C \"ltop fleet\"\nthen re-run: ltop fleet setup ",
-            "~/.ssh 下没有公钥 — 先生成一把:\n  ssh-keygen -t ed25519 -C \"ltop fleet\"\n然后重跑: ltop fleet setup "
+            &format!(
+                "no public key in ~/.ssh — generate one first:\n  ssh-keygen -t ed25519 -C \"ltop fleet\"\nthen re-run: ltop fleet setup {target}"
+            ),
+            &format!(
+                "~/.ssh 下没有公钥 — 先生成一把:\n  ssh-keygen -t ed25519 -C \"ltop fleet\"\n然后重跑: ltop fleet setup {target}"
+            )
         ));
     };
     println!(

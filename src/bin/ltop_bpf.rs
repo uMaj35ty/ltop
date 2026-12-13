@@ -23,7 +23,7 @@ mod imp {
     use std::process::exit;
     use std::time::Duration;
 
-    use anyhow::{bail, Result};
+    use anyhow::{bail, Context, Result};
     use aya::{maps::HashMap, programs::KProbe, Ebpf, Pod};
 
     use ltop::collect::udp::SNAPSHOT_VERSION;
@@ -39,13 +39,15 @@ mod imp {
     unsafe impl Pod for UdpVal {}
 
     /// (program name in the object, kernel symbol, is kretprobe)
-    const PROBES: [(&str, &str, bool); 11] = [
-        ("udp_send", "udp_sendmsg", false),
+    const PROBES: [(&str, &str, bool); 13] = [
+        ("udp_send_entry", "udp_sendmsg", false),
+        ("udp_send_ret", "udp_sendmsg", true),
         ("udp_recv_entry", "udp_recvmsg", false),
         ("udp_recv", "udp_recvmsg", true),
         ("udp6_send", "udpv6_sendmsg", false),
         ("udp6_recv_entry", "udpv6_recvmsg", false),
         ("udp6_recv", "udpv6_recvmsg", true),
+        ("udp6_send_ret", "udpv6_sendmsg", true),
         ("tcp_send_entry", "tcp_sendmsg", false),
         ("tcp_send", "tcp_sendmsg", true),
         ("tcp_recv_entry", "tcp_recvmsg", false),
@@ -82,7 +84,13 @@ mod imp {
         while let Some(a) = args.next() {
             match a.as_str() {
                 "--interval" => {
-                    interval_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(1000);
+                    // 缺参/垃圾值与其他旗标同一待遇:报错退出,不静默回默认
+                    let v = args
+                        .next()
+                        .context("--interval needs a number of milliseconds")?;
+                    interval_ms = v.parse().map_err(|_| {
+                        anyhow::anyhow!("--interval needs a number of milliseconds, got {v:?}")
+                    })?;
                 }
                 "--out" => {
                     if let Some(p) = args.next() {
@@ -206,11 +214,24 @@ Run as root (systemd unit: deploy/ltop-bpf.service).",
         );
 
         loop {
-            let entries = read_map(&mut map)?;
-            let udp_entries = read_map(&mut udpmap)?;
-            let sk_entries = read_map(&mut skmap)?;
-            let ts = now_ms();
-            write_snapshot(&out, &inst, ts, &entries, &udp_entries, &sk_entries)?;
+            // 单拍瞬态错误(读 map 抖了一下)跳过这一拍,守护进程不退——
+            // 退了就是监控静默消失,下一拍多半就好了
+            let tick = (|| -> anyhow::Result<(Vec<_>, Vec<_>, Vec<_>)> {
+                let entries = read_map(&mut map)?;
+                let udp_entries = read_map(&mut udpmap)?;
+                let sk_entries = read_map(&mut skmap)?;
+                let ts = now_ms();
+                write_snapshot(&out, &inst, ts, &entries, &udp_entries, &sk_entries)?;
+                Ok((entries, udp_entries, sk_entries))
+            })();
+            let (entries, _udp_entries, sk_entries) = match tick {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("ltop-bpf: tick skipped: {e}");
+                    std::thread::sleep(interval);
+                    continue;
+                }
+            };
             if once {
                 let (recv, sent): (u64, u64) = entries
                     .iter()

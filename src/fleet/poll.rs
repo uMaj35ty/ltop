@@ -56,14 +56,19 @@ fn parse_snapshot(text: &str) -> anyhow::Result<Snapshot> {
 /// token 不对,5xx 是节点过载/降级(快照本身没坏,别把人引去查 schema),
 /// 其余按坏快照
 fn classify_http_err(e: &str) -> FailKind {
-    // 401/403 才是 token 不对——前缀宽到 "http status 40" 会把 404
-    // (路径错)也报成"token 不一致",把人引去对 token(新测试抓的)
-    if e.starts_with("http status 401") || e.starts_with("http status 403") {
-        FailKind::Auth
-    } else if e.starts_with("http status 5") {
-        FailKind::Overloaded
-    } else if e.contains("exceeds the") {
-        // 对端响应超 8 MiB 封顶:与 ssh 拉取端的 TooBig 同口径
+    // 状态号精确解析:前缀匹配会把 4010-4019/4030-4039 这类敌意状态
+    // 也归成 Auth(评审轮 9);8 MiB 封顶按 ssh 拉取端的 TooBig 口径
+    if let Some(n) = e
+        .strip_prefix("http status ")
+        .and_then(|rest| rest.parse::<u16>().ok())
+    {
+        return match n {
+            401 | 403 => FailKind::Auth,
+            500..=599 => FailKind::Overloaded,
+            _ => FailKind::BadSnapshot,
+        };
+    }
+    if e.contains("exceeds the") {
         FailKind::TooBig
     } else {
         FailKind::BadSnapshot

@@ -63,8 +63,9 @@ Guard rails keep kernel counters honest over a long-running session:
    file can never produce negative or garbage deltas.
 3. **CO-RE, no per-kernel builds.** The single struct-coupled part (walking
    `sk` to the socket inode) uses CO-RE relocations resolved against the
-   kernel BTF at load time. Kernels without BTF still work (Ubuntu 22.04's
-   baseline is verified) — field offsets simply resolve at load.
+   kernel BTF at load time — which means a BTF-less kernel (no
+   `/sys/kernel/btf/vmlinux`) fails the load outright. Kernels from 5.5
+   with BTF enabled are the practical floor; there is no fallback path.
 
 Probes detach automatically on exit — a crashed collector never leaves
 kprobes behind — and register reads pass a 16 MiB value gate so a wild

@@ -644,8 +644,18 @@ pub fn run(args: &[String]) -> Result<()> {
             "{}",
             crate::pick_s(
                 zh,
-                "ltop fleet: no nodes — pass --host or add nodes to ~/.config/ltop/fleet.conf; to set up a node run `ltop fleet setup <target>`",
-                "ltop fleet: 没有节点 — 用 --host 或在 ~/.config/ltop/fleet.conf 添加;配置新节点用 `ltop fleet setup <目标>`"
+                &format!(
+                    "ltop fleet: no nodes — pass --host or add nodes to {}; to set up a node run `ltop fleet setup <target>`",
+                    cfg::FleetConf::path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "~/.config/ltop/fleet.conf".to_string())
+                ),
+                &format!(
+                    "ltop fleet: 没有节点 — 用 --host 或在 {} 添加;配置新节点用 `ltop fleet setup <目标>`",
+                    cfg::FleetConf::path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "~/.config/ltop/fleet.conf".to_string())
+                )
             )
         );
     }

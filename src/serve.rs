@@ -34,10 +34,11 @@ pub fn run(args: &[String]) -> Result<()> {
                 port = args
                     .get(i + 1)
                     .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|p| *p > 0)
                     .context(crate::pick_s(
                         zh,
-                        "ltop serve: --port needs a port number",
-                        "ltop serve: --port 需要一个端口号",
+                        "ltop serve: --port needs a nonzero port number",
+                        "ltop serve: --port 需要一个非零端口号",
                     ))?;
                 i += 1;
             }
@@ -142,6 +143,9 @@ pub fn run(args: &[String]) -> Result<()> {
 
     // 并发连接上限(节点表 64 台,管理机不会开更多并发;超发的 503 由
     // 本线程自己回,不占连接线程)
+    /// busy-503 排水线程的在飞上限(实弹:洪峰下无上限线程 = 放大攻击面)
+    const MAX_DRAIN_THREADS: usize = 64;
+    static DRAIN_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     const MAX_CONNS: usize = 64;
     let live = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -170,13 +174,38 @@ pub fn run(args: &[String]) -> Result<()> {
             // read_head 的总时限只在两次 read 之间生效,沉默客户端的
             // 首个 read 会阻塞到 socket timeout——不调短的话 accept
             // 线程每条溢出连接被拖满 5s,滴注连接即可把新连接拖死
-            // 应答移到短命线程:accept 线程立刻回头接客——串行排水
-            // 时 70 条溢出连接能把合法客户端拖 3 秒(实弹实测),线程
-            // 各自 500ms 封顶,洪峰下线程数受排水速率自然约束
-            std::thread::spawn(move || {
+            // 应答移到短命线程(clone 的 fd):accept 线程立刻回头接客
+            // ——串行排水时 70 条溢出连接能把合法客户端拖 3 秒(实弹
+            // 实测)。在飞上限防洪峰线程放大;满载/创建失败退回串行
+            // 应答(500ms 封顶),绝不阻塞 accept 或 panic 整个 serve
+            let inflight = DRAIN_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+            if inflight >= MAX_DRAIN_THREADS {
+                DRAIN_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                drop(s);
+                continue;
+            }
+            let drain = match s.try_clone() {
+                Ok(c) => c,
+                Err(_) => {
+                    DRAIN_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                    drop(s);
+                    continue;
+                }
+            };
+            let spawned = std::thread::Builder::new()
+                .name("ltop-drain".into())
+                .spawn(move || {
+                    let mut c = drain;
+                    let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+                    crate::httpwire::serve_busy(&mut c);
+                    DRAIN_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                });
+            if spawned.is_err() {
+                DRAIN_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+                // 回退串行应答(有界 500ms):spawn 失败不许 panic accept
                 let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
                 crate::httpwire::serve_busy(&mut s);
-            });
+            }
             continue;
         }
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));

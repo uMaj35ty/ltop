@@ -84,7 +84,11 @@ fn read_head<S: Read>(s: &mut S, deadline: Duration) -> Head {
 pub(crate) fn serve_one<S: Read + Write>(s: &mut S, token: &str, body: &[u8]) -> Served {
     let head = match read_head(s, HEAD_DEADLINE) {
         Head::Complete(t) => t,
+        // 超大头:与 503 同款纪律——先短暂排水再回包。还在发头的客户端
+        // 收不到 431 只会看见 ECONNRESET(实弹实测);500ms 内排不完也
+        // 要把回包送出去
         Head::TooLarge => {
+            let _ = read_head(s, Duration::from_millis(500));
             respond(s, 431, b"request too large\n");
             return Served::BadRequest;
         }

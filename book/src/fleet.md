@@ -190,9 +190,10 @@ node uses, and a fleet can mix ssh and http nodes.
 How the manager reaches a loopback-bound serve: through the same ssh it
 already uses — the pull opens `ssh -W 127.0.0.1:7777 <node>` (stdio
 tunneled to the node's serve port, hardened argv, ControlMaster reuse).
-`--bind` can point serve at a Tailnet or LAN address for direct pulls
-without the ssh hop; the token is then the only gate, and ltop warns
-loudly about non-loopback binds. One sharp edge: the `ssh -W` tunnel
+`--bind` can point serve at a Tailnet or LAN address so other clients
+reach it directly (fleet itself still pulls through the `ssh -W` tunnel
+either way); the token is then the only gate on that exposure, and ltop
+warns loudly about non-loopback binds. One sharp edge: the `ssh -W` tunnel
 needs a *direct-tcpip* channel, which a force-command `authorized_keys`
 line (the `fleet setup` hardening) refuses — use the tunnel with your
 regular key, or keep force-command for the ssh transport and expose

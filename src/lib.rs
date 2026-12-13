@@ -76,11 +76,13 @@ fn early_exit(args: &[String]) -> Option<Result<()>> {
         .skip(1)
         .find(|a| a.starts_with("--") && !known.contains(&a.as_str()))
     {
-        usage_warn(
+        // 全文进 Err 由 main 打一次(usage_warn+Err 的老组合是两行;
+        // exit(1) 在测试进程里会直接杀掉 harness——实测教训)
+        return Some(Err(anyhow::anyhow!(crate::pick_s(
+            crate::cli_lang_zh(),
             &format!("ltop: unknown option {bad} (try --help)"),
             &format!("ltop: 未知选项 {bad}(试 --help)"),
-        );
-        return Some(Err(anyhow::anyhow!("unknown option")));
+        ))));
     }
     None
 }
@@ -237,7 +239,15 @@ pub fn cli_main() -> Result<()> {
                     "ltop: 未知命令 {cmd:?}(可用:watch、report、lan-setup、fleet、serve;试 --help)"
                 ),
             );
-            return Err(anyhow::anyhow!("unknown command"));
+            return Err(anyhow::anyhow!(crate::pick_s(
+                crate::cli_lang_zh(),
+                &format!(
+                    "ltop: unknown command {cmd:?} (subcommands: watch, report, lan-setup, fleet, serve; try --help)"
+                ),
+                &format!(
+                    "ltop: 未知命令 {cmd:?}(可用:watch、report、lan-setup、fleet、serve;试 --help)"
+                ),
+            )));
         }
         _ => {}
     }
@@ -1567,7 +1577,8 @@ pub fn dump(theme_src: &str) -> Result<()> {
     std::thread::sleep(Duration::from_millis(2600));
     app.update();
 
-    println!("== THEME ==\n{theme_src}");
+    // theme 路径来自命令行:进 stdout 前过 sanitize(实弹抓过 ESC 路径)
+    println!("== THEME ==\n{}", crate::sanitize_text(theme_src));
     println!("== NET ==");
     println!("selected: {:?}", app.net.selected);
     for (name, info) in &app.net.ifaces {
@@ -1813,7 +1824,7 @@ mod tests {
         ));
     }
 
-    /// the build-time eBPF object must parse and carry all four probes plus
+    /// the build-time eBPF object must parse and carry all 13 probes plus
     /// the LRU map, so a broken clang output fails tests instead of at runtime
     /// (aya_obj 依赖仅 Linux;mac 构建跳过本测试)
     #[cfg(target_os = "linux")]
@@ -1826,10 +1837,12 @@ mod tests {
         };
         let obj = aya_obj::Object::parse(&bytes).expect("parse eBPF object");
         for name in [
-            "udp_send",
+            "udp_send_entry",
+            "udp_send_ret",
             "udp_recv_entry",
             "udp_recv",
             "udp6_send",
+            "udp6_send_ret",
             "udp6_recv_entry",
             "udp6_recv",
             "tcp_send_entry",
@@ -2520,7 +2533,9 @@ mod tests {
                         let l = l.trim();
                         let (pid_s, cmd) = l.split_once(' ')?;
                         let pid: u32 = pid_s.trim().parse().ok()?;
-                        (pid != child_pid && cmd.contains(marker)).then_some(pid)
+                        // 精确参数匹配:"30.531" 不得认领 "130.531"/时间戳
+                        let args = cmd.split_whitespace().collect::<Vec<_>>();
+                        (pid != child_pid && args.get(1).copied() == Some(marker)).then_some(pid)
                     })
                 });
             if let Some(p) = found {
