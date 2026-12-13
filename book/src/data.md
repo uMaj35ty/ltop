@@ -19,7 +19,7 @@ ltop --schema    # the authoritative field list — versioned with the binary,
                  # never drifts from it
 ```
 
-The snapshot covers five domains: `meta` (version, os, arch,
+The snapshot covers six domains: `meta` (version, os, arch,
 `udp_helper` flag), `net` (per-interface rates and cumulative counters),
 `procs` (per-process network + disk accounting with UDP breakdown),
 `conns` (per-connection sockets), `disk` (capacity/throughput), and `lan`
@@ -47,7 +47,9 @@ ltop watch --duration 10m --proc chrome   # full syntax in `ltop watch --help`
   file.
 - Output defaults to `~/.local/state/ltop/ltop-session-<ts>.jsonl`, separate
   from the TUI monitoring log and exempt from its retention purge; its own
-  `--retention` (default 7 days, `0` = keep forever) prunes at start.
+  `--retention` (default 7 days, `0` = keep forever) prunes at start — the
+  default directory only. An explicit `--out` is yours alone: it is never
+  purged, and watch refuses to overwrite an existing file.
 - Line-by-line appends are crash-safe; no root required.
 - `--proc <name>` focus mode records only matching processes and their
   connections — tracked **by name**, so a restart that changes the pid keeps
@@ -89,7 +91,7 @@ settings panel (`m` → settings) and safe to hand-edit (applies on restart):
 |---|---|---|
 | `lang` | `en` | UI/messages language; `zh` switches all human output to Chinese (JSON keys stay English) |
 | `layout` | classic | start layout (classic/wide/tall) |
-| `tick_ms` | 1000 | refresh interval |
+| `tick_ms` | 2000 | refresh interval |
 | `graph_net` / `graph_disk` | hybrid / centered | default chart style |
 | `boxes` | all on | visible boxes |
 | `log_interval_ms` | 60000 | monitoring log cadence |

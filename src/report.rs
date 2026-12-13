@@ -1212,6 +1212,43 @@ mod tests {
     }
 
     #[test]
+    fn nic_sums_exclude_loopback() {
+        // 与 fleet 聚合同口径:lo 不进 NIC Σ/峰值(回环上同一批字节
+        // rx+tx 双计)。lo 的 session_rx 差 40000、rx_bps 500 都足以
+        // 在混入时改变断言值
+        let iface = |name: &str, rx: u64, tx: u64, rx_bps: f64| -> String {
+            format!(
+                "{{\"name\":\"{name}\",\"operstate\":\"up\",\"speed_mbps\":null,\
+                     \"duplex\":null,\"mac\":\"\",\"addresses\":[],\"rx_bps\":{rx_bps},\
+                     \"tx_bps\":10.0,\"session_rx\":{rx},\"session_tx\":{tx},\
+                     \"alive_rx\":{rx},\"alive_tx\":{tx}}}"
+            )
+        };
+        let mk = |ts: u64, eth_rx: u64, lo_rx: u64, eth_bps: f64, eth_tx: u64| -> String {
+            format!(
+                "{{\"schema\":1,\"meta\":{{\"ts\":{ts}}},\"net\":{{\"selected\":\"eth0\",\
+                 \"interfaces\":[{},{}]}}}}\n",
+                iface("lo", lo_rx, 40000, 500.0),
+                iface("eth0", eth_rx, eth_tx, eth_bps),
+            )
+        };
+        let (snaps, skipped) = load_str(&format!(
+            "{{\"watch_start\":1,\"host\":\"h\"}}\n{}{}",
+            mk(10, 1000, 50_000, 100.0, 10),
+            mk(20, 3000, 90_000, 300.0, 30),
+        ));
+        // 头行在 report 的口径里也计 skipped(与 sample 夹具的 3 一致)
+        assert_eq!(skipped, 1);
+        let r = build(snaps, skipped, PathBuf::from("t"));
+        // eth0: 3000-1000 = 2000(lo 的 40000 不计)
+        assert_eq!(r.nic_rx, 2000);
+        assert_eq!(r.nic_tx, 20);
+        // 峰值取 eth0 的第二拍;lo 的 500 B/s 若混入会偷走峰值
+        assert_eq!(r.peak_ts, 20);
+        assert_eq!(r.peak_rx_bps, 300.0);
+    }
+
+    #[test]
     fn json_summary_stays_small() {
         let r = sample();
         let s = json_summary(&r, DEFAULT_TOP, Fields::ALL);

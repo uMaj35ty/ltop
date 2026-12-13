@@ -220,7 +220,9 @@ Anti-spam is built in: a rule must hold for **2 consecutive rounds**
 (hysteresis) before firing, sends a *resolved* notification when it
 clears, and a rolling window caps everything at 20 notifications per
 hour — fires, refires and resolved notices share that budget, and a
-flapping rule cannot exceed it from the resolve side either. Crossing
+flapping rule cannot exceed it from the resolve side either. A resolved
+notice that the budget did swallow is **owed, not dropped**: it goes out
+on the first beat with budget room. Crossing
 again within one base cooldown of a resolve counts as the same flap: it
 reuses the running backoff instead of firing immediately, so a hovering
 rule cannot starve the other rules' notifications; only a resolve that
@@ -234,7 +236,13 @@ down node cannot crowd new alerts out of the budget; while a node is
 unreachable its snapshot rules freeze (no stale-data refires or clears).
 `alert new-device` is deliberately instant (first sight seeds the
 baseline, so your existing LAN never alarms) and its notification names
-the device. The ¹fleet title shows `⚠ N` while alerts are active, the
+the device. A device that shows up while another device's notification
+is still cooling down is **never dropped on the floor**: it joins the
+next fire/refire message, and if the episode resolves first it is named
+in the resolved notice ("also seen: …"). The per-node baseline caps at
+4096 devices (MAC-randomization floods park there silently); alert
+rules cap at **64** per fleet — over-cap lines warn at startup and stay
+in the file. The ¹fleet title shows `⚠ N` while alerts are active, the
 ³alerts box lists them, and non-tty runs print `⚠ …`/`✓ resolved …` lines. See
 [Security → Fleet](security.md#fleet-ssh-aggregation-030-beta) for why
 notifications never carry raw remote stderr.

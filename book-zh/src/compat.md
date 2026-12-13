@@ -48,6 +48,8 @@ macOS 没有 eBPF; 同样六个盒子读 Apple 原生源:
 
 - socket 计数是**活 socket 上的累计值**，靠抽样: 一个采样周期内完成的
   传输不计入。（eBPF 路径在系统调用处计数，不漏。）
+- 进程详情面板在 macOS 上是**字段子集**: `uid`/`state`/`threads`/`VmRSS`
+  来自 procfs,仅 Linux 有;身份字段(cmdline/exe/cwd)读 Apple 原生源。
 - **系统对非 Apple 签名二进制隐藏部分本地网络**——与"本地网络"隐私开关
   无关: 邻居表枚举为空，单条路由查询返回的 MAC 被脱敏成接口合成地址，
   `getifaddrs` 字节计数冻结（全部与 Apple 签名工具同秒交叉验证过）。

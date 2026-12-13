@@ -535,7 +535,7 @@ fn fmt_units(v: f64, units: &[&str]) -> String {
         u += 1;
     }
     // Compact and width-bounded: no space before the unit, and decimals only
-    // below 10 so a value never exceeds 8 characters ("1023KiB/s"), which lets
+    // below 10 so a value never exceeds 9 characters ("1023KiB/s"), which lets
     // the table columns use fixed widths instead of sampling live content.
     if u == 0 || v >= 100.0 {
         format!("{v:.0}{}", units[u])

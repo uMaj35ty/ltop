@@ -16,7 +16,7 @@ ltop --json      # 结构化快照（约 1.2 秒: 连采两轮，速率字段才
 ltop --schema    # 权威字段表——随二进制版本化，永不漂移
 ```
 
-快照覆盖五个域: `meta`（版本、os、arch、`udp_helper` 标志）、`net`
+快照覆盖六个域: `meta`（版本、os、arch、`udp_helper` 标志）、`net`
 （每接口速率与累计计数）、`procs`（每进程网络+磁盘计费，带 UDP 分解）、
 `conns`（逐连接 socket）、`disk`（容量/吞吐）、`lan`（邻居）。值得知道的
 语义直接标在输出里——比如 macOS 的 MAC 脱敏（启用 `ltop lan-setup` 后即为真值）。
@@ -40,7 +40,8 @@ ltop watch --duration 10m --proc chrome   # 完整语法见 `ltop watch --help`
   并停止）、SIGINT——后者是优雅停: 最后一份快照落盘。
 - 输出默认 `~/.local/state/ltop/ltop-session-<ts>.jsonl`，与 TUI 监控日志
   分开、不受它的保留期清理；自己的 `--retention`（默认 7 天，`0` = 永久）
-  在启动时清理。
+  在启动时清理——只清默认目录。显式 `--out` 是你自己的地盘: 永不清理,
+  且 watch 拒绝覆盖已存在的文件。
 - 逐行追加，崩溃安全；免 root。
 - `--proc <name>` 聚焦模式只记匹配的进程及其连接——**按名追踪**，重启换了
   pid 时间线也不断。
@@ -79,7 +80,7 @@ ltop report <file.jsonl> [--json]
 |---|---|---|
 | `lang` | `en` | 界面/消息语言；`zh` 切中文（JSON 键恒英文） |
 | `layout` | classic | 启动布局（classic/wide/tall） |
-| `tick_ms` | 1000 | 刷新间隔 |
+| `tick_ms` | 2000 | 刷新间隔 |
 | `graph_net` / `graph_disk` | hybrid / centered | 默认图表样式 |
 | `boxes` | 全开 | 可见盒子 |
 | `log_interval_ms` | 60000 | 监控日志节奏 |

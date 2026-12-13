@@ -55,6 +55,9 @@ Documented differences from the Linux path:
 - Socket counters are **cumulative per live socket**, sampled: a transfer
   that completes within one sampling tick is not counted. (The eBPF path
   counts at the syscall and misses nothing.)
+- The process detail panel shows a **field subset on macOS**:
+  `uid`/`state`/`threads`/`VmRSS` come from procfs and are Linux-only;
+  identity fields (cmdline, exe, cwd) read Apple-native sources.
 - **The system hides parts of the local network from binaries that are not
   signed by Apple** — independent of the Local Network privacy toggle: the
   neighbour table enumerates empty, single-entry route queries answer with

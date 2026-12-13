@@ -5,8 +5,13 @@
 //! Compatibility contract: the `schema` field lets consumers branch; fields
 //! are additive-only within a schema version (new keys may appear, existing
 //! keys never change meaning or disappear). Deserialize derives this side so
-//! report can read back what watch/monlog wrote; serde ignores unknown keys,
-//! which is what makes the additive contract work across versions.
+//! report can read back what watch/monlog wrote. Both directions of the
+//! contract hold: serde ignores unknown keys (old binaries read new files),
+//! and every struct is `#[serde(default)]` (new binaries read old files —
+//! missing fields become zero-values). The known cost: a syntactically
+//! valid line missing a whole section deserializes to empty defaults
+//! instead of being rejected — the up-front `schema` check is what still
+//! gates torn/half-written lines.
 
 use serde::{Deserialize, Serialize};
 

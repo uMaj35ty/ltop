@@ -82,9 +82,12 @@ counters-only; `--dump` skips it but truncates values — parse `--json`.
 
 Write volume scales with `--interval`: 1 s ≈ 8 KB/line ≈ 28 MB/h; the 5 s
 default is ~5–6 MB/h. Captures default to `--retention 7` days (purged at
-the next watch start; `0` keeps forever). Long-term recording is the
+the next watch start; `0` keeps forever) — that purge touches the default
+directory only, and an explicit `--out` is never purged or overwritten
+(running watch on an existing `--out` path fails loudly instead).
+Long-term recording is the
 monitoring log's job (`L` / `--log`), which defaults to 60 s granularity and
-7-day retention.
+7-day retention and stops itself at 256 MiB.
 
 ## The `loli` command is gone
 

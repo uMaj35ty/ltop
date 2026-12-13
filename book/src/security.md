@@ -12,7 +12,7 @@ the repository's [SECURITY.md](https://github.com/uMaj35ty/ltop/blob/master/SECU
   sockets. Kill/relaunch actions are bounded by the kernel to your own uid.
 - **`ltop-bpf` is the only privileged component** and it is optional. It
   runs as a systemd service with `CAP_BPF` + `CAP_PERFMON` only (plus
-  `CAP_SYS_RESOURCE` on kernels < 5.11), writes a single snapshot file
+  `CAP_SYS_RESOURCE`, kept for pre-5.11 memlock rlimits), writes a single snapshot file
   under `/run/ltop`, holds no listening sockets and makes no network
   connections. The shipped unit applies a sandbox: `NoNewPrivileges`,
   `ProtectSystem=strict` (only `/run/ltop` writable), `ProtectHome`,

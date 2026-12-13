@@ -497,7 +497,10 @@ impl AlertEngine {
                             events.push(AlertEvent::Clear(key.clone(), appendix));
                         } else {
                             // 预算满:登记欠账,预算一空就补——响过的段
-                            // 不许没有收尾
+                            // 不许没有收尾。已知窗口:补发只发生在本键的
+                            // 下一拍;--once(单轮)与 SIGTERM 退出前的
+                            // 最后一拍登记的欠账随进程消失(一次性运行
+                            // 没有下一拍,退出是用户主动停引擎)
                             st.pending_clear = Some(appendix.unwrap_or_default());
                         }
                     }

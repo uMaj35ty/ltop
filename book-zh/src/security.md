@@ -10,7 +10,8 @@
   `getifaddrs`、PF_ROUTE/netlink dump、临时 UDP socket。终止/重启进程
   由内核限制在你自己的 uid 内。
 - **`ltop-bpf` 是唯一的特权组件**,且完全可选。它以 systemd 服务运行,
-  只持有 `CAP_BPF` + `CAP_PERFMON`(< 5.11 内核另需 `CAP_SYS_RESOURCE`),
+  只持有 `CAP_BPF` + `CAP_PERFMON`(`CAP_SYS_RESOURCE` 常驻保留,为
+  < 5.11 内核的 memlock rlimit),
   只写 `/run/ltop` 下的一个快照文件,无任何监听端口、不发起网络连接。
   随包的 unit 已做沙箱:`NoNewPrivileges`、`ProtectSystem=strict`(仅
   `/run/ltop` 可写)、`ProtectHome`、`PrivateTmp`、内核接口保护,以及
