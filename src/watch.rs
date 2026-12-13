@@ -280,17 +280,23 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
             )
         })?;
     }
-    let mut w = std::fs::File::create(&path).with_context(|| {
-        p(
-            &format!("cannot create {}", path.display()),
-            &format!("创建 {} 失败", path.display()),
-        )
-    })?;
-    // 采集文件记录全量连接对端/进程名,隐私敏感:显式 0600(同 monlog)
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    // 采集文件记录全量连接对端/进程名,隐私敏感:建文件即 0600(与
+    // serve-token 同款纪律——先 0644 落盘再收紧留有一个可读窗口)
+    let mut w = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| {
+                p(
+                    &format!("cannot create {}", path.display()),
+                    &format!("创建 {} 失败", path.display()),
+                )
+            })?
+    };
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

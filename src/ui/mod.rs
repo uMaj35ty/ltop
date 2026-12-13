@@ -59,12 +59,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let zoom_active = app.zoom.is_some_and(|b| {
-        matches!(
-            b,
-            crate::app::BOX_LAN | crate::app::BOX_CONNS | crate::app::BOX_PROCS
-        ) && app.visible[b]
-    });
+    let zoom_active = zoom_active(app);
 
     if zoom_active {
         // zoom:焦点盒独占主区;footer 与 popup(MenuState 分派)照常渲染
@@ -132,7 +127,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     match app.menu {
-        MenuState::None if app.zoom.is_some() => {
+        // 页脚跟 draw 同源:zoom_active(可见性核过)才算 zoom 态——
+        // zoom 中的盒被数字键隐藏后,页脚不得再显示 zoom 键
+        MenuState::None if crate::ui::zoom_active(app) => {
             // zoom 态 footer:该状态下可用的键(与正常态不同)
             let lang = app.lang;
             let key = |k: &str, label: &str| footer_key(k, label);
@@ -1586,6 +1583,17 @@ fn draw_net(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     );
 }
 
+/// zoom 态 = zoom 里的盒是三张可全屏的表之一且仍可见(被数字键隐藏
+/// 后 zoom 无对象):页脚与 draw 必须用同一判定
+fn zoom_active(app: &App) -> bool {
+    app.zoom.is_some_and(|b| {
+        matches!(
+            b,
+            crate::app::BOX_LAN | crate::app::BOX_CONNS | crate::app::BOX_PROCS
+        ) && app.visible[b]
+    })
+}
+
 fn draw_lan(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     let list = app.lan.sorted_neighbors();
     let subnets = app
@@ -1659,6 +1667,9 @@ fn draw_lan(f: &mut Frame, area: Rect, app: &App, focused: bool) {
         _ => (inner, None),
     };
     let visible = table_area.height.saturating_sub(1) as usize;
+    // mac 隐私提示占了一行:off 必须按切完的表区重钳,否则最后一台
+    // 邻居永远滚不出来
+    let off = clamped_offset(app, BOX_LAN, visible);
     let rows: Vec<Row> = list
         .iter()
         .enumerate()
@@ -2940,7 +2951,15 @@ fn draw_settings_popup(f: &mut Frame, area: Rect, app: &App, sel: usize) {
         (
             "group_recording",
             vec![
-                ("recording", toggle(app.log.enabled)),
+                (
+                    "recording",
+                    match app.log.last_error.as_deref() {
+                        // 录制失败(启动不了/盘满自动停):行内给原因,
+                        // 不许"按了键没反应"或"灯还亮着其实早停了"
+                        Some(e) if !app.log.enabled => format!("error: {e}"),
+                        _ => toggle(app.log.enabled),
+                    },
+                ),
                 ("global_log", toggle(app.allow_global_log)),
                 ("log_interval", fmt_interval(app.log.interval)),
                 ("log_retention", retention),

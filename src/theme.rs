@@ -208,8 +208,15 @@ pub fn theme_name() -> String {
 /// Load theme once at startup: --theme <file> > Omarchy state > btop current.theme.
 /// Returns a human-readable description of the source.
 pub fn init() -> String {
-    if let Some(p) = std::env::args()
-        .position(|a| a == "--theme")
+    let pos = std::env::args().position(|a| a == "--theme");
+    if pos.is_some() && std::env::args().nth(pos.unwrap() + 1).is_none() {
+        // 旗标带了但值缺失:与"路径错"同一待遇——出声,不静默回退
+        crate::usage_warn(
+            "--theme needs a file argument — falling back to the candidate theme",
+            "--theme 缺少文件参数——已回退到候选主题",
+        );
+    }
+    if let Some(p) = pos
         .and_then(|i| std::env::args().nth(i + 1))
         .map(PathBuf::from)
     {

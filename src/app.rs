@@ -306,7 +306,7 @@ impl App {
         app.proc.exit_retention = if cfg.proc_exit_retention_min == 0 {
             Duration::MAX
         } else {
-            Duration::from_secs(cfg.proc_exit_retention_min * 60)
+            Duration::from_secs(cfg.proc_exit_retention_min.saturating_mul(60))
         };
         app.lan.sweep_interval = Duration::from_secs(cfg.sweep_interval_s);
         app.lan.sweep_enabled = cfg.sweep;
@@ -330,6 +330,7 @@ impl App {
     pub fn save_config(&self) {
         Config {
             extra: self.config_extra.clone(),
+            bad_lines: Vec::new(),
             lang: self.lang,
             layout: self.layout,
             tick_ms: self.tick.as_millis() as u64,

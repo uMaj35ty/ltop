@@ -292,12 +292,16 @@ pub struct Config {
     /// 未知键/注释行原样保留(load 收集,content 回写):升级、降级、
     /// 用户手写内容都不因一次保存而丢失
     pub extra: Vec<String>,
+    /// 已知键的坏值行(解析失败,用默认):load 时 stderr 警告一次——
+    /// 静默回落等于"配置没生效"且没人知道
+    pub bad_lines: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             extra: Vec::new(),
+            bad_lines: Vec::new(),
             lang: Lang::En,
             layout: LayoutMode::Classic,
             // 首装默认 2.0s:采样刷新对监控场景足够,省电优先;配置文件里
@@ -418,6 +422,13 @@ impl Config {
         for line in content.lines() {
             cfg.apply_line(line);
         }
+        // 坏值行出声:静默回落等于"配置没生效"且没人知道(fleet 的同款纪律)
+        for bad in &cfg.bad_lines {
+            let bad = crate::sanitize_text(bad);
+            eprintln!(
+                "ltop: config line not in effect — bad value, default kept (the line stays in the file): {bad}"
+            );
+        }
         cfg
     }
 
@@ -429,31 +440,42 @@ impl Config {
         };
         let (k, v) = (k.trim(), v.trim());
         match k {
-            "lang" => {
-                if let Some(x) = Lang::parse(v) {
-                    self.lang = x;
+            "lang" => match Lang::parse(v) {
+                Some(x) => self.lang = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
-            "layout" => {
-                if let Some(x) = parse_layout(v) {
-                    self.layout = x;
+            },
+            "layout" => match parse_layout(v) {
+                Some(x) => self.layout = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
+            },
             "tick_ms" => {
                 if let Ok(x) = v.parse::<u64>() {
                     self.tick_ms = x.clamp(250, 5000);
+                } else {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
             }
-            "graph_net" => {
-                if let Some(x) = parse_graph(v) {
-                    self.graph_net = x;
+            "graph_net" => match parse_graph(v) {
+                Some(x) => self.graph_net = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
-            "graph_disk" => {
-                if let Some(x) = parse_graph(v) {
-                    self.graph_disk = x;
+            },
+            "graph_disk" => match parse_graph(v) {
+                Some(x) => self.graph_disk = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
+            },
             "boxes" => {
                 for (i, c) in v.chars().take(6).enumerate() {
                     self.boxes[i] = c == '1';
@@ -466,6 +488,9 @@ impl Config {
             "log_interval_ms" => {
                 if let Ok(x) = v.parse::<u64>() {
                     self.log_interval_ms = x.clamp(1000, 3_600_000);
+                } else {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
             }
             "log_retention_days" => {
@@ -612,23 +637,24 @@ impl Config {
         use std::io::Write;
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         let mode = fs::metadata(path).ok().map(|m| m.permissions());
-        {
+        // rename 前落盘(fleet 的同款修复);失败路径一律收走 tmp,不
+        // 留垃圾文件
+        let outcome = (|| -> std::io::Result<()> {
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)?;
             f.write_all(content.as_bytes())?;
-        }
-        if let Some(p) = mode {
-            let _ = fs::set_permissions(&tmp, p);
-        }
-        match fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
+            f.sync_all()?;
+            if let Some(p) = mode {
+                let _ = fs::set_permissions(&tmp, p);
             }
+            fs::rename(&tmp, path)
+        })();
+        if outcome.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        outcome
     }
     // 测试环境 no-op:不写宿主真实 config(与 load 隔离配套)
     #[cfg(test)]

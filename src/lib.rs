@@ -270,14 +270,25 @@ pub fn cli_main() -> Result<()> {
     let auto_log = args.iter().any(|a| a == "--log");
     // 实时跟随:CLI 旗标或配置开启;默认关(非 omarchy 系统无意义,省每 tick 一次 stat)
     let follow_theme = args.iter().any(|a| a == "--follow-theme") || boot_cfg.theme_live_follow;
+    // CLI 旗标与 config 同一口径:钳 1s..1h,坏值警告后回落 config
     let log_interval: Option<Duration> = args
         .iter()
         .position(|a| a == "--log-interval")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_millis);
+        .and_then(|i| {
+            let parsed = args
+                .get(i + 1)
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|ms| ms.clamp(1_000, 3_600_000));
+            if parsed.is_none() {
+                eprintln!(
+                    "ltop: --log-interval needs a number of milliseconds (1000..3600000) — using the config value"
+                );
+            }
+            parsed.map(Duration::from_millis)
+        });
 
     let mut terminal = setup()?;
+    install_term_flag();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = restore();
@@ -299,18 +310,51 @@ pub fn cli_main() -> Result<()> {
     res.map(|_| ())
 }
 
+static TERM_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "C" fn on_term(_sig: i32) {
+    TERM_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+/// SIGTERM/SIGHUP → 置旗:TUI 事件循环每拍检查,走正常退出路径
+/// (raw/alt screen 经既有守卫还原),外部 kill 不再把终端留在 raw 态
+pub(crate) fn install_term_flag() {
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+    }
+}
+pub(crate) fn term_requested() -> bool {
+    TERM_FLAG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn setup() -> Result<Tui> {
     enable_raw_mode()?;
     // DISAMBIGUATE_ESCAPE_CODES:esc 编码为完整 CSI 序列,消除裸 0x1B 与
     // 鼠标 SGR 序列的歧义——ssh 分包下 esc 曾被逐字节降级,鼠标事件被
     // 拆成数字字符误触盒子 hide(取证实测)。不支持的终端忽略此请求。
-    execute!(
+    // 部分失败要回退:哪一步成了就撤哪步,不许带着 raw/alt screen 退出
+    let r = execute!(
         stdout(),
         EnterAlternateScreen,
         EnableMouseCapture,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )?;
-    Ok(Terminal::new(CrosstermBackend::new(stdout()))?)
+    );
+    if let Err(e) = r {
+        let _ = disable_raw_mode();
+        return Err(e.into());
+    }
+    match Terminal::new(CrosstermBackend::new(stdout())) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let _ = restore();
+            Err(e.into())
+        }
+    }
 }
 
 fn restore() -> Result<()> {
@@ -343,6 +387,10 @@ fn run(
     let mut last_tick = Instant::now();
 
     while !app.quit {
+        // SIGTERM/SIGHUP:走正常退出路径,终端由既有守卫还原
+        if term_requested() {
+            break;
+        }
         terminal.draw(|f| ui::draw(f, &app))?;
 
         let timeout = app.tick.saturating_sub(last_tick.elapsed());
@@ -596,6 +644,11 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
                 let shown = app.visible.iter().filter(|&&v| v).count();
                 if !(app.visible[idx] && shown <= 1) {
                     app.visible[idx] = !app.visible[idx];
+                    // 隐藏的正是 zoom 中的盒:zoom 已无对象,退出 zoom,
+                    // 不许留下"zoom 页脚 + 正常布局"的混搭画面
+                    if !app.visible[idx] && app.zoom == Some(idx) {
+                        app.zoom = None;
+                    }
                 }
             }
             KeyCode::Tab => app.layout = app.layout.next(),
@@ -1211,11 +1264,20 @@ fn handle_mouse(app: &mut App, m: &crossterm::event::MouseEvent) {
             let mut on_row = false;
             if let Some((idx, rect)) = hit {
                 let row = m.row as i32 - (rect.y as i32 + 2); // border + header
-                if row >= 0 {
+                let visible = (rect.height as usize).saturating_sub(3).max(1);
+                // 底边框不许选中屏外行
+                if row >= 0 && (row as usize) < visible {
                     // 与绘制同源:off 以可见行数封顶(旧版用未封顶的 scroll,
-                    // 滚到底后点击错位)
-                    let visible = (rect.height as usize).saturating_sub(3).max(1);
-                    let abs = ui::clamped_offset(app, idx, visible) + row as usize;
+                    // 滚到底后点击错位)。选中行占两行,ratatui 把它下面的
+                    // 行整体下移一行——点中它下方的行要吃掉这多余的一行
+                    let off = ui::clamped_offset(app, idx, visible);
+                    let mut abs = off + row as usize;
+                    if let Some(si) = app.sel[idx] {
+                        let sel_line = si.saturating_sub(off);
+                        if si >= off && sel_line < visible && row as usize > sel_line {
+                            abs = abs.saturating_sub(1);
+                        }
+                    }
                     if abs < ui::list_len(app, idx) {
                         app.sel[idx] = Some(abs);
                         // 单焦点:点亮一个盒即熄灭其余(与 p/c/l 键同语义)
@@ -1592,7 +1654,7 @@ pub fn dump(theme_src: &str) -> Result<()> {
     {
         println!(
             "{:<20} udp SUM={}/{} r {}/{}",
-            format!("{}({})", p.name, p.pid),
+            format!("{}({})", crate::sanitize_text(&p.name), p.pid),
             fmt_human(p.udp_recv as f64),
             fmt_human(p.udp_sent as f64),
             fmt_human(p.udp_rr),

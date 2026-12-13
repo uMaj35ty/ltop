@@ -14,6 +14,9 @@ pub struct MonLog {
     last: Instant,
     file: Option<(PathBuf, File)>,
     host: String,
+    /// 最近一次录制失败的原因(短词):设置弹窗的 recording 行显示它,
+    /// 不许"按了键没反应/盘满静默停"没人知道
+    pub last_error: Option<String>,
 }
 
 impl MonLog {
@@ -25,6 +28,7 @@ impl MonLog {
             last: Instant::now(),
             file: None,
             host,
+            last_error: None,
         }
     }
 
@@ -64,7 +68,8 @@ impl MonLog {
             return None;
         }
         let dir = log_dir();
-        if fs::create_dir_all(&dir).is_err() {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            self.last_error = Some(format!("dir: {e}"));
             return None;
         }
         let secs = SystemTime::now()
@@ -74,15 +79,36 @@ impl MonLog {
         // -<pid> 后缀:同秒双实例不再互相截断(截断者继续写旧偏移会产出
         // NUL 稀疏文件,report 计为 skipped,静默腐蚀)
         let path = dir.join(format!("ltop-log-{secs}-{}.jsonl", std::process::id()));
-        let Ok(f) = File::create(&path) else {
-            return None;
+        // 会话日志记录全量连接对端/进程名/主机名,隐私敏感:建文件即
+        // 0600,不依赖 umask(多用户系统的共享 home 下 644 可跨用户读);
+        // 先 0644 再 chmod 会留一个可读窗口
+        let f = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&path)
+            }
+            #[cfg(not(unix))]
+            {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+            }
         };
-        // 会话日志记录全量连接对端/进程名/主机名,隐私敏感:显式 0600,
-        // 不依赖 umask(多用户系统的共享 home 下 644 可跨用户读)
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        let f = match f {
+            Ok(f) => f,
+            Err(e) => {
+                self.last_error = Some(format!("file: {e}"));
+                return None;
+            }
+        };
         let mut file = (path.clone(), f);
         let host = json_str(&self.host);
         let iv = self.interval.as_secs();
@@ -92,6 +118,7 @@ impl MonLog {
         );
         self.file = Some(file);
         self.enabled = true;
+        self.last_error = None;
         self.last = Instant::now();
         let _ = self.purge_old();
         Some(path)
@@ -120,7 +147,13 @@ impl MonLog {
         let Some((_, f)) = self.file.as_mut() else {
             return;
         };
-        let _ = writeln!(f, "{}", serde_json::to_string(snap).unwrap_or_default());
+        if writeln!(f, "{}", serde_json::to_string(snap).unwrap_or_default()).is_err() {
+            // 磁盘满/句柄失效:静默丢行等于"记录还在"的假象——自动停,
+            // 设置行的 recording 行显示原因
+            self.enabled = false;
+            self.last_error = Some("write failed".to_string());
+            self.file = None;
+        }
     }
 }
 
