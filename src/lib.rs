@@ -2503,19 +2503,27 @@ mod tests {
             child.try_wait().expect("poll").is_some(),
             "old instance terminated"
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // 按 cmdline 的 marker 扫(排除老 pid):别的测试/user 的 sleep
+        // 一律不认。ps -axo 是唯一跨平台的 cmdline 来源(mac 无 /proc)
+        let child_pid = pid;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let new_pid = loop {
             if std::time::Instant::now() > deadline {
                 panic!("relaunched sleep must be running");
             }
-            // 按 cmdline 的 marker 扫(排除老 pid):别的测试/user 的
-            // sleep 一律不认
-            if let Some(p) = all_pids().into_iter().find(|&p| {
-                p != pid
-                    && std::fs::read_to_string(format!("/proc/{p}/cmdline"))
-                        .map(|c| c.contains(marker))
-                        .unwrap_or(false)
-            }) {
+            let found = std::process::Command::new("ps")
+                .args(["-axo", "pid=,command="])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines().find_map(|l| {
+                        let l = l.trim();
+                        let (pid_s, cmd) = l.split_once(' ')?;
+                        let pid: u32 = pid_s.trim().parse().ok()?;
+                        (pid != child_pid && cmd.contains(marker)).then_some(pid)
+                    })
+                });
+            if let Some(p) = found {
                 break p;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
