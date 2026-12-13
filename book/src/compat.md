@@ -57,7 +57,9 @@ Documented differences from the Linux path:
   counts at the syscall and misses nothing.)
 - The process detail panel shows a **field subset on macOS**:
   `uid`/`state`/`threads`/`VmRSS` come from procfs and are Linux-only;
-  identity fields (cmdline, exe, cwd) read Apple-native sources.
+  identity fields (cmdline, exe, cwd) read Apple-native sources. Processes
+  spawned by launchd (e.g. `brew services` daemons) refuse `proc_pidpath`,
+  so their `exe`/`cmd` show as `-` even though `cwd` still resolves.
 - **The system hides parts of the local network from binaries that are not
   signed by Apple** — independent of the Local Network privacy toggle: the
   neighbour table enumerates empty, single-entry route queries answer with
