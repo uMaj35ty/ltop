@@ -2628,26 +2628,34 @@ fn draw_procs(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     }
 }
 
-/// two overlay lines for a selected process
-fn proc_detail(p: &crate::collect::proc::ProcRow, lang: crate::config::Lang) -> Vec<Line<'static>> {
-    // 身份行跟账本 cmdline(两侧同源:linux 起始 /proc、mac proc_pidpath),
-    // 与死进程分支一致;账本没有时 linux 再试 /proc 现值。直接读 /proc
-    // 的旧写法在 mac 上(无 /proc)恒 "-",是跨平台盲区
-    let mut cmd = p.cmdline.as_ref().map(|v| v.join(" ")).unwrap_or_default();
-    if cmd.is_empty() {
-        #[cfg(target_os = "linux")]
-        if let Ok(b) = std::fs::read(format!("/proc/{}/cmdline", p.pid)) {
-            cmd = b
-                .split(|&c| c == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ");
+/// 进程身份 cmdline:账本优先(linux 起始 /proc、mac proc_pidpath,两侧
+/// 同源,与死进程分支一致);账本没有时 linux 再试 /proc 现值。直接读
+/// /proc 的旧写法在 mac 上(无 /proc)恒 "-",是跨平台盲区
+fn detail_cmd(p: &crate::collect::proc::ProcRow) -> String {
+    if let Some(v) = &p.cmdline {
+        let s = v.join(" ");
+        if !s.is_empty() {
+            return s;
         }
     }
-    if cmd.is_empty() {
-        cmd = "-".to_string();
+    #[cfg(target_os = "linux")]
+    if let Ok(b) = std::fs::read(format!("/proc/{}/cmdline", p.pid)) {
+        let s: String = b
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !s.is_empty() {
+            return s;
+        }
     }
+    "-".to_string()
+}
+
+/// two overlay lines for a selected process
+fn proc_detail(p: &crate::collect::proc::ProcRow, lang: crate::config::Lang) -> Vec<Line<'static>> {
+    let cmd = detail_cmd(p);
     let k = Style::new().fg(palette().dim);
     let dl = download().at(0.5);
     let up = upload().at(0.5);
@@ -3159,22 +3167,10 @@ fn proc_status_fields(p: &crate::collect::proc::ProcRow, lang: crate::config::La
     #[cfg(target_os = "macos")]
     let cwd = crate::collect::macproc::proc_cwd(pid).unwrap_or_else(|| "-".into());
     out.push(("cwd", cwd));
-    // 活进程 cmd:与上面 exe/cwd 同款成对门控。数据源用账本 cmdline
-    // (死进程分支同源;mac 由 proc_pidpath 填充,旧写法直读 /proc 在
-    // mac 恒失败,字段反而只有死进程有);linux 账本缺失再退 /proc 现值
-    let mut cmd = p.cmdline.as_ref().map(|v| v.join(" ")).unwrap_or_default();
-    #[cfg(target_os = "linux")]
-    if cmd.is_empty() {
-        if let Ok(b) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-            cmd = b
-                .split(|&c| c == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ");
-        }
-    }
-    if !cmd.is_empty() {
+    // 活进程 cmd:数据源同 detail_cmd(账本优先,mac 由 proc_pidpath 填
+    // 充;旧写法直读 /proc 在 mac 恒失败,字段反而只有死进程有)
+    let cmd = detail_cmd(p);
+    if cmd != "-" {
         out.push(("cmd", cmd));
     }
     out
