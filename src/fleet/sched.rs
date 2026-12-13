@@ -534,7 +534,7 @@ mod tests {
             if st
                 .events
                 .iter()
-                .any(|e| matches!(e, AlertEvent::Clear(k) if k == "alert node-down@bad"))
+                .any(|e| matches!(e, AlertEvent::Clear(k, _) if k == "alert node-down@bad"))
             {
                 clear_at = Some(k);
             }

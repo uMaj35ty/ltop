@@ -526,6 +526,14 @@ fn fmt_units(v: f64, units: &[&str]) -> String {
         v /= 1024.0;
         u += 1;
     }
+    // {:.0} rounds 1023.6KiB up to a printed "1024KiB" — the half-unit band
+    // below each boundary displayed in the previous unit. Carry early so a
+    // value hugging the boundary advances instead (only the capped top unit
+    // can still print 1024).
+    if u < units.len() - 1 && v >= 1023.5 {
+        v /= 1024.0;
+        u += 1;
+    }
     // Compact and width-bounded: no space before the unit, and decimals only
     // below 10 so a value never exceeds 8 characters ("1023KiB/s"), which lets
     // the table columns use fixed widths instead of sampling live content.
@@ -629,6 +637,20 @@ mod tests {
                 "theme {name} does not define main_fg"
             );
         }
+    }
+
+    #[test]
+    fn fmt_units_never_prints_1024_of_a_unit() {
+        // 每级边界前 0.5 的区间 {:.0} 会进位成 "1024<旧单位>"——提前进位,
+        // 显示永远落在下一档(封顶的最高档除外)
+        for v in [1023.5, 1023.99, 1048571.0, 1048575.9, 1073741791.0] {
+            let s = fmt_speed(v);
+            assert!(!s.contains("1024"), "{v} → {s}");
+        }
+        // 贴边但不进位的:照旧显示当前档
+        assert_eq!(fmt_speed(1023.49), "1023B/s");
+        assert_eq!(fmt_speed(1023.5), "1.0KiB/s");
+        assert_eq!(fmt_speed(1048571.0), "1.0MiB/s");
     }
 
     #[test]

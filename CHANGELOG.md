@@ -101,6 +101,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **A swallowed clear now gets its closure**: the hourly budget could
+  swallow the resolved notice of a fired episode with no retry (fires
+  retry via due, clears didn't) — the user got the alert push and never
+  the all-clear. The engine queues the owed closure and sends it on the
+  first beat with budget room.
+- **A device seen mid-episode is no longer lost**: a new LAN device
+  detected during another device's cooldown was already in the baseline
+  (never fresh again) and reached no notification. Pending ids merge
+  into the next fire/refire message and surface in the resolved notice
+  as "(also seen: …)".
+- **The recording byte budget is per session** (a round-10 regression):
+  the counter was process-level, so a second session inherited the
+  first one's bytes and stopped at once; each session restarts from
+  zero, and the header line goes through the same auto-stop discipline
+  as snapshot rows.
+- **watch keeps user-chosen paths alone**: an explicit `--out` no longer
+  truncates an existing capture (loud bail instead) and skips the
+  retention purge (custom directories may hold user archives); a flush
+  failure no longer swallows the stop-reason summary.
+- **Replay/report rate spikes fixed for resurrected processes**: a
+  process disappearing and reappearing (name+pid reused) had its whole
+  gap delta divided by the adjacent sample interval, inflating peaks
+  tens of times; baselines are dropped on disappearance (the same
+  caliber as the conn presence guard). Replay counts unparseable lines
+  like report does ("N lines skipped"), and the report interval is a
+  true median.
+- **The additive-only schema contract is finally enforced on reads**:
+  every snapshot struct serde-defaults missing fields, so a future
+  additive change won't make new binaries reject every old recording.
+- **report/fleet agree on loopback**: the report's NIC Σ/peaks counted
+  `lo` (rx+tx double-counted, and diverging from fleet, which excludes
+  it).
+- **Display/math edge nits**: the byte-rate formatter no longer prints
+  "1024KiB" at unit boundaries (early carry); an absurd hand-written
+  alert threshold (1e300) echoes as-is instead of saturating to
+  i64::MAX; clock rollback no longer shows an inverted report window.
 - **`ltop fleet` headless forms obey SIGTERM/SIGHUP**: the production
   loop never read the term flag (only the TUI loops did), so `systemd
   stop` waited out the kill timeout instead of draining. The scheduler

@@ -85,13 +85,16 @@ pub fn rate_str(v: f64) -> String {
     for (s, m) in U {
         if v >= m {
             let x = v / m;
-            if (x - x.round()).abs() < 1e-9 {
+            // 手写 config 塞得进 1e300 这种值:x.round() as i64 会饱和成
+            // i64::MAX,规则回显变成 "9223372036854775807T"。超出 i64
+            // 精度范围的按浮点原样回显
+            if x < 9.0e15 && (x - x.round()).abs() < 1e-9 {
                 return format!("{}{}", x.round() as i64, s);
             }
             return format!("{x}{s}");
         }
     }
-    if (v - v.round()).abs() < 1e-9 {
+    if v < 9.0e15 && (v - v.round()).abs() < 1e-9 {
         return format!("{}", v.round() as i64);
     }
     format!("{v}")
@@ -179,8 +182,9 @@ pub enum AlertEvent {
     Fire(String, String),
     /// 持续期间冷却到期重提
     ReFire(String, String),
-    /// 回落解除
-    Clear(String),
+    /// 回落解除;Some(附录) = 段里有检测到但没来得及通告的设备,解除时
+    /// 一并交代(new-device 专用)
+    Clear(String, Option<String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,8 +222,18 @@ struct RuleState {
     /// NewDevice 上次实际通告过的设备集(逗号连 id):settle 门按规则
     /// 压抖动,但设备是按台算的事件——同一台来回出没要压,另一台新
     /// 设备是不同的事件,不得被上一台的抖动窗口吞掉(基线见即入,
-    /// 吞了就永远没人知道)
+    /// 吞了就永远没人知道)。实际语义 = 发送时更新为"这次真通告出去
+    /// 的集"(含段中补报的),由于基线去重保证两集不相交,激活时的
+    /// device_changed 比较实际上恒为真——留着是表达意图的防御分支
     last_devices: Option<String>,
+    /// 本段已见但还没通告出去的设备 id(fresh 在冷却拍被压掉时收进来):
+    /// 下一次真发通知(Fire/ReFire)合并进话术,解除时进附录——不许
+    /// "检测到了但永远没人知道"
+    pending_devices: Vec<String>,
+    /// Some(附录) = 本段响过但解除通知被小时预算吞掉,欠一条收尾:
+    /// 预算一空出来就补发(Fire 有 due 重试,Clear 不补就永远丢了,
+    /// 用户收到火警推送却永远等不到解除推送)
+    pending_clear: Option<String>,
 }
 
 /// 告警引擎:规则集 + 每状态键的状态
@@ -229,6 +243,9 @@ const BASELINE_WARMUP: u32 = 3;
 /// 永留,没有 TTL),MAC 随机化/公共 Wi-Fi 场景会无界膨胀。满表后新
 /// 设备不再入基线也不再报——容量优先,64 节点 × 4096 条 ≈ 十几 MB 封顶
 const MAX_KNOWN_DEVICES: usize = 4096;
+/// 重提冷却的基数(逐次翻倍封顶 16×):引擎字段与详情弹窗展示共用
+/// 一个出处,改一处不漂移
+pub const COOLDOWN_BASE_S: u64 = 600;
 
 pub struct AlertEngine {
     pub rules: Vec<AlertRule>,
@@ -252,7 +269,7 @@ impl AlertEngine {
             states: HashMap::new(),
             known: HashMap::new(),
             hysteresis: 2,
-            cooldown_s: 600,
+            cooldown_s: COOLDOWN_BASE_S,
             node_down_rounds: 3,
             max_per_hour: 20,
             sent_win: std::collections::VecDeque::new(),
@@ -300,12 +317,14 @@ impl AlertEngine {
                 })),
                 None => Verdict::NoData,
             },
-            AlertRule::NewDevice => {
-                // 由引擎在 evaluate 里走基线逻辑,这里占位不成立
+            AlertRule::NewDevice | AlertRule::NodeDown => {
+                // 占位:NewDevice 走引擎基线逻辑,NodeDown 在 evaluate 里
+                // 按 node_down_rounds 拦截——不能在这里硬编码拍数(--once
+                // 把 node_down_rounds 降到 1,硬编码 3 是分叉的潜伏陷阱)。
+                // 两个分支都到不了这里
                 let _ = n;
                 Verdict::Hold(false)
             }
-            AlertRule::NodeDown => Verdict::Hold(n.miss >= 3),
         }
     }
 
@@ -389,7 +408,20 @@ impl AlertEngine {
                     notified: false,
                     last_devices: None,
                     last_message: String::new(),
+                    pending_devices: Vec::new(),
+                    pending_clear: None,
                 });
+                // 上段响过但解除被预算吞掉:预算一空就补发收尾(欠账不
+                // 过夜,下一拍就清)
+                if let Some(extra) = st.pending_clear.take() {
+                    if (self.sent_win.len() as u32) < self.max_per_hour {
+                        let extra = if extra.is_empty() { None } else { Some(extra) };
+                        self.sent_win.push_back(now);
+                        events.push(AlertEvent::Clear(key.clone(), extra));
+                    } else {
+                        st.pending_clear = Some(extra);
+                    }
+                }
                 match v {
                     // 无数据整段冻结:不推进迟滞、不发事件——对着旧
                     // 数据解除或重提都是在说谎,等新鲜数据回来再继续
@@ -451,10 +483,25 @@ impl AlertEngine {
                 if st.active_since.is_some() && st.misses >= hyst {
                     st.active_since = None;
                     st.cleared_at = Some(now);
-                    if st.notified && (self.sent_win.len() as u32) < self.max_per_hour {
-                        self.sent_win.push_back(now);
-                        events.push(AlertEvent::Clear(key.clone()));
+                    // 收尾附录:段里有检测到但没来得及通告的设备,解除时
+                    // 一并交代
+                    let appendix =
+                        if matches!(rule, AlertRule::NewDevice) && !st.pending_devices.is_empty() {
+                            Some(Self::device_appendix(&st.pending_devices))
+                        } else {
+                            None
+                        };
+                    if st.notified {
+                        if (self.sent_win.len() as u32) < self.max_per_hour {
+                            self.sent_win.push_back(now);
+                            events.push(AlertEvent::Clear(key.clone(), appendix));
+                        } else {
+                            // 预算满:登记欠账,预算一空就补——响过的段
+                            // 不许没有收尾
+                            st.pending_clear = Some(appendix.unwrap_or_default());
+                        }
                     }
+                    st.pending_devices.clear();
                     continue;
                 }
                 // 发送决策:激活中 + 本轮仍成立 + (未发过 | 退避冷却
@@ -479,10 +526,30 @@ impl AlertEngine {
                     )
                 };
                 if can_send {
-                    // 重提拍 fresh_ids 为空(设备早已入基线):回落本段
-                    // 上次通告过的设备集,通知才报得出是谁
-                    let last_devices = self.states.get(&key).and_then(|s| s.last_devices.clone());
-                    let msg = self.describe(rule, n, since, &fresh_ids, last_devices.as_deref());
+                    // 合并本拍 fresh 与此前被冷却压掉的段中设备:检测到了
+                    // 就要有人说出名字
+                    let mut merged: Vec<String> = {
+                        let s = self.states.get(&key).expect("state exists");
+                        let mut m = s.pending_devices.clone();
+                        for id in &fresh_ids {
+                            if !m.contains(id) {
+                                m.push(id.clone());
+                            }
+                        }
+                        m
+                    };
+                    if merged.is_empty() {
+                        // 防御性回退(现状不可达):回落本段上次通告的设备集
+                        if let Some(ld) = self.states.get(&key).and_then(|s| s.last_devices.clone())
+                        {
+                            merged = ld
+                                .split(',')
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                        }
+                    }
+                    let msg = self.describe(rule, n, since, &merged, last_devices.as_deref());
                     let ev = if last_sent.is_none() {
                         AlertEvent::Fire(key.clone(), msg)
                     } else {
@@ -498,8 +565,23 @@ impl AlertEngine {
                     // "已解除",ReFire 发出去的段(哪怕从抖动段续过来)
                     // 不能永远没有收尾
                     st.notified = true;
+                    if matches!(rule, AlertRule::NewDevice) {
+                        if !merged.is_empty() {
+                            st.last_devices = Some(merged.join(","));
+                        }
+                        st.pending_devices.clear();
+                    }
                     self.sent_win.push_back(now);
                     events.push(ev);
+                } else if matches!(rule, AlertRule::NewDevice) && holding && !fresh_ids.is_empty() {
+                    // 被冷却/预算压掉的成立拍:设备先进 pending,下次真发
+                    // 通知时合并说出,解除时进附录
+                    let st = self.states.get_mut(&key).expect("state exists");
+                    for id in &fresh_ids {
+                        if !st.pending_devices.contains(id) {
+                            st.pending_devices.push(id.clone());
+                        }
+                    }
                 }
             }
         }
@@ -575,6 +657,27 @@ impl AlertEngine {
                 &format!("{} 拍失联", n.miss),
             ),
         }
+    }
+
+    /// 设备 id 列表 → 展示名(剥 m:/i: 前缀,超过 5 台折算 +N;已
+    /// sanitize)。解除通知的附录用
+    fn device_appendix(ids: &[String]) -> String {
+        let names: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                let s = crate::sanitize_text(id);
+                if (s.starts_with("m:") || s.starts_with("i:")) && s.len() > 2 {
+                    s[2..].to_string()
+                } else {
+                    s
+                }
+            })
+            .collect();
+        let mut shown: Vec<String> = names.iter().take(5).cloned().collect();
+        if names.len() > 5 {
+            shown.push(format!("+{}", names.len() - 5));
+        }
+        shown.join(", ")
     }
 
     fn describe(
@@ -754,7 +857,7 @@ mod tests {
         assert!(eng.evaluate(&nodes2, 15).is_empty());
         // 回落 2 轮:解除
         let ev = eng.evaluate(&nodes2, 20);
-        assert!(matches!(ev.first(), Some(AlertEvent::Clear(_))));
+        assert!(matches!(ev.first(), Some(AlertEvent::Clear(_, _))));
     }
 
     #[test]
@@ -821,7 +924,7 @@ mod tests {
         let _ = eng.evaluate(&cold_n, 10);
         assert!(matches!(
             eng.evaluate(&cold_n, 15).first(),
-            Some(AlertEvent::Clear(_))
+            Some(AlertEvent::Clear(_, _))
         ));
         // 一个基础冷却内又成立 = 抖动:沿用上一段退避——不再立即通知,
         // 一个预算位都不吃(否则 4 拍一个 Fire+Clear 循环把预算吃穿,
@@ -875,7 +978,7 @@ mod tests {
         let _ = eng.evaluate(&cold_n, 10);
         assert!(matches!(
             eng.evaluate(&cold_n, 15).first(),
-            Some(AlertEvent::Clear(_))
+            Some(AlertEvent::Clear(_, _))
         ));
         // 抖动段:Fire 与 Clear 两侧都静默——预算位停在第一段的两条
         let _ = eng.evaluate(&hot_n, 20);
@@ -923,7 +1026,7 @@ mod tests {
         let nodes = [node_eval("a", Some(&ok), Some(&empty), 0)];
         assert!(matches!(
             eng.evaluate(&nodes, 10).first(),
-            Some(AlertEvent::Clear(_))
+            Some(AlertEvent::Clear(_, _))
         ));
         // 基础冷却内另一台新设备 B 上线:不同的事件,不得被上一台的
         // 抖动窗口吞掉(基线见即入,吞了就永远没人知道)
@@ -934,6 +1037,167 @@ mod tests {
             ev.iter()
                 .any(|e| matches!(e, AlertEvent::Fire(_, m) if m.contains("192.168.1.11"))),
             "另一台新设备必须通告: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn a_swallowed_clear_is_retried_once_the_budget_frees() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeTx(100.0)], false);
+        eng.max_per_hour = 1;
+        let hot = sample(0.0, 500.0);
+        let cold = sample(10.0, 0.0);
+        let hot_n = [node_eval("a", Some(&hot), None, 0)];
+        let cold_n = [node_eval("a", Some(&cold), None, 0)];
+        // Fire 占掉唯一的预算位
+        let _ = eng.evaluate(&hot_n, 0);
+        assert!(matches!(
+            eng.evaluate(&hot_n, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        // 预算仍满:解除拍 Clear 被吞 → 登记欠账(Fire 有 due 重试,
+        // Clear 不补发的话用户永远等不到收尾)
+        let ev = eng.evaluate(&cold_n, 10);
+        assert!(ev.is_empty(), "预算满时 Clear 被吞: {ev:?}");
+        // 预算位滚出 1 小时窗口:下一拍必须补发收尾
+        let ev = eng.evaluate(&cold_n, 3700);
+        assert!(
+            matches!(ev.first(), Some(AlertEvent::Clear(_, None))),
+            "响过的段必须有收尾(补发): {ev:?}"
+        );
+    }
+
+    #[test]
+    fn a_device_seen_mid_episode_reaches_the_clear_appendix() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NewDevice], false);
+        let ok = sample(0.0, 0.0);
+        let mk = |ip: &str, mac: Option<&str>| crate::snapshot::NeighborSnapshot {
+            ip: ip.into(),
+            mac: mac.map(str::to_string),
+            hostname: None,
+            iface: "en0".into(),
+            is_gateway: false,
+            is_self: false,
+            tracked: false,
+        };
+        let mut snap = model::fixture::snap("h", 0.0, 0.0);
+        snap.lan.neighbours.push(mk("192.168.1.2", Some("aa:01")));
+        for now in [0u64, 1, 2] {
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+            let _ = eng.evaluate(&nodes, now);
+        }
+        // 设备 B 上线 → Fire(冷却开始)
+        snap.lan.neighbours.push(mk("192.168.1.9", Some("aa:bb")));
+        let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+        assert!(matches!(
+            eng.evaluate(&nodes, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        // 冷却拍:设备 C 上线(due=false 被压,已入基线永不再 fresh)——
+        // 检测到了但这一拍说不出去,先进 pending
+        snap.lan.neighbours.push(mk("192.168.1.13", Some("cc:01")));
+        let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+        let ev = eng.evaluate(&nodes, 10);
+        assert!(ev.is_empty(), "冷却拍静默: {ev:?}");
+        // C 不再 fresh → 段解除:附录必须交代 C,不许没人知道
+        let empty = model::fixture::snap("h", 0.0, 0.0);
+        let nodes = [node_eval("a", Some(&ok), Some(&empty), 0)];
+        let ev = eng.evaluate(&nodes, 15);
+        assert!(
+            matches!(
+                ev.first(),
+                Some(AlertEvent::Clear(_, Some(a))) if a.contains("cc:01")
+            ),
+            "段中设备要进解除附录: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn mid_episode_devices_merge_into_the_next_send() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NewDevice], false);
+        let ok = sample(0.0, 0.0);
+        let mk = |ip: &str, mac: Option<&str>| crate::snapshot::NeighborSnapshot {
+            ip: ip.into(),
+            mac: mac.map(str::to_string),
+            hostname: None,
+            iface: "en0".into(),
+            is_gateway: false,
+            is_self: false,
+            tracked: false,
+        };
+        let mut snap = model::fixture::snap("h", 0.0, 0.0);
+        snap.lan.neighbours.push(mk("192.168.1.2", Some("aa:01")));
+        for now in [0u64, 1, 2] {
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+            let _ = eng.evaluate(&nodes, now);
+        }
+        // 设备 B 上线 → Fire(冷却开始)
+        snap.lan.neighbours.push(mk("192.168.1.9", Some("aa:bb")));
+        let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+        assert!(matches!(
+            eng.evaluate(&nodes, 5).first(),
+            Some(AlertEvent::Fire(_, _))
+        ));
+        // 风暴形态:冷却期内每拍都有新设备(pending 滚雪球,段一直活着),
+        // 冷却到期的重提必须把它们一起报出来
+        let mut t = 10;
+        let mut n = 0;
+        while t < 615 {
+            n += 1;
+            let mac = format!("xx{n:02}");
+            snap.lan
+                .neighbours
+                .push(mk(&format!("192.168.7.{n}"), Some(&mac)));
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+            let ev = eng.evaluate(&nodes, t);
+            if let Some(AlertEvent::ReFire(_, m)) = ev.first() {
+                assert!(m.contains("xx01"), "段中被冷却压掉的设备要合并进重提: {m}");
+                return;
+            }
+            assert!(ev.is_empty(), "冷却期内不得提前重提: {ev:?}");
+            t += 5;
+        }
+        panic!("冷却到期前没等到重提");
+    }
+
+    #[test]
+    fn the_device_baseline_caps_at_max_known_devices() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NewDevice], false);
+        let ok = sample(0.0, 0.0);
+        let mk = |ip: &str, mac: Option<&str>| crate::snapshot::NeighborSnapshot {
+            ip: ip.into(),
+            mac: mac.map(str::to_string),
+            hostname: None,
+            iface: "en0".into(),
+            is_gateway: false,
+            is_self: false,
+            tracked: false,
+        };
+        let mut snap = model::fixture::snap("h", 0.0, 0.0);
+        for n in 0..MAX_KNOWN_DEVICES as u32 {
+            snap.lan
+                .neighbours
+                .push(mk(&format!("192.168.8.{n}"), Some(&format!("mm{n:04}"))));
+        }
+        // 预热期:整表入基线
+        for now in [0u64, 1, 2] {
+            let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+            let _ = eng.evaluate(&nodes, now);
+        }
+        assert_eq!(eng.known.get("a").map(|s| s.len()), Some(MAX_KNOWN_DEVICES));
+        // 过了预热,同一批不报
+        let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+        assert!(eng.evaluate(&nodes, 5).is_empty());
+        // 满表后的第 4097 台:不入基线、不报、不计数
+        snap.lan
+            .neighbours
+            .push(mk("192.168.8.4096", Some("mm4096")));
+        let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
+        let ev = eng.evaluate(&nodes, 10);
+        assert!(ev.is_empty(), "满表后新设备不报: {ev:?}");
+        assert_eq!(
+            eng.known.get("a").map(|s| s.len()),
+            Some(MAX_KNOWN_DEVICES),
+            "满表不许再涨"
         );
     }
 
@@ -965,7 +1229,7 @@ mod tests {
         assert!(
             matches!(
                 eng.evaluate(&cold_n, 625).first(),
-                Some(AlertEvent::Clear(_))
+                Some(AlertEvent::Clear(_, _))
             ),
             "响过的段必须有收尾"
         );
@@ -1009,7 +1273,7 @@ mod tests {
         let _ = eng.evaluate(&cold_n, 10);
         assert!(matches!(
             eng.evaluate(&cold_n, 15).first(),
-            Some(AlertEvent::Clear(_))
+            Some(AlertEvent::Clear(_, _))
         ));
         assert_eq!(eng.sent_win.len(), 2, "Fire 与 Clear 都进预算");
         // 填满预算:再走一轮完整 抖动→解除。Fire 与 Clear 都必须闭嘴,
@@ -1022,7 +1286,7 @@ mod tests {
         let _ = eng.evaluate(&cold_n, 110);
         let ev = eng.evaluate(&cold_n, 115); // 解除拍:Clear 被预算压住
         assert!(
-            ev.iter().all(|e| !matches!(e, AlertEvent::Clear(_))),
+            ev.iter().all(|e| !matches!(e, AlertEvent::Clear(_, _))),
             "小时内达上限后解除不得再发通知: {ev:?}"
         );
         let st = eng.states.values().next().expect("rule state exists");
@@ -1115,7 +1379,7 @@ mod tests {
             let nodes = [node_eval("a", Some(&ok), Some(&snap), 0)];
             assert!(matches!(
                 eng.evaluate(&nodes, 10).first(),
-                Some(AlertEvent::Clear(_))
+                Some(AlertEvent::Clear(_, _))
             ));
         }
     }
@@ -1160,7 +1424,7 @@ mod tests {
         for _ in 0..4000 {
             // ~5.5 小时(5s/轮):恒定冷却该提 ~33 次
             for ev in eng.evaluate(&[node_eval("a", Some(&bad), None, 5)], t) {
-                if !matches!(ev, AlertEvent::Clear(_)) {
+                if !matches!(ev, AlertEvent::Clear(_, _)) {
                     sends.push(t);
                 }
             }
@@ -1218,7 +1482,7 @@ mod tests {
             .is_empty());
         let ev = eng.evaluate(&[node_eval("a", Some(&low), Some(&low_snap), 0)], 3015);
         assert!(
-            matches!(ev.first(), Some(AlertEvent::Clear(_))),
+            matches!(ev.first(), Some(AlertEvent::Clear(_, _))),
             "恢复后解除: {ev:?}"
         );
     }
@@ -1310,7 +1574,7 @@ mod tests {
             let nodes = [node_eval("a", Some(&dead), None, 0)];
             let ev = eng.evaluate(&nodes, now);
             assert!(
-                !ev.iter().any(|e| matches!(e, AlertEvent::Clear(_))),
+                !ev.iter().any(|e| matches!(e, AlertEvent::Clear(_, _))),
                 "失联第 {now} 拍发出了 Clear: {ev:?}"
             );
         }

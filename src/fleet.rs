@@ -245,16 +245,27 @@ fn alert_notice(ev: alerts::AlertEvent, zh: bool) -> (String, String) {
             // 字符串,这里是最后的闸门)
             ("⚠ ltop fleet".to_string(), crate::sanitize_text(&m))
         }
-        alerts::AlertEvent::Clear(k) => {
+        alerts::AlertEvent::Clear(k, appendix) => {
             // 节点和规则都报:一台挂着多条规则时,"已解除"才说得清是哪条
             let (rule, target) = ui::split_key(&k);
             let (rule, target) = (crate::sanitize_text(&rule), crate::sanitize_text(&target));
+            // 附录(new-device 段中检测到但没来得及通告的设备,内容已
+            // 在引擎侧 sanitize):解除时一并交代,不许检测了没人知道
+            let extra = appendix
+                .map(|a| {
+                    crate::pick_s(
+                        zh,
+                        &format!(" (also seen: {a})"),
+                        &format!("(期间还见到:{a})"),
+                    )
+                })
+                .unwrap_or_default();
             (
                 "✓ ltop fleet".to_string(),
                 crate::pick_s(
                     zh,
-                    &format!("resolved: {target} — {rule}"),
-                    &format!("已解除:{target}({rule})"),
+                    &format!("resolved: {target} — {rule}{extra}"),
+                    &format!("已解除:{target}({rule}){extra}"),
                 ),
             )
         }
@@ -1459,7 +1470,7 @@ mod tests {
         assert_eq!(b, "boom");
         // target = 第一个 @ 之后的整段(target 可含 @,如 user@host)
         let (t, b) = alert_notice(
-            alerts::AlertEvent::Clear("alert node-down@user@host".into()),
+            alerts::AlertEvent::Clear("alert node-down@user@host".into(), None),
             true,
         );
         assert_eq!(t, "✓ ltop fleet");
@@ -1642,7 +1653,7 @@ mod tests {
         sh.commit(round(&low2), 6);
         let ev = evaluate(&mut sh, &mut eng, &mut miss, &mut seen, 6);
         assert!(
-            matches!(ev.as_slice(), [alerts::AlertEvent::Clear(_)]),
+            matches!(ev.as_slice(), [alerts::AlertEvent::Clear(_, _)]),
             "两份不同的回落测量才解除: {ev:?}"
         );
     }

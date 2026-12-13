@@ -44,6 +44,9 @@ pub struct Session {
     pub start: u64,
     pub interval_s: u64,
     pub samples: usize,
+    /// 头行以外解析不动的行(缺 ts / 非 JSON,含撕裂尾行):与 report 的
+    /// "(N lines skipped)" 同口径——600 行只显示 300 时得有人说实话
+    pub skipped: usize,
     pub procs: Vec<ProcAgg>,
     /// (ts, total net B/s) busiest intervals, sorted desc
     pub busy: Vec<(u64, f64)>,
@@ -124,6 +127,7 @@ pub fn load_file(path: &std::path::Path) -> Result<Session> {
         start: 0,
         interval_s: 0,
         samples: 0,
+        skipped: 0,
         procs: Vec::new(),
         busy: Vec::new(),
     };
@@ -147,19 +151,23 @@ pub fn load_file(path: &std::path::Path) -> Result<Session> {
             continue;
         }
         let Some(ts) = num(&line, "ts") else {
+            ses.skipped += 1;
             continue;
         };
         let procs = parse_procs(&line);
         // 撕裂尾行(只写到一半)与完全不是对象内容的行不计样本——
         // 只要有 "ts" 就算数的话,跟 report 的 skipped 口径对不上
         if serde_json::from_str::<serde_json::Value>(&line).is_err() {
+            ses.skipped += 1;
             continue;
         }
         ses.samples += 1;
         let dt = prev_ts.map_or(0, |t| ts.saturating_sub(t));
         let mut net_sum = 0u64;
+        let mut seen: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
         for sp in &procs {
             let key = (sp.pid, sp.name.clone());
+            seen.insert(key.clone());
             let cur = [
                 sp.net_recv,
                 sp.net_sent,
@@ -206,6 +214,10 @@ pub fn load_file(path: &std::path::Path) -> Result<Session> {
             }
             prev.insert(key, cur);
         }
+        // 进程消失即清它的基线:重现行(同名同 pid 回收)的大跳变不许按
+        // 相邻快照间隔算速率——500s 空洞后的差值按 10s 除 = 峰值虚高
+        // 几十倍;与 report 的连接在场守卫同款口径
+        prev.retain(|k, _| seen.contains(k));
         if dt > 0 {
             interval_total.push((ts, net_sum, dt));
         }
@@ -379,12 +391,22 @@ fn text(s: &str, key: &str) -> Option<String> {
 
 pub fn print_report(ses: &Session, top: usize, zh: bool) {
     let p = |en: &str, c: &str| crate::pick_s(zh, en, c);
+    let skipped_note = if ses.skipped > 0 {
+        format!("  ({} lines skipped)", ses.skipped)
+    } else {
+        String::new()
+    };
+    let skipped_note_zh = if ses.skipped > 0 {
+        format!("  (跳过 {} 行)", ses.skipped)
+    } else {
+        String::new()
+    };
     println!("{}", p("== ltop replay ==", "== ltop 回放 =="));
     println!(
         "{}",
         p(
             &format!(
-                "file  {}\nhost  {}  start {}  {} snapshots  interval {}s",
+                "file  {}\nhost  {}  start {}  {} snapshots  interval {}s{}",
                 ses.path.display(),
                 if ses.host.is_empty() {
                     "—"
@@ -393,10 +415,11 @@ pub fn print_report(ses: &Session, top: usize, zh: bool) {
                 },
                 fmt_ts(ses.start),
                 ses.samples,
-                ses.interval_s
+                ses.interval_s,
+                skipped_note
             ),
             &format!(
-                "file  {}\nhost  {}  开始 {}  快照 {} 个  间隔 {}s",
+                "file  {}\nhost  {}  开始 {}  快照 {} 个  间隔 {}s{}",
                 ses.path.display(),
                 if ses.host.is_empty() {
                     "—"
@@ -405,7 +428,8 @@ pub fn print_report(ses: &Session, top: usize, zh: bool) {
                 },
                 fmt_ts(ses.start),
                 ses.samples,
-                ses.interval_s
+                ses.interval_s,
+                skipped_note_zh
             )
         )
     );
@@ -605,8 +629,10 @@ mod tests {
     fn disk_counters_count() {
         let ses = load_str("disk", SAMPLE);
         let sync = ses.procs.iter().find(|a| a.name == "sync").unwrap();
-        // 50->90 (+40); write counter unchanged
-        assert_eq!(sync.disk_r, 40);
+        // sync 在中间快照(ts 120)缺席、ts 180 重现(disk_r 50→90):缺席
+        // 即清基线(与 report 的连接在场守卫同口径),跨洞跳变不许摊进
+        // 相邻 60s 的间隔当速率——重现从零起算
+        assert_eq!(sync.disk_r, 0);
         assert_eq!(sync.disk_w, 0);
         assert_eq!(sync.samples, 2);
     }

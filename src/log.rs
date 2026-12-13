@@ -78,8 +78,12 @@ impl MonLog {
             self.finalize();
             return None;
         }
-        let dir = log_dir();
-        if let Err(e) = fs::create_dir_all(&dir) {
+        self.open_session_in(&log_dir())
+    }
+
+    /// 开新会话文件(目录可注入,测试用):头行、0600、字节计账从零
+    fn open_session_in(&mut self, dir: &std::path::Path) -> Option<PathBuf> {
+        if let Err(e) = fs::create_dir_all(dir) {
             self.last_error = Some(format!("dir: {e}"));
             return None;
         }
@@ -123,12 +127,18 @@ impl MonLog {
         let mut file = (path.clone(), f);
         let host = json_str(&self.host);
         let iv = self.interval.as_secs();
-        let _ = writeln!(
-            file.1,
-            "{{\"session_start\":{secs},\"host\":\"{host}\",\"interval_s\":{iv}}}"
-        );
+        // 头行与快照行同一条纪律:写不动 = 自动停,不许"灯亮着实际没录"
+        let header =
+            format!("{{\"session_start\":{secs},\"host\":\"{host}\",\"interval_s\":{iv}}}");
+        if writeln!(file.1, "{header}").is_err() {
+            self.last_error = Some("write failed".to_string());
+            return None;
+        }
         self.file = Some(file);
         self.enabled = true;
+        // 新会话从零计账:written 是进程级字段(App 终身一个 MonLog),
+        // 不清零会让第二段录制继承上一段的字节计数,一开就被封顶停
+        self.written = header.len() as u64 + 1;
         self.last_error = None;
         self.last = Instant::now();
         let _ = self.purge_old();
@@ -285,6 +295,30 @@ mod tests {
             log.last_error
         );
         assert!(log.file.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_session_starts_with_a_fresh_byte_budget() {
+        let dir = std::env::temp_dir().join(format!("ltop-logtest2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = MonLog::new(Duration::from_millis(1000), 7, "h".into());
+        log.max_bytes = u64::MAX;
+        let snap = crate::fleet::model::fixture::snap("h", 0.0, 0.0);
+        // 第一段:写一行后把上限收到恰好顶满,再写一行 → 封顶停
+        log.open_session_in(&dir).unwrap();
+        log.write_snapshot_v2(&snap);
+        log.max_bytes = log.written;
+        log.write_snapshot_v2(&snap);
+        assert!(!log.enabled, "第一段顶满要停");
+        // 第二段:开新会话计账必须从零(旧 bug = written 继承,一开就被封顶)
+        log.open_session_in(&dir).unwrap();
+        log.write_snapshot_v2(&snap);
+        assert!(
+            log.enabled,
+            "第二段不许继承第一段的字节计数: {:?}",
+            log.last_error
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

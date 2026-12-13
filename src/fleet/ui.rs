@@ -1727,7 +1727,8 @@ fn draw_alert_detail(
     };
     let since_str = local_time_str_at(a.since);
     let held = view.now.saturating_sub(a.since);
-    let cooldown = 600u64 << a.refires.min(4);
+    // 冷却基数与引擎同源(alerts::COOLDOWN_BASE_S),不硬编码
+    let cooldown = super::alerts::COOLDOWN_BASE_S << a.refires.min(4);
     let last_sent = a
         .last_sent
         .map(local_time_str_at)

@@ -258,19 +258,37 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
     let start = Instant::now();
 
     let path = opts.out.clone().unwrap_or_else(default_out);
-    // 产物保留期:启动时清理过期文件(当前写的文件时间戳是 now,永不会命中)
-    let purged = purge_in(
-        path.parent().unwrap_or(std::path::Path::new("/tmp")),
-        opts.retention_days,
-    );
-    if purged > 0 {
-        eprintln!(
-            "{}",
-            p(
-                &format!("ltop watch: purged {purged} capture file(s) past retention"),
-                &format!("ltop watch: 已清理 {purged} 个超过保留期的采集文件")
-            )
+    if opts.out.is_some() {
+        // 显式 --out:用户自己选的路径,重跑不许静默截掉旧采集(默认路径
+        // 有 -<pid> 后缀天然不撞);保留期也只管默认目录——自定义目录里
+        // 同前缀的旧文件可能是用户存档,替用户删是越权
+        if path.exists() {
+            bail!(
+                "{}",
+                p(
+                    &format!(
+                        "{} already exists — remove it or pick another path",
+                        path.display()
+                    ),
+                    &format!("{} 已存在——删掉它或换一个路径", path.display()),
+                )
+            );
+        }
+    } else {
+        // 产物保留期:启动时清理过期文件(当前写的文件时间戳是 now,永不会命中)
+        let purged = purge_in(
+            path.parent().unwrap_or(std::path::Path::new("/tmp")),
+            opts.retention_days,
         );
+        if purged > 0 {
+            eprintln!(
+                "{}",
+                p(
+                    &format!("ltop watch: purged {purged} capture file(s) past retention"),
+                    &format!("ltop watch: 已清理 {purged} 个超过保留期的采集文件")
+                )
+            );
+        }
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| {
@@ -384,7 +402,9 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
         }
         app.update();
     }
-    w.flush()?;
+    // flush 失败不许吞掉 reason 汇总:先汇总后传播 IO 错,排障时知道
+    // 这份采集停在哪
+    let flushed = w.flush();
     eprintln!(
         "{}",
         p(
@@ -400,6 +420,7 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
             )
         )
     );
+    flushed?;
     Ok(lines)
 }
 

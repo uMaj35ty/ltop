@@ -276,7 +276,10 @@ impl ReportAcc {
             self.host = Some(s.meta.hostname.clone());
             self.start = s.meta.ts;
         }
-        self.end = s.meta.ts;
+        // 时钟回拨(NTP 校准)后 ts 变小:end 单调,窗口头尾不倒挂
+        if s.meta.ts > self.end {
+            self.end = s.meta.ts;
+        }
         self.snapshots += 1;
         let ts = s.meta.ts;
         if let Some(pt) = self.prev_ts {
@@ -285,7 +288,9 @@ impl ReportAcc {
             }
         }
 
+        let mut seen_procs: HashSet<(String, u32)> = HashSet::new();
         for p in &s.procs {
+            seen_procs.insert((p.name.clone(), p.pid));
             let cur = [
                 p.net_recv,
                 p.net_sent,
@@ -354,6 +359,9 @@ impl ReportAcc {
             agg.last_alive = p.alive;
             self.proc_prev.insert((p.name.clone(), p.pid), cur);
         }
+        // 进程消失即清基线:重现行(同名同 pid 回收)的大跳变不许按相邻
+        // 快照间隔算速率,与连接的在场守卫同款口径
+        self.proc_prev.retain(|k, _| seen_procs.contains(k));
 
         let mut seen: HashSet<u64> = HashSet::new();
         for c in &s.conns {
@@ -400,6 +408,11 @@ impl ReportAcc {
         }
 
         for i in &s.net.interfaces {
+            // 与 fleet 聚合同口径:lo 不计——回环上同一批字节 rx+tx 双计,
+            // Σ/峰值/NIC 在回环繁忙的主机上会系统性多算一截
+            if i.name == "lo" {
+                continue;
+            }
             self.if_first
                 .entry(i.name.clone())
                 .or_insert((i.session_rx, i.session_tx));
@@ -410,6 +423,7 @@ impl ReportAcc {
             .net
             .interfaces
             .iter()
+            .filter(|i| i.name != "lo")
             .fold((0.0_f64, 0.0_f64), |a, i| (a.0 + i.rx_bps, a.1 + i.tx_bps));
         if self.peak.is_none_or(|(_, pr, pt)| rxs + txs > pr + pt) {
             self.peak = Some((ts, rxs, txs));
@@ -433,7 +447,12 @@ impl ReportAcc {
 
         let mut dts = self.dts;
         dts.sort_unstable();
-        let interval_s = dts.get(dts.len() / 2).copied().unwrap_or(0);
+        // 真中位数(偶数个取两中均值):上中位会系统性偏大最多一个间隔
+        let interval_s = match dts.len() {
+            0 => 0,
+            n if n % 2 == 1 => dts[n / 2],
+            n => (dts[n / 2 - 1] + dts[n / 2]) / 2,
+        };
 
         let mut procs: Vec<ProcAgg> = self.procs.into_values().collect();
         procs.sort_by_key(|p| std::cmp::Reverse(p.traffic()));
