@@ -299,8 +299,9 @@ fn fs_usage(path: &str) -> Option<(u64, u64)> {
         return None;
     }
     let fr = st.f_frsize.max(st.f_bsize) as u64;
-    let total = st.f_blocks as u64 * fr;
-    let used = total.saturating_sub(st.f_bfree as u64 * fr);
+    // 病态 statvfs(f_blocks/f_frsize 巨值)不许回绕(debug 会 panic)
+    let total = (st.f_blocks as u64).saturating_mul(fr);
+    let used = total.saturating_sub((st.f_bfree as u64).saturating_mul(fr));
     Some((total, used))
 }
 
@@ -317,8 +318,10 @@ fn fs_usage(path: &str) -> Option<(u64, u64)> {
         return None;
     }
     let fr = st.f_bsize as u64;
-    let total = st.f_blocks as u64 * fr;
-    let used = volume_spaceused(&c).unwrap_or_else(|| total.saturating_sub(st.f_bfree as u64 * fr));
+    // 病态 statvfs(f_blocks/f_frsize 巨值)不许回绕(debug 会 panic)
+    let total = (st.f_blocks as u64).saturating_mul(fr);
+    let used = volume_spaceused(&c)
+        .unwrap_or_else(|| total.saturating_sub((st.f_bfree as u64).saturating_mul(fr)));
     Some((total, used))
 }
 

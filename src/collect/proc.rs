@@ -255,6 +255,8 @@ impl ProcCollector {
                         pids_now.insert(pid, st);
                         start = Some(st);
                     }
+                    // comm 非 UTF-8(进程名里就是有二进制字节)不得把
+                    // 整条磁盘增量丢掉:lossy 读,名字替换 UFFFD
                     let (Some(rb), Some(wb), Some(comm)) = read_pid_io(&p.path()) else {
                         continue;
                     };
@@ -485,9 +487,11 @@ fn read_pid_io(path: &std::path::Path) -> (Option<u64>, Option<u64>, Option<Stri
             }
         }
     }
-    let comm = fs::read_to_string(path.join("comm"))
+    // lossy:非 UTF-8 的 comm(内核原样字节)不参与 Some/None 判定,
+    // 否则整条增量被上层丢弃(评审轮 7)
+    let comm = fs::read(path.join("comm"))
         .ok()
-        .map(|s| s.trim().to_string());
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string());
     (r, w, comm)
 }
 

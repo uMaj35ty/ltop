@@ -423,12 +423,17 @@ impl LanCollector {
 
     fn maybe_sweep(&mut self, now: Instant) {
         if let Some(rx) = &self.sweep_done_rx {
-            if rx.try_recv().is_ok() {
-                self.sweeping = false;
-                self.sweep_done_rx = None;
-                self.last_sweep = Some(now);
-                // new neighbours may now be resolvable
-                self.resolve_failures.clear();
+            // Disconnected = 采集线程死了:标志位也要收刀,不然 sweeping
+            // 卡 true,后续扫描永远不排期(一次 panic = 永久楔死)
+            match rx.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sweeping = false;
+                    self.sweep_done_rx = None;
+                    self.last_sweep = Some(now);
+                    // new neighbours may now be resolvable
+                    self.resolve_failures.clear();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if !self.sweep_enabled || self.sweeping || self.subnets.is_empty() {
