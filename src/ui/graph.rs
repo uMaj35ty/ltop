@@ -747,6 +747,9 @@ pub(crate) fn braille_stacked(
         // run 键 = (段索引, 是否线格):线格必须独立成段,否则会被并进
         // 段色 run 用错色
         let mut run: Option<(usize, bool, String)> = None;
+        // 主段迟滞:两段点数接近(差 ≤1)时沿用左格主段——并列/近并列
+        // 逐列翻转会让色带在稳态下闪烁
+        let mut prev_band: Option<usize> = None;
         for c in 0..width {
             let mut bits = 0u32;
             let mut per = vec![0u32; n];
@@ -782,6 +785,12 @@ pub(crate) fn braille_stacked(
                     band = k;
                 }
             }
+            if let Some(prev) = prev_band {
+                if band != prev && per[prev] + 1 >= best_n {
+                    band = prev;
+                }
+            }
+            prev_band = Some(band);
             let ch = char::from_u32(0x2800 + bits).unwrap_or(' ');
             match &mut run {
                 Some((k, lflag, buf)) if *k == band && *lflag == line_here => buf.push(ch),
@@ -938,6 +947,35 @@ mod stacked_tests {
         // 描线不许吞图:两段色的格子都还在
         assert!(ch.iter().flatten().any(|&(k, _)| k == 0));
         assert!(ch.iter().flatten().any(|&(k, _)| k == 1));
+    }
+
+    #[test]
+    fn dominant_band_hysteresis_stops_steady_state_flicker() {
+        // 顶线点数 col0 = 1a/3b(b 主导),col1/col2 = 2a/2b 并列:无迟滞
+        // 时并列取更靠下的段,主段 col0=b → col1 翻 a,稳态色带闪烁;
+        // 迟滞沿用左格主段,顶线整行保持 b,底线整行保持 a
+        let (a, b) = (Color::Green, Color::Cyan);
+        let lines = braille_stacked(
+            &[(vec![10.0, 12.0, 12.0], a), (vec![6.0, 4.0, 4.0], b)],
+            3,
+            2,
+            16.0,
+            None,
+        );
+        let cs = cells(&lines, &[a, b]);
+        // y 自底向上:a 占底(y0-2),b 占其余(col1/2 里 a 涨到 y<8,与 b
+        // 在顶线 4-4 并列)。无迟滞时顶线主段 col0=b → col1 翻 a;迟滞
+        // 沿用左格,顶线整行保持 b,底线整行保持 a
+        assert!(
+            cs[0].iter().all(|&(k, _)| k == 1),
+            "顶线保持段 b: {:?}",
+            cs[0]
+        );
+        assert!(
+            cs[1].iter().all(|&(k, _)| k == 0),
+            "底线保持段 a: {:?}",
+            cs[1]
+        );
     }
 
     #[test]

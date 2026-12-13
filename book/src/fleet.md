@@ -54,7 +54,9 @@ same `[key] label` footer. Three boxes:
 - **¹fleet** — Σ rx / Σ tx braille graphs for the whole fleet with a
   step-scaled peak (instant rise, halving steps down, so one burst does
   not flatten the history *and* the old graph keeps its exact shape
-  between events), **stacked per node**: every alive node gets a fixed
+  between events), a **true-time x-axis** (every sample carries its
+  beat's timestamp and is resampled onto a uniform time grid, so jittery
+  poll latency cannot distort the scroll speed), **stacked per node**: every alive node gets a fixed
   identity-colored band (layer order = declaration order, band thickness
   = its share of the beat's Σ), so who is eating the bandwidth is
   readable straight off the graph. With six to eight alive nodes the

@@ -573,14 +573,14 @@ impl Default for UiState {
 pub struct UiView {
     pub order: Vec<String>,
     pub samples: HashMap<String, NodeSample>,
-    /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线的数据源)
-    pub node_hist: HashMap<String, Vec<(f64, f64)>>,
+    /// 每节点 (rx, tx, 拍 ts) 走线,每拍一个样本(堆叠走线的数据源)
+    pub node_hist: HashMap<String, Vec<(f64, f64, u64)>>,
     /// 活跃告警的完整状态(行内富化与详情弹窗的数据源)
     pub alerts: Vec<crate::fleet::alerts::AlertActive>,
     /// 本帧要展开的节点快照(选中行与详情弹窗的那几个)
     pub raws: HashMap<String, Snapshot>,
     pub round: u64,
-    pub sum_hist: Vec<(f64, f64)>,
+    pub sum_hist: Vec<(f64, f64, u64)>,
     /// 每节点最近一次成功的时刻(unix 秒)
     pub last_ok: HashMap<String, u64>,
     pub now: u64,
@@ -857,7 +857,7 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
         f.render_widget(Block::new().style(Style::new().bg(b)), area);
     }
     let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
-    let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0));
+    let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0, 0));
     ui.update_peaks(view.round, cur.0, cur.1);
     if ui.sel_target.is_empty() {
         if let Some(first) = sorted_order(&view.order, &view.samples, ui.sort).first() {
@@ -960,8 +960,11 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     ])
     .split(inner);
 
-    // 堆叠段(节点身份色)先组好:走线与状态条图例共用一套色
-    let stack = stack_bands(view);
+    // 堆叠段(节点身份色)先组好:走线与状态条图例共用一套色;
+    // 段的样本按真实时间重采样到与 Σ 同一张均匀网格
+    let ts: Vec<u64> = view.sum_hist.iter().map(|s| s.2).collect();
+    let grid = time_grid(&ts, view.interval, chunks[2].width as usize);
+    let stack = stack_bands(view, &grid, chunks[2].width as usize);
 
     // 节点状态条:每台一个 ▲ 在线 / ▼ 失败 / … 首轮未回,选中的加粗;
     // 在线节点用它的堆叠身份色(= 图例),回落 Σ 时保持 hi()。
@@ -1018,9 +1021,24 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     }
     f.render_widget(Paragraph::new(Line::from(strip)), chunks[0]);
 
-    let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0));
+    let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0, 0));
     let has_hist = !view.sum_hist.is_empty();
-    let (rx_hist, tx_hist): (Vec<f64>, Vec<f64>) = view.sum_hist.iter().map(|s| (s.0, s.1)).unzip();
+    // 时间加权:x 轴 = 真实时间。样本带拍时间戳,重采样到窗口的均匀
+    // 时间网格——拍距抖动(慢节点拖拍)被吸收,历史曲线横向速度恒定,
+    // 事件的位置不再随拍距漂移
+    let ts: Vec<u64> = view.sum_hist.iter().map(|s| s.2).collect();
+    let grid = time_grid(&ts, view.interval, chunks[2].width as usize);
+    let n = ts.len().min(chunks[2].width as usize);
+    let (rx_vals, tx_vals): (Vec<f64>, Vec<f64>) = view
+        .sum_hist
+        .iter()
+        .rev()
+        .take(n)
+        .map(|s| (s.0, s.1))
+        .unzip();
+    let ts_w = &ts[ts.len() - n..];
+    let rx_hist = resample_time(ts_w, &rx_vals, &grid);
+    let tx_hist = resample_time(ts_w, &tx_vals, &grid);
     let (rx_st, tx_st) = match &stack {
         Some((rx, tx, _)) => (Some(rx.clone()), Some(tx.clone())),
         None => (None, None),
@@ -1093,7 +1111,49 @@ pub(crate) type Bands = Vec<Band>;
 /// (逐拍重排会让色带上下跳、节点换排名就换色,时序没法读,实拍抓过);
 /// 面积图的正统语义就是固定层序 + 段厚表份额。
 /// 返回 (rx 段, tx 段, 图例:节点 → 状态条颜色)
-fn stack_bands(view: &UiView) -> Option<(Bands, Bands, HashMap<String, Color>)> {
+/// 显示网格:width 个点按轮询间隔铺满标称窗口(右端 = 末样本 ts,向左
+/// 每列退一个 interval)。样本按真实 ts 落位到这张标称网格——早场数据
+/// 不足时左侧留空(补零语义不变),拍距抖动由重采样吸收
+fn time_grid(ts: &[u64], interval: u64, width: usize) -> Vec<u64> {
+    let width = width.max(1);
+    let last = ts.last().copied().unwrap_or(0);
+    let iv = interval.max(1);
+    (0..width)
+        .map(|c| last.saturating_sub((width - 1 - c) as u64 * iv))
+        .collect()
+}
+
+/// 时间加权重采样:(ts, val) 样本(单调不降)映射到均匀网格 grid。
+/// 网格点早于首样本 → 0(节点入表前的左补零语义不变);两样本之间
+/// 线性插值——拍距抖动被吸收,x 轴 = 真实时间
+fn resample_time(ts: &[u64], vals: &[f64], grid: &[u64]) -> Vec<f64> {
+    if ts.is_empty() || vals.is_empty() {
+        return vec![0.0; grid.len()];
+    }
+    let mut out = Vec::with_capacity(grid.len());
+    let mut i = 0usize; // 区间左端游标
+    for &t in grid {
+        while i + 1 < ts.len() && ts[i + 1] <= t {
+            i += 1;
+        }
+        if t < ts[0] {
+            out.push(0.0);
+        } else if i + 1 < ts.len() && ts[i + 1] > t {
+            let (t0, t1) = (ts[i], ts[i + 1]);
+            let f = (t - t0) as f64 / (t1 - t0) as f64;
+            out.push(vals[i] + (vals[i + 1] - vals[i]) * f);
+        } else {
+            out.push(vals[i]);
+        }
+    }
+    out
+}
+
+fn stack_bands(
+    view: &UiView,
+    grid: &[u64],
+    width: usize,
+) -> Option<(Bands, Bands, HashMap<String, Color>)> {
     let alive: Vec<&String> = view
         .order
         .iter()
@@ -1122,15 +1182,20 @@ fn stack_bands(view: &UiView) -> Option<(Bands, Bands, HashMap<String, Color>)> 
         }
     }
 
+    // 每节点样本重采样到 Σ 的均匀时间网格(短历史的节点左补零,与
+    // braille_stacked 的补零语义一致)
     let hist = |t: &String, kind: usize| -> Vec<f64> {
-        view.node_hist
-            .get(t)
-            .map(|h| {
-                h.iter()
-                    .map(|p| if kind == 0 { p.0 } else { p.1 })
-                    .collect()
-            })
-            .unwrap_or_default()
+        match view.node_hist.get(t) {
+            Some(h) => {
+                let n = h.len().min(width);
+                let (ts, vals): (Vec<u64>, Vec<f64>) = h[h.len() - n..]
+                    .iter()
+                    .map(|p| (p.2, if kind == 0 { p.0 } else { p.1 }))
+                    .unzip();
+                resample_time(&ts, &vals, grid)
+            }
+            None => vec![0.0; grid.len()],
+        }
     };
     let mut rx: Bands = Vec::new();
     let mut tx: Bands = Vec::new();
@@ -1141,31 +1206,19 @@ fn stack_bands(view: &UiView) -> Option<(Bands, Bands, HashMap<String, Color>)> 
             .collect();
     }
     if stack_order.len() < alive.len() {
-        // "其他"段:逐拍把剩余节点的值加总(历史长度可能不同,按位对齐短者)
+        // "其他"段:剩余节点各自重采样到同一网格后逐列加总
+        // (时间对齐让"按位对齐短者"的老办法可以退休)
         let rest: Vec<&String> = alive
             .iter()
             .filter(|t| !stack_order.contains(t))
             .copied()
             .collect();
         let sum = |kind: usize| -> Vec<f64> {
-            let max_len = rest
-                .iter()
-                .map(|t| view.node_hist.get(*t).map(|h| h.len()).unwrap_or(0))
-                .max()
-                .unwrap_or(0);
-            (0..max_len)
-                .map(|i| {
-                    rest.iter()
-                        .map(|t| {
-                            view.node_hist
-                                .get(*t)
-                                .and_then(|h| h.get(h.len().saturating_sub(max_len) + i))
-                                .map(|p| if kind == 0 { p.0 } else { p.1 })
-                                .unwrap_or(0.0)
-                        })
-                        .sum()
+            rest.iter()
+                .map(|t| hist(t, kind))
+                .fold(vec![0.0; grid.len()], |acc, v| {
+                    acc.iter().zip(&v).map(|(a, b)| a + b).collect()
                 })
-                .collect()
         };
         rx.push((sum(0), palette().dim));
         tx.push((sum(1), palette().dim));
@@ -2482,6 +2535,31 @@ fn popup(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn time_grid_spans_the_nominal_window() {
+        // 右端 = 末样本 ts,向左每列退一个间隔;5s 两拍铺 6 列
+        let g = super::time_grid(&[1000, 1005], 5, 6);
+        assert_eq!(g, vec![980, 985, 990, 995, 1000, 1005]);
+        // 零样本/夹具:全 0(重采样侧全按左补零处理)
+        assert_eq!(super::time_grid(&[], 5, 3), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn resample_time_maps_jittered_beats_to_a_uniform_grid() {
+        // 拍距 2s/8s 的抖动:均匀网格按真实时间取值(区间线性插值)
+        let ts = [0, 2, 10];
+        let vals = [0.0, 4.0, 8.0];
+        let grid = [0, 2, 4, 6, 8, 10];
+        let out = super::resample_time(&ts, &vals, &grid);
+        assert_eq!(out, vec![0.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        // 网格早于首样本:左补零(节点入表前的语义不变)
+        let out2 = super::resample_time(&[5, 15], &[2.0, 8.0], &[3, 10]);
+        assert_eq!(out2, vec![0.0, 5.0]);
+        // 全部同秒(span=0):退化为末值平铺,不崩
+        let out0 = super::resample_time(&[7, 7], &[3.0, 9.0], &[7, 7, 7]);
+        assert_eq!(out0, vec![9.0, 9.0, 9.0]);
+    }
+
+    #[test]
     fn sum_mode_cycles_stack_hybrid_line_back_to_stack() {
         let m = super::SumMode::Stack;
         assert_eq!(m.next().label(), "hybrid", "stack 的下一站是 hybrid");
@@ -2560,7 +2638,9 @@ mod tests {
                     last_sent: None,
                 })
                 .collect(),
-            sum_hist: (0..240).map(|i| (i as f64, (i % 7) as f64)).collect(),
+            sum_hist: (0..240)
+                .map(|i| (i as f64, (i % 7) as f64, 1000 + i as u64))
+                .collect(),
             order,
             round: 9,
             now: 1005,
@@ -3647,10 +3727,10 @@ mod tests {
     fn band_colors_follow_declaration_order_across_liveness() {
         crate::theme::init();
         let mut view = mk_view(6, 0); // node2/node5 失败,存活 = 0/1/3/4
-        let (_, _, c_all) = stack_bands(&view).expect("4 台存活可堆叠");
+        let (_, _, c_all) = stack_bands(&view, &[0], 40).expect("4 台存活可堆叠");
         view.samples
             .insert("node0".into(), model::failed("node0", "down".into()));
-        let (_, _, c_after) = stack_bands(&view).expect("仍有 3 台存活");
+        let (_, _, c_after) = stack_bands(&view, &[0], 40).expect("仍有 3 台存活");
         assert_eq!(c_after["node1"], c_all["node1"], "node1 不许换色");
         assert_eq!(c_after["node3"], c_all["node3"], "node3 不许换色");
     }

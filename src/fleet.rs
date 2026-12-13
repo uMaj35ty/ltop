@@ -56,11 +56,13 @@ struct FleetShared {
     /// r 键 kick 出的同秒新测量会被冤枉成缓存——速率位也比对,同秒的
     /// 两次真实测量速率几乎必然不同
     last_key: HashMap<String, (u64, u64, u64)>,
-    /// Σ(非错误节点)rx/tx 走线,每个节拍一个样本(TUI 走线用)
-    sum_hist: Vec<(f64, f64)>,
+    /// Σ(非错误节点)rx/tx 走线,每个节拍一个样本(TUI 走线用)。
+    /// 第三个位 = 拍的 unix 秒:绘制按真实时间重采样(见 ui::resample_time
+    /// 的注释——拍距抖动不许扭曲 x 轴)
+    sum_hist: Vec<(f64, f64, u64)>,
     /// 每节点 (rx, tx) 走线,每拍一个样本(堆叠走线用;失联拍推 0,
-    /// 与 Σ 的"缺席即归零"口径一致)
-    node_hist: HashMap<String, Vec<(f64, f64)>>,
+    /// 与 Σ 的"缺席即归零"口径一致)。ts 口径同 sum_hist
+    node_hist: HashMap<String, Vec<(f64, f64, u64)>>,
     /// 当前活跃告警(引擎 active():完整状态,poller 每拍更新)
     pub alerts: Vec<alerts::AlertActive>,
     /// 已推进的节拍数
@@ -110,8 +112,9 @@ impl FleetShared {
     }
 
     /// Σ 走线推进一步:合计当前所有非错误节点的最新样本;每节点
-    /// (rx, tx) 走线同步推一个点(失联/未回拍 = 0,堆叠段塌缩)
-    fn push_sum(&mut self) {
+    /// (rx, tx) 走线同步推一个点(失联/未回拍 = 0,堆叠段塌缩)。
+    /// 每点带拍的 unix 秒:绘制按真实时间重采样,x 轴 = 时间而非拍序
+    fn push_sum(&mut self, now: u64) {
         let mut sum = (0.0f64, 0.0f64);
         for t in &self.order {
             if let Some(s) = self.samples.get(t).filter(|s| s.error.is_none()) {
@@ -119,8 +122,8 @@ impl FleetShared {
                 sum.1 += s.tx;
             }
             let pt = match self.samples.get(t).filter(|s| s.error.is_none()) {
-                Some(s) => (s.rx, s.tx),
-                None => (0.0, 0.0),
+                Some(s) => (s.rx, s.tx, now),
+                None => (0.0, 0.0, now),
             };
             let h = self.node_hist.entry(t.clone()).or_default();
             h.push(pt);
@@ -129,7 +132,7 @@ impl FleetShared {
             }
         }
         self.round += 1;
-        self.sum_hist.push(sum);
+        self.sum_hist.push((sum.0, sum.1, now));
         if self.sum_hist.len() > SUM_HIST_CAP {
             self.sum_hist.remove(0);
         }
@@ -141,7 +144,7 @@ impl FleetShared {
         for r in rounds {
             self.commit(r, now);
         }
-        self.push_sum();
+        self.push_sum(now);
     }
 
     /// UI 每帧取的小视图:raws 只带本帧要展开的那几个节点(选中行与
@@ -215,7 +218,7 @@ fn evaluate(
         })
         .collect();
     let evs = engine.evaluate(&evals, now);
-    shared.push_sum();
+    shared.push_sum(now);
     shared.alerts = engine.active();
     evs
 }
@@ -1526,7 +1529,7 @@ mod tests {
         };
         sh.apply(vec![ok], 1);
         assert_eq!(sh.round, 1);
-        assert_eq!(sh.sum_hist.last(), Some(&(10.0, 5.0)));
+        assert_eq!(sh.sum_hist.last().map(|s| (s.0, s.1)), Some((10.0, 5.0)));
         assert_eq!(sh.last_ok.get("a"), Some(&1));
 
         // 失败轮:样本换错误行,raw/last_ok 保留
@@ -1539,7 +1542,11 @@ mod tests {
         assert!(view.samples.get("a").unwrap().error.is_some());
         assert!(view.raws.contains_key("a"), "raw 保留");
         assert_eq!(sh.last_ok.get("a"), Some(&1), "last_ok 不被失败轮覆盖");
-        assert_eq!(sh.sum_hist.last(), Some(&(0.0, 0.0)), "错误节点不计入合计");
+        assert_eq!(
+            sh.sum_hist.last().map(|s| (s.0, s.1)),
+            Some((0.0, 0.0)),
+            "错误节点不计入合计"
+        );
     }
 
     #[test]

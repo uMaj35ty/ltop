@@ -484,7 +484,14 @@ mod tests {
         let g = shared.lock().unwrap();
         assert_eq!(g.round, 3);
         assert_eq!(g.sum_hist.len(), 3, "每拍一个走线样本");
-        assert_eq!(g.sum_hist, vec![(10.0, 5.0); 3], "slow 没数据,Σ 只算 fast");
+        assert!(
+            g.sum_hist.iter().all(|s| (s.0, s.1) == (10.0, 5.0)),
+            "slow 没数据,Σ 只算 fast"
+        );
+        assert!(
+            g.sum_hist.windows(2).all(|w| w[0].2 <= w[1].2),
+            "每点带拍时间戳且非降(同秒双拍合法)"
+        );
         drop(g);
         // 放行:slow 落地入库,走线从下一拍起计入它
         gate.send(()).unwrap();
@@ -493,7 +500,7 @@ mod tests {
         let g = shared.lock().unwrap();
         assert!(g.samples.get("slow").is_some_and(|x| x.error.is_none()));
         assert_eq!(g.round, 4);
-        assert_eq!(g.sum_hist.last(), Some(&(20.0, 10.0)));
+        assert_eq!(g.sum_hist.last().map(|s| (s.0, s.1)), Some((20.0, 10.0)));
     }
 
     #[test]

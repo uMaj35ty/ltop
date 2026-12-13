@@ -7,6 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **A true-time x-axis for the fleet Σ chart**: samples now carry their
+  beat's timestamp and are resampled onto a uniform time grid before
+  rendering — uneven poll latency (a slow node dragging its beat) no
+  longer compresses or stretches parts of the scroll, so the curve's
+  horizontal speed is constant and events stay where they happened. The
+  per-node bands are resampled onto the same grid, and the "other" band
+  sums time-aligned series instead of the old position-wise patch-up.
+  Stacked cells also gain dominant-band hysteresis: near-tie columns
+  keep the left cell's band instead of flickering between two identity
+  colors in steady state.
 - **The fleet footer follows the main monitor's convention and gains an
   m settings menu**: `q` quit leads, `m` menu sits right after it —
   the menu holds the graph mode, sort order, layout and the help entry
