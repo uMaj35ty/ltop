@@ -101,6 +101,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **The resolved notification follows the alert it actually announced**:
+  the clear gate keyed on activation-time settle, so a fire dropped by the
+  hourly budget left a lone "resolved" notice and a ReFire sent from a
+  flap episode never got its closure. The engine now tracks per episode
+  whether a notification really went out (`notified`) — fired episodes
+  always get their resolve, silenced episodes never announce one.
+- **A new device re-crossing within the flap window is announced**: the
+  per-device damping names the device from the episode's last announced
+  set when the re-fire beat has no fresh ids (the device entered the
+  baseline on first sight).
+- **The main monitor's surface (six boxes, config, collectors) got the
+  same sweep the fleet had**: the atomic config write fsyncs before the
+  rename; terminal-setup partial failures restore raw mode; SIGTERM/SIGHUP
+  exit through the normal restore path instead of leaving the terminal
+  raw; `--log-interval` clamps and warns like the config key; recording
+  failures surface in the settings row and auto-stop the recorder; hiding
+  the zoomed box with its digit key leaves zoom; hand-edited config lines
+  with bad values warn once and stay in the file; PROCS/CONNS click
+  mapping accounts for the two-line selected row (clicks below the
+  selection landed one row low, and the bottom border could select an
+  off-screen row); the LAN scroll clamps to the split table area so the
+  bottom neighbour is reachable when the macOS privacy hint is shown; the
+  zoom footer only shows when zoom is actually active; session logs and
+  capture files are created 0600; report/replay tables pad CJK by display
+  width; a non-UTF-8 process name no longer drops the whole disk-delta
+  entry; a dead sweep/RT-scan worker releases its busy flag instead of
+  wedging future scans; statvfs math saturates.
 - **A flapping rule can no longer starve the other rules' notifications**:
   every re-activation used to reset the refire backoff, so a rule hovering
   at its threshold spent two budget slots (immediate Fire + unconditional
