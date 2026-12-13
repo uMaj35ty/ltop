@@ -6,8 +6,6 @@ use std::time::Instant;
 
 const HIST_CAP: usize = 900;
 
-/// 图表缩放峰值衰减(与 net.rs PEAK_DECAY 同值):即时跟涨、每样本慢落
-const PEAK_DECAY: f64 = 0.97;
 /// Linux:计数器单位是扇区;mac(IOKit)已是字节
 #[cfg(target_os = "linux")]
 const SECTOR: f64 = 512.0;
@@ -240,10 +238,10 @@ impl DiskCollector {
         self.session_w += tw * dt_g;
         push_hist(&mut self.hist_r, tr);
         push_hist(&mut self.hist_w, tw);
-        // 阻尼峰值:即时跟涨、每样本 ×0.97 慢落(单帧 IOPS 尖峰不再把
-        // 整窗波形压扁到贴地)
-        self.peak_r = tr.max(self.peak_r * PEAK_DECAY);
-        self.peak_w = tw.max(self.peak_w * PEAK_DECAY);
+        // 图表刻度:量化回落(net::peak_step,见其注释——连续衰减会让
+        // 历史图随 y 轴缓降每拍变形)
+        self.peak_r = crate::collect::net::peak_step(self.peak_r, tr);
+        self.peak_w = crate::collect::net::peak_step(self.peak_w, tw);
     }
 
     /// 图表缩放峰值(read, write):draw 侧以 GRAPH_FLOOR.max(peak) 做比例

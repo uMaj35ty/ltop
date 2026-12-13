@@ -108,6 +108,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **Graphs no longer morph while idle ("old graph changes as the x-axis
+  moves")**: the y-scale peak decayed continuously (×0.97 per beat), so
+  the scale — and with it the entire drawn history — reshaped every
+  single beat. Peaks now step down in halvings: instant rise unchanged,
+  but between events the scale is frozen and old samples keep their
+  exact shape; after a spike the scale descends in ~log2 steps (main
+  monitor net/disk and the fleet Σ chart share the new peak_step).
 - **A TUI whose terminal vanished no longer hangs as a CPU-burning
   zombie**: closing the hosting tmux/SSH session left the process stuck
   inside crossterm's tty read loop (EOF/EBADF never break there, so the

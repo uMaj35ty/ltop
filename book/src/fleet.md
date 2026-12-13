@@ -51,9 +51,10 @@ local monitor) built from the same visual vocabulary: rounded boxes with
 `┐…┌` title pieces, braille graphs, a two-line selection overlay and the
 same `[key] label` footer. Three boxes:
 
-- **¹fleet** — Σ rx / Σ tx braille graphs for the whole fleet with damped
-  peaks (instant rise, slow decay, so one burst does not flatten the
-  history), **stacked per node**: every alive node gets a fixed
+- **¹fleet** — Σ rx / Σ tx braille graphs for the whole fleet with a
+  step-scaled peak (instant rise, halving steps down, so one burst does
+  not flatten the history *and* the old graph keeps its exact shape
+  between events), **stacked per node**: every alive node gets a fixed
   identity-colored band (layer order = declaration order, band thickness
   = its share of the beat's Σ), so who is eating the bandwidth is
   readable straight off the graph. With six to eight alive nodes the

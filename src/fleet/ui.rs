@@ -451,8 +451,9 @@ impl UiState {
         }
     }
 
-    /// 轮次推进才更新阻尼峰值:瞬时跟涨、×0.97/轮缓落(0.2.8 教训:
-    /// 取窗口 max 会尖峰压扁全窗,这里跟涨即时、衰减按轮不按帧)
+    /// 轮次推进才更新阻尼峰值:即时跟涨、量化台阶回落(0.2.8 教训:
+    /// 取窗口 max 会尖峰压扁全窗;连续衰减又有"旧图随 x 轴变形"的
+    /// 老毛病——见 net::peak_step 的注释)
     pub fn update_peaks(&mut self, round: u64, sum_rx: f64, sum_tx: f64) {
         if round != self.last_round {
             self.last_round = round;
@@ -606,13 +607,10 @@ impl UiView {
     }
 }
 
-/// 阻尼峰值(纯函数;1.0 下限防零除)
+/// 阻尼峰值(纯函数):即时跟涨、量化台阶回落(net::peak_step,见其
+/// 注释——连续 ×0.97 让历史图随 y 轴缓降每拍变形)
 pub fn damp(old: f64, new: f64) -> f64 {
-    if new > old {
-        new
-    } else {
-        (old * 0.97).max(1.0)
-    }
+    crate::collect::net::peak_step(old, new)
 }
 
 /// 表排序模式:s 键循环;Cfg = fleet.conf/CLI 的声明序
@@ -2488,14 +2486,19 @@ mod tests {
     }
 
     #[test]
-    fn damp_rises_instantly_decays_slowly() {
+    fn damp_rises_instantly_steps_down_in_halves() {
         let mut p = 10.0;
         p = damp(p, 100.0);
         assert_eq!(p, 100.0, "尖峰立即跟涨");
-        for _ in 0..10 {
-            p = damp(p, 0.0);
-        }
-        assert!(p < 100.0 && p > 60.0, "×0.97/轮缓落,10 轮 ≈ 74: {p}");
+        // 安静样本跌破半刻度:砍半一次(台阶,不是连续衰减)
+        p = damp(p, 0.0);
+        assert_eq!(p, 50.0);
+        // 半刻度带内的噪声(25..=50):刻度不动——图稳定的关键
+        p = damp(p, 30.0);
+        assert_eq!(p, 50.0, "带内样本不得动刻度: {p}");
+        // 跌破 25:再砍半
+        p = damp(p, 10.0);
+        assert_eq!(p, 25.0);
         let z = damp(0.0, 0.0);
         assert!(z >= 1.0, "下限防零除: {z}");
     }
