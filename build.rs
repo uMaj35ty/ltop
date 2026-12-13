@@ -1,4 +1,4 @@
-//! Compiles bpf/udp_bpf.c with the system clang into an eBPF object that is
+//! Compiles bpf/net_bpf.c with the system clang into an eBPF object that is
 //! embedded into the binaries. When clang or the BPF target is unavailable,
 //! an empty object is embedded instead: the loader side then degrades
 //! silently (the TUI) or refuses to start with a clear message (ltop-bpf).

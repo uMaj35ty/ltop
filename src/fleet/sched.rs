@@ -33,6 +33,8 @@ const LEAD: Duration = Duration::from_millis(250);
 const GUESS: Duration = Duration::from_millis(1500);
 /// 调度循环的最长睡眠:pause / refresh / stop 的响应粒度
 const SLICE: Duration = Duration::from_millis(100);
+/// 退出时等在飞拉取收刀的总上限(drain 并发轮询的 deadline)
+const DRAIN_CAP: Duration = Duration::from_millis(1500);
 
 /// 失败后的等待:间隔 × 2^(失败次数−1),不超过 max(间隔, 30 秒)
 pub fn backoff(fails: u32, interval: Duration) -> Duration {
@@ -284,16 +286,30 @@ impl Sched {
     /// stop 之后:在飞的拉取自己会看到 stop 立刻收刀,这里等它们落地并
     /// 丢弃结果(被截断的失败样本不入库——会伪造 node-down 连击)
     fn drain(&mut self) {
-        for s in &mut self.slots {
-            if let Some(h) = s.handle.take() {
-                let _ = h.join();
+        // 并发等收刀,总上限 1.5s:串行 join 64 节点每槽 ~150-300ms,最坏
+        // 20s,q 退出整个画面冻在 alt screen;卡死的拉取(对端不关管道)
+        // 更是永不返回。子进程在各线程内已被 kill,到期未收刀的槽位直接
+        // detach(drop JoinHandle),残留 fd/线程随进程退出由内核收尾
+        let deadline = Instant::now() + DRAIN_CAP;
+        let mut handles: Vec<_> = self
+            .slots
+            .iter_mut()
+            .filter_map(|s| s.handle.take())
+            .collect();
+        while !handles.is_empty() && Instant::now() < deadline {
+            handles.retain(|h| !h.is_finished());
+            if !handles.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
     }
 
     /// 生产循环:按真实时钟推进,每个节拍回调一次(通知 / CLI 打印)
     pub fn run(mut self, shared: &Mutex<FleetShared>, mut on_tick: impl FnMut(Vec<AlertEvent>)) {
-        while !self.stopped() {
+        // headless 形态(CLI/once)没有事件循环去查 TERM 旗标,在这里补查:
+        // systemd stop / 关窗不再只能等 KillTimeout 后被 SIGKILL。TUI 路径
+        // 已在自己的循环里查旗标,这里重复读同一个原子,无害
+        while !self.stopped() && !crate::term_requested() {
             let step = self.step(Instant::now(), shared);
             if step.stopped {
                 break;
@@ -411,6 +427,35 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// drain 上限:在飞拉取彻底卡死(stop 也救不了,模拟对端攥住管道不
+    /// 撒手)时,run() 必须在上限内返回——旧实现串行 join,一个卡死的
+    /// 槽位就能让 q 退出永久冻在 alt screen
+    #[test]
+    fn drain_caps_the_wait_when_a_fetch_never_returns() {
+        let nodes = vec![crate::fleet::cfg::NodeCfg::ssh("wedged")];
+        let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
+        let ctl = PollerCtl {
+            interval: Arc::new(AtomicU64::new(1)),
+            ..PollerCtl::default()
+        };
+        let stop = Arc::clone(&ctl.stop);
+        let wedged: FetchFn = Arc::new(|_n, _stop| loop {
+            std::thread::sleep(Duration::from_millis(5));
+        });
+        let mut s = Sched::with_start(nodes, ctl, Vec::new(), false, wedged, Instant::now());
+        s.step(Instant::now(), &shared); // 在飞:线程进死循环
+        stop.store(true, Ordering::Relaxed);
+        let (done_tx, done_rx) = mpsc::channel();
+        let th = std::thread::spawn(move || {
+            s.run(&shared, |_| {});
+            done_tx.send(()).expect("test receiver alive");
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("run() must return despite a wedged fetch (drain cap)");
+        th.join().expect("run thread clean exit");
     }
 
     #[test]

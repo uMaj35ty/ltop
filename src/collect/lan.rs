@@ -179,8 +179,17 @@ impl LanCollector {
         let Some(rx) = &self.rt_scan_done else {
             return;
         };
-        let Ok(found) = rx.try_recv() else {
-            return;
+        // 与 maybe_sweep 同款加固:Disconnected = 采集线程死了(panic),
+        // busy 也要收刀,不然 rt 扫描永久停排(一次 panic = 永久楔死)
+        let found = match rx.try_recv() {
+            Ok(found) => found,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rt_scan_busy = false;
+                self.rt_scan_done = None;
+                self.rt_scan_last = Some(now);
+                return;
+            }
         };
         self.rt_scan_busy = false;
         self.rt_scan_done = None;

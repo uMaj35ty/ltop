@@ -210,32 +210,29 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
         live.fetch_add(1, Ordering::Relaxed);
-        let (token, payload) = (token.clone(), Arc::clone(&payload));
-        let live = Arc::clone(&live);
-        std::thread::spawn(move || {
-            let _dec = DecOnDrop(live);
-            let body = payload.lock().map(|g| g.clone()).unwrap_or_default();
-            let served = match body {
-                Some(b) => crate::httpwire::serve_one(&mut s, &token, b.as_bytes()),
-                // 理论不可达(bind 等首份发布);防御路径会把请求头
-                // 读干净再回 503(不读就回包 = 客户端只见 RST)
-                None => crate::httpwire::serve_unavailable(&mut s),
-            };
-            if served == crate::httpwire::Served::Forbidden {
-                let peer = s
-                    .peer_addr()
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|_| "?".into());
-                eprintln!(
-                    "{}",
-                    crate::pick_s(
-                        zh,
-                        &format!("ltop serve: 403 (bad token) from {peer}"),
-                        &format!("ltop serve: 403(token 不对)来自 {peer}"),
-                    )
-                );
+        // 连接线程要自己的句柄与自己的 token/payload 克隆:spawn 或
+        // try_clone 失败时闭包连同 move 进去的值一起被丢,回退串行应答
+        // 必须用原句柄——busy drain 同款纪律,资源耗尽路径不许 panic accept
+        match s.try_clone() {
+            Ok(mut conn) => {
+                let (t2, p2, l2) = (token.clone(), Arc::clone(&payload), Arc::clone(&live));
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("ltop-conn".into())
+                        .spawn(move || {
+                            let _dec = DecOnDrop(l2);
+                            serve_conn(&mut conn, &t2, &p2, zh);
+                        });
+                if spawned.is_err() {
+                    live.fetch_sub(1, Ordering::Relaxed);
+                    serve_conn(&mut s, &token, &payload, zh);
+                }
             }
-        });
+            Err(_) => {
+                live.fetch_sub(1, Ordering::Relaxed);
+                serve_conn(&mut s, &token, &payload, zh);
+            }
+        }
     }
     Ok(())
 }
@@ -245,6 +242,37 @@ struct DecOnDrop(Arc<AtomicUsize>);
 impl Drop for DecOnDrop {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 一个已 accept 连接的完整应答;连接线程与 spawn/clone 失败的串行
+/// 回退共用同一条路(403 日志也在里面)
+fn serve_conn(
+    s: &mut std::net::TcpStream,
+    token: &str,
+    payload: &Mutex<Option<Arc<String>>>,
+    zh: bool,
+) {
+    let body = payload.lock().map(|g| g.clone()).unwrap_or_default();
+    let served = match body {
+        Some(b) => crate::httpwire::serve_one(s, token, b.as_bytes()),
+        // 理论不可达(bind 等首份发布);防御路径会把请求头
+        // 读干净再回 503(不读就回包 = 客户端只见 RST)
+        None => crate::httpwire::serve_unavailable(s),
+    };
+    if served == crate::httpwire::Served::Forbidden {
+        let peer = s
+            .peer_addr()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|_| "?".into());
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                &format!("ltop serve: 403 (bad token) from {peer}"),
+                &format!("ltop serve: 403(token 不对)来自 {peer}"),
+            )
+        );
     }
 }
 

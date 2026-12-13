@@ -373,6 +373,14 @@ fn netstat_counters_output<'a>(ifaces: impl Iterator<Item = &'a String>) -> Stri
                 libc::kill(pid, libc::SIGKILL);
             }
         }
+        // 补刀:worker 是先 spawn 后登记,首刀到点时刚 spawn 还没进
+        // pending 的 netstat 会逃过 SIGKILL;稍候再扫一遍兜底
+        std::thread::sleep(Duration::from_millis(100));
+        for pid in pending.lock().unwrap().drain(..) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
     }
     buf
 }

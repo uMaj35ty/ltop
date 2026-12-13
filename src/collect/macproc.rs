@@ -267,8 +267,6 @@ pub fn socket_map() -> HashMap<u64, (u32, String)> {
                     SOCKET_INFO_LEN as c_int,
                 )
             };
-            #[cfg(not(target_os = "macos"))]
-            let len: c_int = 0;
             if len <= 0 {
                 continue;
             }

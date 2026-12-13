@@ -61,6 +61,10 @@ impl Transport {
 }
 /// 节点数硬顶:配置手滑也不许变成 fork bomb
 pub const MAX_NODES: usize = 64;
+/// 告警规则硬顶:每拍是 rules × nodes 次评估,手滑塞几千条 alert 行会
+/// 把节拍拖死。超限行进 capped_alerts(启动警告 + 原行进 extra,
+/// --save 不替用户删手写行)
+pub const MAX_ALERTS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeCfg {
@@ -123,6 +127,8 @@ pub struct FleetConf {
     pub alert_lines: Vec<String>,
     /// 语法不认识的 alert 行(启动时警告一次,原行进 extra)
     pub bad_alerts: Vec<String>,
+    /// 超过 MAX_ALERTS 上限的 alert 行(启动时警告一次,原行进 extra)
+    pub capped_alerts: Vec<String>,
     /// 被拒绝的节点行(target 以 `-` 开头,会被 ssh 当成自己的选项;
     /// 启动时警告一次,原行进 extra 原样保留)
     pub bad_nodes: Vec<String>,
@@ -151,6 +157,7 @@ impl Default for FleetConf {
             alerts: Vec::new(),
             alert_lines: Vec::new(),
             bad_alerts: Vec::new(),
+            capped_alerts: Vec::new(),
             bad_nodes: Vec::new(),
             bad_keys: Vec::new(),
             side_lines: Vec::new(),
@@ -171,6 +178,10 @@ impl FleetConf {
         let Some(path) = Self::path() else {
             return FleetConf::default();
         };
+        // 上次崩溃/kill -9 残留的原子写 tmp 顺手清(pid 已死的才删)
+        if let Some(dir) = path.parent() {
+            crate::config::sweep_stale_atomic_tmp(dir, "fleet");
+        }
         match fs::read_to_string(&path) {
             Ok(text) => Self::parse(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => FleetConf::default(),
@@ -288,10 +299,16 @@ impl FleetConf {
         // "alert<TAB>…" 也是 alert 行:旧版只认空格前缀,整行静默落 extra
         if t.split_whitespace().next() == Some("alert") {
             match parse_alert_line(t) {
-                Some(r) => {
+                Some(r) if self.alerts.len() < MAX_ALERTS => {
                     self.alerts.push(r);
                     // 原文留存:--save 回写原行,行尾注释才算保得住
                     self.alert_lines.push(t.to_string());
+                }
+                Some(_) => {
+                    // 64 条硬顶:入不了表的规则不评估也不静默消失——
+                    // 警告 + 原行保留,--save 不替用户删手写行
+                    self.capped_alerts.push(t.to_string());
+                    self.extra.push(line.to_string());
                 }
                 None => {
                     self.bad_alerts.push(t.to_string());
@@ -437,9 +454,14 @@ impl FleetConf {
                 }
             }
             "alert" => match parse_alert_line(t) {
-                Some(r) => {
+                Some(r) if self.alerts.len() < MAX_ALERTS => {
                     self.alerts.push(r);
                     self.alert_lines.push(t.to_string());
+                }
+                Some(_) => {
+                    // 64 条硬顶:不评估也不静默消失,警告留档
+                    self.capped_alerts.push(t.to_string());
+                    self.extra.push(line.to_string());
                 }
                 None => {
                     self.bad_alerts.push(t.to_string());
@@ -997,6 +1019,33 @@ mod tests {
         assert_eq!(c.alerts.len(), 1, "tab 分隔的 alert 行要解析");
         assert!(c.bad_alerts.is_empty());
         assert!(c.extra.is_empty(), "不许静默落 extra: {:?}", c.extra);
+    }
+
+    #[test]
+    fn alert_lines_over_the_cap_are_kept_but_not_evaluated() {
+        let mut text = String::new();
+        for _ in 0..(MAX_ALERTS + 3) {
+            text.push_str("alert node-down\n");
+        }
+        let c = FleetConf::parse(&text);
+        assert_eq!(c.alerts.len(), MAX_ALERTS, "只前 64 条入表");
+        assert_eq!(c.capped_alerts.len(), 3, "超限行要有出处");
+        // 原行保留在 extra:--save 不替用户删手写行
+        assert_eq!(
+            c.extra.iter().filter(|l| l.contains("node-down")).count(),
+            3,
+            "超限行进 extra 留档"
+        );
+    }
+
+    #[test]
+    fn reject_control_chars_caps_length() {
+        let long = "x".repeat(2048);
+        assert!(
+            super::super::reject_control_chars(&long).is_err(),
+            "超长 --host/--cmd 要拒"
+        );
+        assert!(super::super::reject_control_chars("ok-host").is_ok());
     }
 
     #[test]

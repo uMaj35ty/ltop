@@ -6,11 +6,20 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 录制的单会话字节上限:录制是排障用的,不是归档——繁忙桌面约
+/// 80-300KB/行(默认 60s 一行)≈ 150-300MB/天,无上限的长跑会话会
+/// 把盘吃穿(殃及同机其他服务)。到顶自动停,原因走 last_error 通道
+/// (状态行 recording 行可见)。watch 采集共用同一上限。
+pub(crate) const MAX_RECORD_BYTES: u64 = 256 * 1024 * 1024;
+
 pub struct MonLog {
     pub enabled: bool,
     pub interval: Duration,
     /// days to keep session files; 0 = never delete
     pub retention_days: u32,
+    /// 本会话字节上限(到顶自动停);测试注入小值
+    pub max_bytes: u64,
+    written: u64,
     last: Instant,
     file: Option<(PathBuf, File)>,
     host: String,
@@ -25,6 +34,8 @@ impl MonLog {
             enabled: false,
             interval,
             retention_days,
+            max_bytes: MAX_RECORD_BYTES,
+            written: 0,
             last: Instant::now(),
             file: None,
             host,
@@ -147,12 +158,26 @@ impl MonLog {
         let Some((_, f)) = self.file.as_mut() else {
             return;
         };
-        if writeln!(f, "{}", serde_json::to_string(snap).unwrap_or_default()).is_err() {
+        let line = serde_json::to_string(snap).unwrap_or_default();
+        let n = line.len() as u64 + 1;
+        // 大小封顶:先查后写,超限的那行不落盘
+        if self.written + n > self.max_bytes {
+            self.enabled = false;
+            self.last_error = Some(format!(
+                "size cap {} MiB reached",
+                self.max_bytes / (1024 * 1024)
+            ));
+            self.file = None;
+            return;
+        }
+        if writeln!(f, "{line}").is_err() {
             // 磁盘满/句柄失效:静默丢行等于"记录还在"的假象——自动停,
             // 设置行的 recording 行显示原因
             self.enabled = false;
             self.last_error = Some("write failed".to_string());
             self.file = None;
+        } else {
+            self.written += n;
         }
     }
 }
@@ -221,6 +246,41 @@ mod tests {
         assert!(!log.enabled, "写失败必须自动停");
         assert!(
             log.last_error.as_deref() == Some("write failed"),
+            "原因要落 last_error: {:?}",
+            log.last_error
+        );
+        assert!(log.file.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_cap_auto_stops_and_records_the_reason() {
+        let dir = std::env::temp_dir().join(format!("ltop-logtest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = MonLog::new(Duration::from_millis(1000), 7, "h".into());
+        log.max_bytes = u64::MAX;
+        let path = dir.join("cap.jsonl");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        log.file = Some((path.clone(), f));
+        log.enabled = true;
+        let snap = crate::fleet::model::fixture::snap("h", 0.0, 0.0);
+        // 第一行落得下
+        log.write_snapshot_v2(&snap);
+        assert!(log.enabled, "没到顶必须继续录");
+        // 收紧上限到"再写一行必超":自动停,原因落 last_error(与写失败
+        // 同一条状态行通道)
+        log.max_bytes = log.written + 1;
+        log.write_snapshot_v2(&snap);
+        assert!(!log.enabled, "到顶必须自动停");
+        assert!(
+            log.last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("size cap ")),
             "原因要落 last_error: {:?}",
             log.last_error
         );

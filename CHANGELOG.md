@@ -101,6 +101,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **`ltop fleet` headless forms obey SIGTERM/SIGHUP**: the production
+  loop never read the term flag (only the TUI loops did), so `systemd
+  stop` waited out the kill timeout instead of draining. The scheduler
+  now checks the flag alongside `stop`.
+- **Quitting a wide fleet no longer freezes the alt screen**: the exit
+  drain joined fetch threads one by one (64 nodes ≈ 20s worst case, and
+  a fetch whose peer holds the pipe open hung forever). The drain now
+  waits concurrently under a 1.5s cap and detaches whatever is still
+  running — children are already killed inside their threads, the
+  kernel collects the rest at exit.
+- **Starting/restarting a process from its detail panel no longer leaks
+  a zombie**: `start_cmd` dropped the Child without waiting; with a live
+  parent, init never adopts it, so every restart left a zombie until
+  ltop exited. A named reap thread waits the child (and exits with it).
+- **serve tolerates thread/socket exhaustion**: connection threads used
+  the panicking `thread::spawn` (a failed spawn killed the whole accept
+  loop); they now mirror the busy-drain discipline — `Builder` + serial
+  fallback on the original socket.
+- **The process detail panel works on macOS**: three fields read
+  `/proc` directly (no such thing there) — the selected-process overlay
+  showed `cmd` as `-` and the live detail lacked `cmd`; both now read
+  the ledger's cmdline (proc_pidpath on mac), and the status-field block
+  (uid/state/threads/VmRSS) is explicitly linux-gated like its exe/cwd
+  neighbours instead of failing silently.
+- **Recordings can't eat the disk anymore**: TUI session logs and
+  `watch` captures grew unbounded (~150–300 MB/day on a busy desktop);
+  both stop automatically at 256 MiB through the same surfaced-reason
+  channel.
+- **macOS collector race fixes**: a netstat that spawned just after the
+  timeout sweep registered its pid too late and escaped the SIGKILL (a
+  second sweep catches it); a dead RT-scan worker now releases
+  `rt_scan_busy` instead of wedging future scans.
+- **Config has its guardrails**: alert rules cap at 64 (each beat
+  evaluates rules × nodes; over-cap lines warn and stay in the file via
+  extra), `--host`/`--cmd` reject inputs over 1024 characters, and the
+  new-device baseline caps at 4096 devices per node (MAC randomization
+  can't grow it unbounded).
+- **Crash-leftover atomic-write tempfiles are swept at startup** (config
+  and fleet.conf; pid-liveness check — a concurrently writing instance
+  is never touched).
+- **The BTF story stopped contradicting itself**: compat/faq claimed a
+  BTF-less kernel runs "full" while ebpf.md (and the code — CO-RE
+  resolves against `/sys/kernel/btf/vmlinux` at load) said it fails the
+  load; docs now agree. The macOS page also matches reality: nettop's
+  per-process UDP split is a second `-m udp` pass, the NET box counts
+  via per-interface `netstat -I <iface> -b`, and source builds produce a
+  `ltop-bpf` stub (release artifacts don't ship it); the zh fleet page
+  no longer claims `--bind` lets fleet skip the ssh hop (other clients
+  reach serve directly, fleet itself still tunnels).
 - **The resolved notification follows the alert it actually announced**:
   the clear gate keyed on activation-time settle, so a fire dropped by the
   hourly budget left a lone "resolved" notice and a ReFire sent from a

@@ -341,6 +341,40 @@ fn parse_layout(s: &str) -> Option<LayoutMode> {
     }
 }
 
+/// 原子写崩溃残留的 tmp(`<stem>.tmp.<pid>[.<seq>]`)启动时顺手清:
+/// SIGKILL 落在 create 与 rename 之间会留小文件,每次崩溃一个,无人
+/// 收拾就永远躺在配置目录里。pid 已死才删——并发实例在写的 tmp 不动;
+/// kill 探活的 EPERM(pid 活着但属他人)只能说明原主死后 pid 被回收
+/// (他人实例写不进本人 HOME),一样当死处理。尾巴不是纯数字/点的不
+/// 认,不误伤同目录其他文件
+pub(crate) fn sweep_stale_atomic_tmp(dir: &std::path::Path, stem: &str) {
+    #[cfg(not(unix))]
+    let _ = (dir, stem);
+    #[cfg(unix)]
+    {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let prefix = format!("{stem}.tmp.");
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                continue;
+            }
+            let Some(pid) = rest.split('.').next().and_then(|p| p.parse::<u32>().ok()) else {
+                continue;
+            };
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 fn parse_graph(s: &str) -> Option<GraphMode> {
     match s {
         "bar" => Some(GraphMode::Solid),
@@ -416,6 +450,10 @@ impl Config {
         let Some(path) = Self::path() else {
             return cfg;
         };
+        // 上次崩溃/kill -9 残留的原子写 tmp 顺手清(pid 已死的才删)
+        if let Some(dir) = path.parent() {
+            sweep_stale_atomic_tmp(dir, "config");
+        }
         let content = match fs::read(&path).map(String::from_utf8) {
             Ok(Ok(text)) => text,
             // 文件在但读不动/不是 UTF-8:出声,不静默当没配置
@@ -801,6 +839,38 @@ mod tests {
             !dir.join("config.conf.tmp").exists(),
             "tmp 必须被 rename 吃掉"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_only_dead_pid_tmps() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("ltop-sweep-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 活 pid:真子进程攥着(并发实例在写的 tmp 不许动)
+        let mut alive = Command::new("sleep").arg("30").spawn().unwrap();
+        let alive_pid = alive.id();
+        // 死 pid:spawn 后立刻 wait,确定已死
+        let mut doomed = Command::new("sleep").arg("0").spawn().unwrap();
+        let dead_pid = doomed.id();
+        let _ = doomed.wait();
+        let keep = dir.join(format!("config.tmp.{alive_pid}"));
+        let stale = dir.join(format!("config.tmp.{dead_pid}.3"));
+        let junk = dir.join("config.tmp.notapid");
+        let stranger = dir.join("unrelated.file");
+        for f in [&keep, &stale, &junk, &stranger] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        sweep_stale_atomic_tmp(&dir, "config");
+        assert!(keep.exists(), "活 pid 的 tmp 不许动");
+        assert!(!stale.exists(), "死 pid 的 tmp 要清");
+        assert!(junk.exists(), "非数字尾巴不认");
+        assert!(stranger.exists(), "别的文件不碰");
+        let _ = alive.kill();
+        let _ = alive.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

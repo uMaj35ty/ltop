@@ -110,10 +110,11 @@ in particular.
 
 ## Old kernels / cloud images
 
-glibc 2.35+ and a kernel with kprobes are the runtime floor for the eBPF
-helper; the TUI itself runs on anything the binary links against. Ubuntu's
-`-kvm` cloud kernel trims kprobes — use the `generic` kernel. Ubuntu 22.04's
-5.15 works **without BTF** (CO-RE resolves at load time).
+glibc 2.35+, kprobes, and kernel BTF are the runtime floor for the eBPF
+helper (CO-RE relocations resolve against the kernel BTF at load time — a
+BTF-less kernel fails the load outright); the TUI itself runs on anything
+the binary links against. Ubuntu's `-kvm` cloud kernel trims kprobes — use
+the `generic` kernel. Ubuntu 22.04's stock 5.15 generic kernel ships BTF.
 
 ## Does ltop phone home?
 

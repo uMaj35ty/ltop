@@ -366,8 +366,10 @@ pub struct FleetOpts {
 }
 
 /// --host/--cmd 会原样写进 fleet.conf:控制字符(换行/回车/NUL)能凭一次
-/// --save 注入任意行,解析期直接拒掉
+/// --save 注入任意行,解析期直接拒掉;长度同样封顶(1024 字符对合法的
+/// ssh target/远端命令绰绰有余),别让一行塞爆 conf 或模板
 fn reject_control_chars(v: &str) -> Result<()> {
+    const MAX_LEN: usize = 1024;
     if v.chars().any(|c| c == '\n' || c == '\r' || c == '\0') {
         bail!(
             "{}",
@@ -375,6 +377,16 @@ fn reject_control_chars(v: &str) -> Result<()> {
                 zh_lazy(),
                 "ltop fleet: --host/--cmd must not contain control characters (newline/CR/NUL)",
                 "ltop fleet: --host/--cmd 不能含控制字符(换行/回车/NUL)",
+            )
+        );
+    }
+    if v.chars().count() > MAX_LEN {
+        bail!(
+            "{}",
+            crate::pick_s(
+                zh_lazy(),
+                &format!("ltop fleet: --host/--cmd must be at most {MAX_LEN} characters"),
+                &format!("ltop fleet: --host/--cmd 最长 {MAX_LEN} 字符"),
             )
         );
     }
@@ -705,6 +717,24 @@ pub fn run(args: &[String]) -> Result<()> {
                 zh,
                 &format!("ltop fleet: unrecognized alert line ignored: {bad}"),
                 &format!("ltop fleet: 无法识别的告警行已忽略:{bad}")
+            )
+        );
+    }
+    for bad in &conf.capped_alerts {
+        // 超出 64 条硬顶的告警行:不评估也不静默消失
+        let bad = crate::sanitize_text(bad);
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                &format!(
+                    "ltop fleet: alert rule cap ({}) reached, extra line ignored: {bad}",
+                    cfg::MAX_ALERTS
+                ),
+                &format!(
+                    "ltop fleet: 告警规则已达 {} 条上限,多余行已忽略:{bad}",
+                    cfg::MAX_ALERTS
+                )
             )
         );
     }

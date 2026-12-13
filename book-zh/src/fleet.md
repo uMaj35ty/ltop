@@ -152,7 +152,8 @@ $ ltop fleet --host air --transport http --token 48b1… --save
 管理机怎么够到绑在回环上的 serve:还是走它本来就在用的 ssh——拉取时开
 `ssh -W 127.0.0.1:7777 <节点>`(stdio 直连节点 serve 口,加固 argv,
 ControlMaster 复用)。`--bind` 可以把 serve 指到 Tailnet/局域网地址,
-省掉 ssh 一跳直接拉;此时 token 是唯一门禁,非回环绑定会有醒目警告。
+让其他客户端直接够到它(fleet 自己的拉取无论如何仍走 `ssh -W` 隧道);
+此时 token 是唯一门禁,非回环绑定会有醒目警告。
 一个尖角:`ssh -W` 隧道需要 *direct-tcpip* 通道,而 force-command
 `authorized_keys` 行(`fleet setup` 的硬化)会拒绝它——隧道用日常密钥,
 或者 ssh 传输保留 force-command、serve 只在可信网络上直接暴露。

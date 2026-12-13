@@ -1433,7 +1433,17 @@ pub(crate) fn start_cmd(cmd: &[String]) -> std::io::Result<u32> {
                 Ok(())
             })
             .spawn()
-            .map(|child| child.id())
+            .map(|mut child| {
+                let pid = child.id();
+                // 收尸:Child 被 drop ≠ 被 wait——父进程活着时 init 不收
+                // 养,僵尸一直挂到 ltop 退出。线程随子进程退出自然终结
+                let _ = std::thread::Builder::new()
+                    .name("ltop-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                pid
+            })
     }
 }
 
@@ -2066,8 +2076,14 @@ mod tests {
         );
         kill_pid(new_pid);
         std::thread::sleep(std::time::Duration::from_millis(300));
-        // detached child is reaped by init; its pid must not have existed before
+        // the pid is fresh (never seen in this process' snapshot before)
         assert!(!before.contains(&new_pid));
+        // and reaped: start_cmd's reap thread must have waited it, leaving no
+        // zombie entry behind (the old "drop the Child" code leaked one)
+        assert!(
+            !pid_runs(new_pid, "sleep"),
+            "killed child must be reaped, not left as a zombie"
+        );
     }
 
     /// p/c focus: first press focuses, second press unfocuses — and unfocusing

@@ -318,6 +318,9 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
     )?;
 
     let mut lines = 0usize;
+    // 与 TUI 录制同一字节上限:watch 是无人值守形态,更没有人为它看盘,
+    // 无上限的长跑会把盘吃穿(超限那行不落盘,头部快照不受影响)
+    let mut bytes: u64 = 0;
     let mut reason = p("duration reached", "duration 到点");
     'outer: loop {
         // 先落盘再睡:warm-up 第二个样本即窗口基线;信号/duration 到点时
@@ -329,7 +332,14 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
             snap.conns
                 .retain(|c| c.process.as_deref().is_some_and(|pn| proc_matches(f, pn)));
         }
-        writeln!(w, "{}", serde_json::to_string(&snap).unwrap_or_default())?;
+        let row = serde_json::to_string(&snap).unwrap_or_default();
+        let n = row.len() as u64 + 1;
+        if bytes + n > crate::log::MAX_RECORD_BYTES {
+            reason = p("size cap (256 MiB) reached", "大小到顶(256 MiB)");
+            break;
+        }
+        writeln!(w, "{row}")?;
+        bytes += n;
         lines += 1;
         if STOP.load(Ordering::SeqCst) {
             reason = p("SIGINT/SIGTERM received", "收到 SIGINT/SIGTERM");

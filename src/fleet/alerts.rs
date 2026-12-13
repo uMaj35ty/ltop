@@ -225,6 +225,10 @@ struct RuleState {
 /// 告警引擎:规则集 + 每状态键的状态
 /// 基线预热拍数:新入表节点的前几份快照只建基线不报 new-device
 const BASELINE_WARMUP: u32 = 3;
+/// 每节点 LAN 基线的设备数硬顶:known 只增不删(设备离开 LAN 后
+/// 永留,没有 TTL),MAC 随机化/公共 Wi-Fi 场景会无界膨胀。满表后新
+/// 设备不再入基线也不再报——容量优先,64 节点 × 4096 条 ≈ 十几 MB 封顶
+const MAX_KNOWN_DEVICES: usize = 4096;
 
 pub struct AlertEngine {
     pub rules: Vec<AlertRule>,
@@ -348,6 +352,11 @@ impl AlertEngine {
                             for nb in &s.lan.neighbours {
                                 let id = Self::dev_id(nb);
                                 if !entry.contains(&id) {
+                                    // 基线封顶:满表后的新设备跳过(不入表、
+                                    // 不报),表本身永不淘汰
+                                    if entry.len() >= MAX_KNOWN_DEVICES {
+                                        continue;
+                                    }
                                     entry.insert(id.clone());
                                     if !warming {
                                         fresh_ids.push(id);

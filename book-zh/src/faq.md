@@ -90,9 +90,10 @@ framebuffer 控制台可能缺字形。macOS 自带 Terminal 的裸渲染尤其�
 
 ## 老内核/云镜像
 
-eBPF 助手运行下限 = glibc 2.35 + 有 kprobes 的内核; TUI 本身只要二进制
-能链接就能跑。Ubuntu 的 `-kvm` 云内核裁了 kprobes——换 `generic` 内核。
-Ubuntu 22.04 的 5.15 **无 BTF 可跑**（CO-RE 加载时解析）。
+eBPF 助手运行下限 = glibc 2.35 + 有 kprobes + 内核 BTF 的内核（CO-RE
+重定位在载入期对内核 BTF 解析——无 BTF 的内核直接载入失败）; TUI 本身
+只要二进制能链接就能跑。Ubuntu 的 `-kvm` 云内核裁了 kprobes——换
+`generic` 内核。Ubuntu 22.04 的原版 5.15 generic 内核自带 BTF。
 
 ## ltop 会不会偷偷联网/狂扫我的网络？
 

@@ -5,8 +5,9 @@
 Rust stable for source builds; Linux or macOS on **x86_64 / aarch64**.
 Prebuilt Linux binaries baseline **glibc 2.35** (Ubuntu 22.04 LTS). The eBPF
 accounting is Linux-only and needs a clang with the `bpf` target at *build*
-time; at *runtime* it needs nothing special — no BTF is required, no nightly
-toolchain, no kernel headers.
+time; at *runtime* it needs kernel BTF (CO-RE relocations resolve against
+`/sys/kernel/btf/vmlinux` at load time), no nightly toolchain, no kernel
+headers.
 
 ## Tested environments
 
@@ -19,7 +20,7 @@ as the reference desktop.
 |---|---|---|---|
 | Arch Linux (rolling) | 7.2.7 | ✓ full | also the dev machine (Omarchy desktop) |
 | Ubuntu 24.04 LTS | 6.8 | ✓ full | glibc 2.39 |
-| Ubuntu 22.04 LTS | 5.15 | ✓ full | works **without BTF**; glibc 2.35 baseline |
+| Ubuntu 22.04 LTS | 5.15 | ✓ full | stock kernel ships BTF; glibc 2.35 baseline |
 | Ubuntu 24.04 LTS (aarch64) | 6.8 | ✓ full | QEMU aarch64; Pi-class hardware expected to match |
 | Debian 13 | 6.12 | ✓ full | glibc 2.41 |
 | Fedora 44 (Workstation live) | 6.19 | ✓ full | SELinux enforcing: **zero denials** |
@@ -39,13 +40,15 @@ and writes only its world-readable snapshot to `/run/ltop/`.
 
 macOS has no eBPF; the same six boxes read Apple-native sources:
 
-- **PROCS and CONNS** poll `nettop` (per-process rows and per-socket flows,
-  TCP and UDP in one spawn); CONNS attribution scans the caller's own
-  sockets via `libproc` — other users' connections show as `n/a`.
+- **PROCS and CONNS** poll `nettop` (per-process rows and per-socket flows
+  in one spawn; the per-process UDP split takes a second `-m udp` pass);
+  CONNS attribution scans the caller's own sockets via `libproc` — other
+  users' connections show as `n/a`.
 - **DISK** reads IOKit `IOMedia` statistics plus per-process rusage.
 - **LAN** parses `arp -an` and the default route — with a workaround for the
   platform's neighbour-table sanitization (below).
-- `ltop-bpf` does not exist on macOS.
+- macOS source builds produce a `ltop-bpf` stub that prints a hint and
+  exits 1 (release artifacts don't ship it).
 
 Documented differences from the Linux path:
 
@@ -62,7 +65,9 @@ Documented differences from the Linux path:
   MAC as `02:00:00:00:00:00` (access is now gated on the undocumented
   `com.apple.developer.networking.topology-observation` entitlement, by
   responsible-process attribution × platform signature). ltop routes around
-  what it can: the NET box counts via `netstat -ib`, the LAN box rebuilds its
+  what it can: the NET box counts via per-interface `netstat -I <iface> -b`
+  (the `-ib` full enumeration can stall seconds on `awdl0`), the LAN box
+  rebuilds its
   neighbour list by probing the kernel cache entry-by-entry over the route
   socket, and `ltop lan-setup` installs a per-user launchd agent that rotates
   `arp`/`ifconfig` snapshots through Apple platform binaries — real MACs in
