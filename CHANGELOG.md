@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **The fleet footer follows the main monitor's convention and gains an
+  m settings menu**: `q` quit leads, `m` menu sits right after it —
+  the menu holds the graph mode, sort order, layout and the help entry
+  (↑↓ select, enter cycles, esc closes; q closes the menu first). The
+  footer drops the arrow keys (conventional, never shown) and the
+  help/graph/sort/layout hints now live in the menu instead of
+  cluttering the footer; the help list leads with q and skips arrows.
 - **¹fleet graph modes (`n`)**: the Σ chart cycles stacked per-node
   bands → hybrid (bands + a Σ trace line riding the top, the main
   monitor's hybrid treatment applied to the stacked chart) → a plain Σ

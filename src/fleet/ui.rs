@@ -155,6 +155,7 @@ pub(crate) fn close_modal(ui: &mut UiState) {
     ui.help = false;
     ui.detail = None;
     ui.alert_detail = None;
+    ui.menu = None;
     ui.popup_rect = None;
     // 弹窗关闭的所有路径(鼠标点外、键盘 q/esc/enter)都收敛到这里:
     // 不留双击余温(键盘关闭后 400ms 内同位置单击会把刚关的弹窗又点开),
@@ -386,6 +387,8 @@ pub struct UiState {
     pub help: bool,
     /// 帮助弹窗的滚动量(小终端里放不下时 ↑↓ 滚;绘制时夹到内容范围)
     pub help_scroll: u16,
+    /// m 设置菜单:Some(选中行) = 打开;循环图形态/排序/布局,帮助入口
+    pub menu: Option<usize>,
     /// 打开的详情弹窗(节点 target;None=关闭)
     pub detail: Option<String>,
     pub detail_scroll: u16,
@@ -428,6 +431,7 @@ impl UiState {
             sel_target: String::new(),
             help: false,
             help_scroll: 0,
+            menu: None,
             detail: None,
             detail_scroll: 0,
             sort: SortMode::Cfg,
@@ -881,6 +885,8 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
         ui.detail_scroll = draw_detail(f, outer[0], view, ui, &t, zh);
     } else if let Some(k) = ui.alert_detail.clone() {
         ui.alert_detail_scroll = draw_alert_detail(f, outer[0], view, ui, &k, zh);
+    } else if ui.menu.is_some() {
+        draw_menu(f, outer[0], ui, zh);
     }
     // 没有任何弹窗在画(告警解除把详情弹窗自动关掉是最常见的来路):
     // 上一帧的命中矩形必须作废,否则 on_mouse 还把那片屏幕当弹窗——
@@ -1879,53 +1885,146 @@ pub fn footer_spans(ui: &UiState, zh: bool, max_w: usize) -> Vec<Span<'static>> 
     }
     let keys: Vec<Vec<Span>> = if ui.zoom.is_some() {
         vec![
+            key("q", &tr("quit", "退出")),
             key("z", &tr("exit zoom", "退出放大")),
             key("esc", &tr("back", "返回")),
-            key("↑↓", &tr("select", "选择")),
             key("enter", &tr("detail", "详情")),
         ]
     } else {
+        // q 置顶、m 菜单紧随(主 TUI 同款惯例);方向键约定俗成不显示;
+        // help/graph/排序/布局的循环收进 m 菜单
         vec![
-            key("↑↓", &tr("select", "选择")),
-            key("enter", &tr("detail", "详情")),
-            key("s", &format!("{}:{}", tr("order", "排序"), ui.sort.label())),
-            key(
-                "n",
-                &format!("{}:{}", tr("graph", "图"), ui.sum_mode.label()),
-            ),
-            key("space", &tr("pause", "暂停")),
-            key("Tab", ui.layout.label()),
             key("q", &tr("quit", "退出")),
-            key("h", &tr("help", "帮助")),
-            key("1-3", &tr("boxes", "盒子")),
-            key("z", &tr("zoom", "放大")),
+            key("m", &tr("menu", "菜单")),
+            key("enter", &tr("detail", "详情")),
+            key("space", &tr("pause", "暂停")),
             key("r", &tr("refresh", "刷新")),
-            key("←→", &tr("box", "换盒")),
             key("c", &tr("copy kill", "复制 kill")),
+            key("z", &tr("zoom", "放大")),
+            key("1-3", &tr("boxes", "盒子")),
         ]
     };
     fit_groups(std::iter::once(head).chain(keys).collect(), max_w).spans
 }
 
-/// 帮助弹窗的键位表:(键, 说明)
+/// m 菜单的行:(键, 标签, 当前值)。enter/→ 循环该行的选项
+fn menu_rows(ui: &UiState, zh: bool) -> Vec<(&'static str, String, String)> {
+    let tr = |en: &'static str, zhs: &'static str| crate::pick_s(zh, en, zhs);
+    vec![
+        (
+            "n",
+            tr("graph", "图").to_string(),
+            ui.sum_mode.label().to_string(),
+        ),
+        (
+            "s",
+            tr("order", "排序").to_string(),
+            ui.sort.label().to_string(),
+        ),
+        (
+            "Tab",
+            tr("layout", "布局").to_string(),
+            ui.layout.label().to_string(),
+        ),
+        (
+            "h",
+            tr("help", "帮助").to_string(),
+            tr("open", "打开").to_string(),
+        ),
+    ]
+}
+
+/// m 菜单行数(键路由的 ↑↓ 夹紧用)
+pub(crate) fn menu_len() -> usize {
+    4
+}
+
+/// m 菜单:循环选中行的选项(h 行 = 打开帮助)
+pub(crate) fn menu_cycle(ui: &mut UiState) {
+    let sel = ui.menu.unwrap_or(0);
+    match sel {
+        0 => ui.sum_mode = ui.sum_mode.next(),
+        1 => ui.sort = ui.sort.next(),
+        2 => ui.layout = ui.layout.next(),
+        _ => {
+            ui.menu = None;
+            ui.popup_rect = None;
+            ui.help = true;
+            ui.help_scroll = 0;
+        }
+    }
+}
+
+/// m 设置菜单:一行一项(键 + 标签 + 当前值),↑↓ 选、enter 循环;
+/// 与主监视器的 m 菜单同一交互习惯
+fn draw_menu(f: &mut Frame, area: Rect, ui: &mut UiState, zh: bool) {
+    let sel = ui.menu.unwrap_or(0).min(menu_len() - 1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, (k, label, val)) in menu_rows(ui, zh).into_iter().enumerate() {
+        let picked = i == sel;
+        let cursor = if picked { "▸ " } else { "  " };
+        let (keyst, valst) = if picked {
+            (
+                bold(accent()),
+                text().add_modifier(ratatui::style::Modifier::BOLD),
+            )
+        } else {
+            (dim(), dim())
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{cursor}[{k:<3}] "), keyst),
+            Span::styled(format!("{label:<6} "), valst),
+            Span::styled(val, if picked { valst } else { dim() }),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {}",
+            crate::pick_s(
+                zh,
+                "↑↓ select   enter cycle   esc close",
+                "↑↓ 选择   enter 循环   esc 关闭"
+            )
+        ),
+        dim(),
+    )));
+    popup(
+        f,
+        area,
+        &crate::pick_s(zh, "menu", "菜单"),
+        lines,
+        44,
+        0,
+        ui,
+    );
+}
+
+/// 帮助弹窗的键位表:(键, 说明)。方向键约定俗成不列;q 置顶
 pub fn help_rows(zh: bool) -> Vec<(String, String)> {
     let tr = |en: &str, zhs: &str| crate::pick_s(zh, en, zhs);
     [
+        ("q", "quit", "退出"),
+        ("h / ?", "this help", "本帮助"),
         (
-            "↑/↓",
-            "select node / scroll the focused box",
-            "选择节点 / 滚动持焦的盒子",
+            "m",
+            "menu: graph / order / layout / help",
+            "菜单:图 / 排序 / 布局 / 帮助",
         ),
-        ("←/→", "move focus between boxes", "在盒子间移动焦点"),
+        ("esc", "close popup / leave zoom", "关闭弹窗 / 退出放大"),
         (
-            "enter",
-            "node detail from its last good snapshot",
-            "节点详情(最近一次成功的快照)",
+            "n",
+            "graph: stacked → hybrid → line",
+            "图:色带 → hybrid → 纯线",
         ),
         (
             "s",
             "cycle order: cfg → rx → tx → procs → conns",
             "排序循环:cfg → rx → tx → procs → conns",
+        ),
+        (
+            "enter",
+            "node detail from its last good snapshot",
+            "节点详情(最近一次成功的快照)",
         ),
         ("space", "pause / resume polling", "暂停 / 恢复轮询"),
         ("r", "pull one round now", "立即拉一轮"),
@@ -1950,9 +2049,6 @@ pub fn help_rows(zh: bool) -> Vec<(String, String)> {
             "显隐 fleet / nodes / alerts",
         ),
         ("z", "zoom the focused box", "放大持焦的盒子"),
-        ("h / ?", "this help", "本帮助"),
-        ("esc", "close popup / leave zoom", "关闭弹窗 / 退出放大"),
-        ("q", "quit", "退出"),
     ]
     .iter()
     .map(|(k, en, zhs)| (k.to_string(), tr(en, zhs)))
@@ -2981,7 +3077,14 @@ mod tests {
         let all = |ui: &UiState| text(footer_spans(ui, false, usize::MAX));
         let s = all(&UiState::new());
         let pos = |needle: &str| s.find(needle).unwrap_or(usize::MAX);
-        assert!(pos("[↑↓] select") < pos("[enter] detail"));
+        // q 置顶、m 菜单紧随(主 TUI 同款惯例)
+        assert!(pos("[q] quit") < pos("[m] menu"), "q 置顶: {s}");
+        assert!(pos("[m] menu") < pos("[enter] detail"), "menu 紧随其后");
+        // 方向键约定俗成不显示;help/graph/排序/布局收进 m 菜单
+        assert_eq!(pos("[↑↓]"), usize::MAX, "方向键不上页脚");
+        assert_eq!(pos("[←→]"), usize::MAX, "方向键不上页脚");
+        assert_eq!(pos("[h]"), usize::MAX, "帮助收进 m 菜单");
+        assert_eq!(pos("[n]"), usize::MAX, "图形态收进 m 菜单");
         assert!(
             pos("[q] quit") < pos("[1-3] boxes"),
             "窄终端从右裁,quit 排在冷门键前面"
@@ -3013,13 +3116,55 @@ mod tests {
                 w + 1
             );
         }
-        assert!(s.contains("[space] pause") && s.contains("classic") && !s.contains("paused"));
+        assert!(s.contains("[space] pause") && !s.contains("paused"));
         let mut ui = UiState::new();
         ui.paused = true;
         assert!(all(&ui).contains("paused"));
         ui.toggle_zoom();
         let z = all(&ui);
-        assert!(z.contains("[z] exit zoom") && !z.contains("[Tab]"), "{z}");
+        assert!(z.contains("[z] exit zoom") && z.contains("[q] quit"), "{z}");
+    }
+
+    #[test]
+    fn menu_rows_cycle_and_close_modal_covers_the_menu() {
+        let mut ui = UiState::new();
+        assert_eq!(ui.menu, None, "默认关闭");
+        ui.menu = Some(0);
+        assert_eq!(menu_rows(&ui, false).len(), super::menu_len());
+        // 图行循环
+        assert_eq!(ui.sum_mode.label(), "stack");
+        super::menu_cycle(&mut ui);
+        assert_eq!(ui.sum_mode.label(), "hybrid");
+        // 排序/布局行
+        ui.menu = Some(1);
+        super::menu_cycle(&mut ui);
+        assert_eq!(ui.sort.label(), "rx");
+        ui.menu = Some(2);
+        super::menu_cycle(&mut ui);
+        assert_eq!(ui.layout.label(), "wide");
+        // 帮助行:开帮助、关菜单
+        ui.menu = Some(3);
+        super::menu_cycle(&mut ui);
+        assert!(ui.help && ui.menu.is_none());
+        // close_modal 收敛路径覆盖菜单
+        ui.menu = Some(2);
+        super::close_modal(&mut ui);
+        assert_eq!(ui.menu, None);
+        // ↑↓ 夹紧边界由 menu_len 把关
+        assert!(super::menu_len() >= 1);
+    }
+
+    #[test]
+    fn help_rows_lead_with_q_and_skip_arrow_keys() {
+        let rows = help_rows(false);
+        assert_eq!(rows[0].0, "q", "帮助表 q 置顶");
+        let keys: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert!(
+            !keys.iter().any(|k| k.contains("↑") || k.contains("←")),
+            "方向键约定俗成不列"
+        );
+        assert!(keys.contains(&"n"), "图形态在帮助表里");
+        assert!(keys.contains(&"m"), "菜单键在帮助表里");
     }
 
     #[test]
@@ -3318,8 +3463,8 @@ mod tests {
         assert!(joined.contains("alert node-down — node0"), "告警行");
         assert!(joined.contains("2 active"));
         assert!(
-            joined.contains("[q] quit") && joined.contains("classic"),
-            "footer"
+            joined.contains("[q] quit") && joined.contains("[m] menu"),
+            "footer(q 置顶、菜单紧随)"
         );
         assert!(joined.contains('╭') && joined.contains('╯'), "圆角盒框");
         assert!(rows.last().unwrap().contains(':'), "右下角时钟");

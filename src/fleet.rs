@@ -1121,7 +1121,10 @@ fn run_tui(
                 // 关闭走 close_modal:滚动位归零、双击余温清掉,与鼠标
                 // 关闭同一条收敛路径
                 KeyCode::Char('q')
-                    if ui.help || ui.detail.is_some() || ui.alert_detail.is_some() =>
+                    if ui.help
+                        || ui.detail.is_some()
+                        || ui.alert_detail.is_some()
+                        || ui.menu.is_some() =>
                 {
                     ui::close_modal(&mut ui);
                 }
@@ -1165,7 +1168,30 @@ fn run_tui(
                     }
                     _ => {}
                 },
+                // m 设置菜单:↑↓ 选、enter/→/space 循环选中项,h 直接开帮助;
+                // esc/m/q 关(q 的守卫臂在上面已兜)
+                _ if ui.menu.is_some() => match k.code {
+                    KeyCode::Esc | KeyCode::Char('m') => ui::close_modal(&mut ui),
+                    KeyCode::Up => {
+                        if let Some(s) = ui.menu.as_mut() {
+                            *s = s.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if let Some(s) = ui.menu.as_mut() {
+                            *s = (*s + 1).min(ui::menu_len() - 1);
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => ui::menu_cycle(&mut ui),
+                    KeyCode::Char('h') | KeyCode::Char('?') => {
+                        ui::close_modal(&mut ui);
+                        ui.help = true;
+                        ui.help_scroll = 0;
+                    }
+                    _ => {}
+                },
                 KeyCode::Esc => ui.zoom = None,
+                KeyCode::Char('m') if !ghost => ui.menu = Some(0),
                 KeyCode::Char('h') | KeyCode::Char('?') => {
                     ui.help = true;
                     ui.help_scroll = 0;
