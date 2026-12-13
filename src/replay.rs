@@ -412,8 +412,8 @@ pub fn print_report(ses: &Session, top: usize, zh: bool) {
         return;
     }
     println!(
-        "\n{:<28} {:>9} {:>9} {:>9} {:>9} {:>10} {:>4}",
-        p("Process", "进程"),
+        "\n{} {:>9} {:>9} {:>9} {:>9} {:>10} {:>4}",
+        pad_w(&p("Process", "进程"), 28),
         p("Σrx", "Σ收"),
         p("Σtx", "Σ发"),
         p("Σrd", "Σ读盘"),
@@ -423,8 +423,8 @@ pub fn print_report(ses: &Session, top: usize, zh: bool) {
     );
     for a in ses.procs.iter().take(top) {
         println!(
-            "{:<28} {:>9} {:>9} {:>9} {:>9} {:>10} {:>4}",
-            format!("{}({})", a.name, a.pid),
+            "{} {:>9} {:>9} {:>9} {:>9} {:>10} {:>4}",
+            pad_w(&format!("{}({})", a.name, a.pid), 28),
             crate::fmt_human(a.net_recv as f64),
             crate::fmt_human(a.net_sent as f64),
             crate::fmt_human(a.disk_r as f64),
@@ -525,6 +525,17 @@ pub(crate) fn fmt_ts(ts: u64) -> String {
         tm.tm_min,
         tm.tm_sec
     )
+}
+
+/// 显示宽度的左对齐补位(进程名/主机名里有 CJK,char 数 ≠ 列宽)
+fn pad_w(s: &str, w: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let width = s.width();
+    if width >= w {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(w - width))
+    }
 }
 
 #[cfg(test)]

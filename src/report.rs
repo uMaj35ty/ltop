@@ -680,11 +680,23 @@ fn row(cells: &[String], widths: &[usize]) -> String {
 }
 
 fn trunc(s: &str, w: usize) -> String {
-    if s.chars().count() <= w {
-        s.to_string()
-    } else {
-        s.chars().take(w - 1).collect::<String>() + "…"
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    // CJK 双宽:按显示宽度截/补,列才对齐(char 数会短算)
+    let width = s.width();
+    if width <= w {
+        return format!("{s}{}", " ".repeat(w - width));
     }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        if used + cw > w.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out + "…"
 }
 
 fn print_human(r: &Report, top: usize, f: Fields) {
