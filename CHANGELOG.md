@@ -101,6 +101,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **A TUI whose terminal vanished no longer hangs as a CPU-burning
+  zombie**: closing the hosting tmux/SSH session left the process stuck
+  inside crossterm's tty read loop (EOF/EBADF never break there, so the
+  event call never returns and the SIGTERM flag check is never reached —
+  measured: 23s+ alive at 10–70% CPU, immune to SIGTERM/SIGHUP). A
+  watchdog thread polls stdin for HUP and takes the process down
+  directly; a live terminal is never touched (12s live-soak no false
+  kill), and the normal SIGTERM path still works. Both the main monitor
+  and the fleet TUI get it.
 - **A swallowed clear now gets its closure**: the hourly budget could
   swallow the resolved notice of a fired episode with no retry (fires
   retry via due, clears didn't) — the user got the alert push and never

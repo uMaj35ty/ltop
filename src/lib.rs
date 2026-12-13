@@ -342,6 +342,41 @@ pub(crate) fn term_requested() -> bool {
     TERM_FLAG.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 死终端看门狗:PTY master 关闭后 slave 读永远 Ok(0)/EBADF,crossterm
+/// 0.29 的 tty 读内循环对两者都不 break(mio.rs try_read 的 TTY 臂对
+/// 非WouldBlock/非Interrupted 错误直接落回下一轮)——event 调用永不
+/// 返回,主循环顶部的旗标检查永远轮不到:SIGTERM/SIGHUP 置了旗也没人
+/// 消费,CPU 空转(soak 的 tmux kill-session 实测复现:僵而不死 23s+,
+/// ~10-70% CPU)。裸信号/关 fd 都捅不破卡死的 read,唯一干净出路 =
+/// 看门狗线程自己盯 HUP,探到直接收队:终端已经没了,没有可还原的
+/// 东西。stdin 非 tty(/dev/tty 回退形态)不起看门狗——本工具的 TUI
+/// 实际只从真终端启动。
+pub(crate) fn spawn_tty_watchdog() {
+    if unsafe { libc::isatty(0) } != 1 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ltop-ttywatch".into())
+        .spawn(|| loop {
+            let mut pfd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+            if rc > 0 {
+                // HUP/ERR = 终端已死:_exit 不碰 Rust 锁、不留半截恢复
+                unsafe { libc::_exit(0) };
+            }
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+        });
+}
+
 fn setup() -> Result<Tui> {
     enable_raw_mode()?;
     // DISAMBIGUATE_ESCAPE_CODES:esc 编码为完整 CSI 序列,消除裸 0x1B 与
@@ -396,6 +431,7 @@ fn run(
     std::thread::sleep(Duration::from_millis(350));
     app.update();
     let mut last_tick = Instant::now();
+    spawn_tty_watchdog();
 
     while !app.quit {
         // SIGTERM/SIGHUP:走正常退出路径,终端由既有守卫还原

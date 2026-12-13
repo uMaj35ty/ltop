@@ -1071,6 +1071,8 @@ fn run_tui(
     };
 
     let mut ui = ui::UiState::new();
+    // 与主监视器同款死终端看门狗(fleet.rs:1096 同一个 crossterm 陷阱)
+    crate::spawn_tty_watchdog();
     let res = (|| -> Result<()> {
         loop {
             // 每帧只带出要展开的节点快照(选中行 + 详情弹窗的那一两个)
