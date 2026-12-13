@@ -211,11 +211,10 @@ struct RuleState {
     /// 沿用上一段的 last_sent/refires 让退避继续管着(每 4 拍一个
     /// Fire+Clear 循环会把预算吃穿);够久 = 真新的一段,从零开始
     cleared_at: Option<u64>,
-    /// 当前激活段是不是"新的一段事"(激活时过了 settle 门):新段的
-    /// Fire/Clear 都进预算;抖动段的两侧都静默(状态照常推进,只是
-    /// 不再吃预算位)——否则悬在阈值上的规则每 8s 一个 Clear,20 条
-    /// 预算 3 分钟见底,别的规则被静默一小时
-    fresh: bool,
+    /// 本激活段是否真的发过通知(Fire/ReFire):解除通知只跟着它走
+    /// ——响过的段必须有收尾,没响过的段(预算压掉了 Fire)不发孤立
+    /// 的"已解除"
+    notified: bool,
     /// NewDevice 上次实际通告过的设备集(逗号连 id):settle 门按规则
     /// 压抖动,但设备是按台算的事件——同一台来回出没要压,另一台新
     /// 设备是不同的事件,不得被上一台的抖动窗口吞掉(基线见即入,
@@ -366,8 +365,11 @@ impl AlertEngine {
                     Self::verdict(rule, n)
                 };
                 let holding = matches!(v, Verdict::Hold(true));
-                // tail 在 states 借用前算好(只对成立的拍有信息量)
-                let tail = self.state_tail(rule, n, &fresh_ids);
+                // tail 在 states 借用前算好(只对成立的拍有信息量);
+                // new-device 重提拍 fresh_ids 为空,回落本段上次通告的
+                // 设备集(存在 states 里,先取出来)
+                let last_devices = self.states.get(&key).and_then(|s| s.last_devices.clone());
+                let tail = self.state_tail(rule, n, &fresh_ids, last_devices.as_deref());
                 let st = self.states.entry(key.clone()).or_insert(RuleState {
                     hits: 0,
                     misses: 0,
@@ -375,7 +377,7 @@ impl AlertEngine {
                     last_sent: None,
                     refires: 0,
                     cleared_at: None,
-                    fresh: false,
+                    notified: false,
                     last_devices: None,
                     last_message: String::new(),
                 });
@@ -414,14 +416,18 @@ impl AlertEngine {
                     let sig = fresh_ids.join(",");
                     let device_changed = matches!(rule, AlertRule::NewDevice)
                         && st.last_devices.as_deref() != Some(&sig);
-                    st.fresh = settled || device_changed;
-                    if st.fresh {
+                    if settled || device_changed {
                         st.last_sent = None;
                         st.refires = 0;
                         if matches!(rule, AlertRule::NewDevice) {
                             st.last_devices = Some(sig);
                         }
                     }
+                    // 新段从"还没响过"开始:解除通知跟着本段是否真的发过
+                    // Fire/ReFire 走(notified),不跟激活时的 settle 判定——
+                    // 预算风暴里 Fire 被压掉的段不该有"已解除",ReFire 发
+                    // 出去的段不能永远没有收尾
+                    st.notified = false;
                 }
                 // 激活期间每个"成立拍"都刷新现状话术:详情弹窗/行内富化
                 // 显示的是当前测量,不是上次通知时刻的旧值;失联冻结期
@@ -437,7 +443,7 @@ impl AlertEngine {
                 if st.active_since.is_some() && st.misses >= hyst {
                     st.active_since = None;
                     st.cleared_at = Some(now);
-                    if st.fresh && (self.sent_win.len() as u32) < self.max_per_hour {
+                    if st.notified && (self.sent_win.len() as u32) < self.max_per_hour {
                         self.sent_win.push_back(now);
                         events.push(AlertEvent::Clear(key.clone()));
                     }
@@ -465,7 +471,10 @@ impl AlertEngine {
                     )
                 };
                 if can_send {
-                    let msg = self.describe(rule, n, since, &fresh_ids);
+                    // 重提拍 fresh_ids 为空(设备早已入基线):回落本段
+                    // 上次通告过的设备集,通知才报得出是谁
+                    let last_devices = self.states.get(&key).and_then(|s| s.last_devices.clone());
+                    let msg = self.describe(rule, n, since, &fresh_ids, last_devices.as_deref());
                     let ev = if last_sent.is_none() {
                         AlertEvent::Fire(key.clone(), msg)
                     } else {
@@ -476,6 +485,11 @@ impl AlertEngine {
                     if last_sent.is_some() {
                         st.refires += 1;
                     }
+                    // 这一段真的响过了:解除通知跟着通知走,不看激活时的
+                    // settle 判定——预算风暴里被压掉 Fire 的段不该有
+                    // "已解除",ReFire 发出去的段(哪怕从抖动段续过来)
+                    // 不能永远没有收尾
+                    st.notified = true;
                     self.sent_win.push_back(now);
                     events.push(ev);
                 }
@@ -489,7 +503,13 @@ impl AlertEngine {
     /// 只在通知里报出设备,不然用户收到告警也不知道是谁
     /// 现状话术(不含规则短语与节点名):激活期间每拍刷新到
     /// RuleState.last_message,详情弹窗/行内富化/通知共用一套口径
-    fn state_tail(&self, rule: &AlertRule, n: &NodeEval, fresh_ids: &[String]) -> String {
+    fn state_tail(
+        &self,
+        rule: &AlertRule,
+        n: &NodeEval,
+        fresh_ids: &[String],
+        st_last_devices: Option<&str>,
+    ) -> String {
         let zh = self.zh;
         match rule {
             AlertRule::NodeRx(_) | AlertRule::NodeTx(_) => {
@@ -510,8 +530,20 @@ impl AlertEngine {
             AlertRule::ProcNet(name, v) => format!("{name} > {}", rate_str(*v)),
             AlertRule::ConnIp(ip) => ip.clone(),
             AlertRule::NewDevice => {
-                // id = "m:<mac>" | "i:<ip>@<iface>":剥掉前缀再展示
-                let names: Vec<String> = fresh_ids
+                // id = "m:<mac>" | "i:<ip>@<iface>":剥掉前缀再展示。
+                // 重提拍 fresh_ids 是空的(设备首见那拍就进了基线)——
+                // 回落到本段上次通告过的设备集,不然重提通知报不出是谁
+                let ids: Vec<String> = if fresh_ids.is_empty() {
+                    st_last_devices
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                } else {
+                    fresh_ids.to_vec()
+                };
+                let names: Vec<String> = ids
                     .iter()
                     .map(|id| {
                         let s = crate::sanitize_text(id);
@@ -542,6 +574,7 @@ impl AlertEngine {
         n: &NodeEval,
         _since: u64,
         fresh_ids: &[String],
+        last_devices: Option<&str>,
     ) -> String {
         let node = crate::sanitize_text(n.target);
         let zh = self.zh;
@@ -560,7 +593,7 @@ impl AlertEngine {
             AlertRule::NodeDown => (crate::pick_s(zh, "node unreachable", "节点持续失联"),),
         }
         .0;
-        let tail = self.state_tail(rule, n, fresh_ids);
+        let tail = self.state_tail(rule, n, fresh_ids, last_devices);
         let prefix = crate::pick_s(zh, "fleet", "fleet");
         if tail.is_empty() {
             format!("{prefix}: {head} — {node}")
@@ -892,6 +925,61 @@ mod tests {
             ev.iter()
                 .any(|e| matches!(e, AlertEvent::Fire(_, m) if m.contains("192.168.1.11"))),
             "另一台新设备必须通告: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn refire_notified_episode_gets_its_clear() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeTx(100.0)], false);
+        let hot = sample(0.0, 500.0);
+        let cold = sample(10.0, 0.0);
+        let hot_n = [node_eval("a", Some(&hot), None, 0)];
+        let cold_n = [node_eval("a", Some(&cold), None, 0)];
+        // 第一段(settled):Fire + Clear
+        let _ = eng.evaluate(&hot_n, 0);
+        let _ = eng.evaluate(&hot_n, 5);
+        let _ = eng.evaluate(&cold_n, 10);
+        let _ = eng.evaluate(&cold_n, 15);
+        // 抖动段:两侧静默
+        let _ = eng.evaluate(&hot_n, 20);
+        let _ = eng.evaluate(&hot_n, 25);
+        let _ = eng.evaluate(&cold_n, 30);
+        let _ = eng.evaluate(&cold_n, 35);
+        // 抖动段续到基础冷却过后:ReFire 发出去了 → 这段的解除必须
+        // 跟着发——解除跟随"本段是否真的响过",不跟激活时的 settle 判定
+        let _ = eng.evaluate(&hot_n, 610);
+        assert!(matches!(
+            eng.evaluate(&hot_n, 615).first(),
+            Some(AlertEvent::ReFire(_, _))
+        ));
+        let _ = eng.evaluate(&cold_n, 620);
+        assert!(
+            matches!(
+                eng.evaluate(&cold_n, 625).first(),
+                Some(AlertEvent::Clear(_))
+            ),
+            "响过的段必须有收尾"
+        );
+    }
+
+    #[test]
+    fn cap_dropped_fire_has_no_lone_resolve() {
+        let mut eng = AlertEngine::new(vec![AlertRule::NodeTx(100.0)], false);
+        eng.max_per_hour = 1;
+        // 预算位先占满:激活拍的 Fire 被压
+        eng.sent_win.push_back(0);
+        let hot = sample(0.0, 500.0);
+        let cold = sample(10.0, 0.0);
+        let hot_n = [node_eval("a", Some(&hot), None, 0)];
+        let cold_n = [node_eval("a", Some(&cold), None, 0)];
+        let _ = eng.evaluate(&hot_n, 0);
+        let ev = eng.evaluate(&hot_n, 5);
+        assert!(ev.is_empty(), "Fire 被预算压: {ev:?}");
+        // 回落:解除也必须静默——没响过的段不发孤立的"已解除"
+        let _ = eng.evaluate(&cold_n, 10);
+        assert!(
+            eng.evaluate(&cold_n, 15).is_empty(),
+            "没响过的段不得单独发解除"
         );
     }
 
