@@ -32,7 +32,7 @@ or edit `~/.config/ltop/fleet.conf` directly (hand-written lines are
 preserved across rewrites):
 
 ```text
-interval = 5          # seconds between rounds
+interval = 2          # seconds between rounds
 timeout  = 15         # per-node pull timeout
 master   = on         # ControlMaster connection reuse
 node = air
@@ -281,7 +281,7 @@ notifications never carry raw remote stderr.
 | `--token <HEX>` | serve Bearer token for the most recent http host (required for http; node side: `~/.local/state/ltop/serve-token`) |
 | `--save` | persist the effective node list to `fleet.conf`; explicit `--transport`/`--port` values override the config, unset ones keep it |
 | `--once` | one round, non-interactive, exit |
-| `--interval <S>` | seconds between rounds (default 5, min 1) |
+| `--interval <S>` | seconds between rounds (default 2, min 1) |
 | `--timeout <S>` | per-node pull timeout (default 15) |
 | `--theme <FILE>` | theme file for the TUI (default: the theme saved by the main ltop view) |
 | `setup <TARGET> [--cmd <COMMAND>]` | key doctor: install, verify, print hardening line; `--cmd` overrides the remote command used to verify (macOS full paths) |

@@ -8,7 +8,7 @@
 //!
 //! 语法:
 //! ```text
-//! interval = 5          # 轮询间隔(秒)
+//! interval = 2          # 轮询间隔(秒)
 //! timeout  = 15         # 单节点拉取时限(秒)
 //! master   = on         # ControlMaster 连接复用(on/off)
 //! node = uMaj@air       # 节点,可重复
@@ -150,7 +150,7 @@ pub struct FleetConf {
 impl Default for FleetConf {
     fn default() -> Self {
         FleetConf {
-            interval: 5,
+            interval: 2,
             timeout: 15,
             master: true,
             nodes: Vec::new(),
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn bad_values_fall_back_to_extra() {
         let c = FleetConf::parse("interval = abc\nnode =\nmaster = maybe\n");
-        assert_eq!(c.interval, 5, "坏值回落默认且保留原行");
+        assert_eq!(c.interval, 2, "坏值回落默认且保留原行");
         assert!(c.master);
         assert!(c.extra.iter().any(|l| l.contains("interval = abc")));
         assert!(c.extra.iter().any(|l| l.contains("master = maybe")));

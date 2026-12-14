@@ -646,6 +646,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- **The fleet poll cadence defaults to 2 s** (was 5 s), matching the
+  main monitor's tick; the `- / +` ladder and `fleet.conf`'s
+  `interval =` key are unchanged (1 s … 60 s).
 - **Per-node polling with a fixed beat**: each node is pulled on its own
   schedule and lands as soon as it answers — one slow or dead node (a
   retired mDNS name can cost ~10 s per pull) no longer holds the round;

@@ -393,7 +393,7 @@ OPTIONS:
                       still needs the resident daemon's baseline) and the
                       process exits 1 when any node failed or an alert
                       fired — cron/CI can gate on the exit code
-    --interval <S>    seconds between rounds (default 5, min 1)
+    --interval <S>    seconds between rounds (default 2, min 1)
     --timeout <S>     per-node pull timeout (default 15)
     --theme <FILE>    theme file for the TUI (default: the theme saved by the
                       main ltop view)

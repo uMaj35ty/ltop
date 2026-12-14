@@ -28,7 +28,7 @@ $ ltop fleet --host air --cmd '/opt/homebrew/bin/ltop --json' --host fedora --sa
 或直接编辑 `~/.config/ltop/fleet.conf`(手写的行在重写时原样保留):
 
 ```text
-interval = 5          # 轮询间隔(秒)
+interval = 2          # 轮询间隔(秒)
 timeout  = 15         # 单节点拉取时限(秒)
 master   = on         # ControlMaster 连接复用
 node = air
@@ -221,7 +221,7 @@ alert node-down            # 节点连续 3 轮失联
 | `--token <HEX>` | 最近一个 http 主机的 serve Bearer token(http 必配;节点侧:`~/.local/state/ltop/serve-token`) |
 | `--save` | 把生效节点表写入 `fleet.conf`;显式给的 `--transport`/`--port` 覆盖配置,没给的保持原值 |
 | `--once` | 单轮、非交互、退出 |
-| `--interval <S>` | 轮询间隔秒数(默认 5,最小 1) |
+| `--interval <S>` | 轮询间隔秒数(默认 2,最小 1) |
 | `--timeout <S>` | 单节点拉取时限秒数(默认 15) |
 | `--theme <文件>` | TUI 用的主题文件(默认:主界面保存的主题) |
 | `setup <目标> [--cmd <命令>]` | 密钥 doctor:装钥、验证、打印硬化行;`--cmd` 覆盖验证用的远端命令(macOS 给全路径) |
