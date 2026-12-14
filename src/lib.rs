@@ -297,8 +297,13 @@ pub fn cli_main() -> Result<()> {
             parsed.map(Duration::from_millis)
         });
 
-    let mut terminal = setup()?;
+    // 终端先行:stdin 不是 tty 时把控制终端接到 fd 0(mac 上 crossterm 的
+    // 事件源在这条路直接起不来);旗标在动终端之前就装好:setup() 与装旗
+    // 之间的窗口里来一个外部 kill,默认动作会把终端留在 raw + 备用屏上
+    attach_tty_stdin()?;
     install_term_flag();
+    install_interrupt_flag();
+    let mut terminal = setup()?;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = restore();
@@ -338,8 +343,99 @@ pub(crate) fn install_term_flag() {
         );
     }
 }
+
+/// TUI 路径额外接管 SIGINT/SIGQUIT(同一面旗):终端已经在 raw + 备用屏
+/// 时被外部 `kill -INT/-QUIT`,默认动作是当场死掉、终端留在 raw 态(用户
+/// 得手动 reset)。键盘的 Ctrl-C 在 raw 模式下是按键事件,不经这里。
+/// 只给会查旗标的 TUI 循环装:无头 CLI、`--once`、`fleet setup` 保持默认
+/// 的「Ctrl-C 立刻死」(那几条路径的循环不查旗,装了反而会把 Ctrl-C 吞掉)
+pub(crate) fn install_interrupt_flag() {
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGQUIT,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+    }
+}
 pub(crate) fn term_requested() -> bool {
     TERM_FLAG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// TUI 路径的 stdin 治理:stdin 不是终端时(管道、脚本、`ltop < /dev/null`、
+/// setsid 包装),把控制终端 `/dev/tty` 接到 fd 0。两个理由:
+/// - macOS 上 crossterm 0.29 的事件源在「stdin 非 tty」这条路初始化直接
+///   失败——`/dev/tty` 打得开,事件源照样报一句难懂的 Failed to initialize
+///   input reader 然后退出(实测);让 crossterm 看到「stdin 就是终端」,
+///   两平台走同一条已验证的路;
+/// - 事件源、raw mode、看门狗从此都盯同一个 fd 0,不存在「读的」与「盯的」
+///   不是同一个终端的组合。
+///
+/// dup2 会顺手关掉旧的 fd 0 并清掉新 fd 的 CLOEXEC:ssh 子进程继续继承
+/// 终端(fleet setup 的密码输入不受重定向影响)。没有控制终端才是真正的
+/// 错误:给人话,而不是 crossterm 的黑话
+pub(crate) fn attach_tty_stdin() -> Result<()> {
+    if unsafe { libc::isatty(0) } == 1 {
+        return Ok(());
+    }
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|e| {
+            let e = e.to_string();
+            if crate::cli_lang_zh() {
+                anyhow::anyhow!(
+                    "没有控制终端——全屏界面需要一个终端来画(无头场景请用 --json、--dump、--schema;系统错误:{e})"
+                )
+            } else {
+                anyhow::anyhow!(
+                    "no controlling terminal — the full-screen view needs a terminal to draw into (headless forms: --json, --dump, --schema; os error: {e})"
+                )
+            }
+        })?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: tty 是刚打开的 /dev/tty;dup2 到 0 会关掉旧 fd 0 并清 CLOEXEC
+    if unsafe { libc::dup2(tty.as_raw_fd(), 0) } < 0 {
+        return Err(anyhow::anyhow!(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// 终端是否已经挂断(master 关闭):对 stderr 零超时 poll,只认 HUP/ERR。
+/// events 必须把 POLLHUP|POLLERR 列进去——macOS 的 poll 对 events=0 的 fd
+/// 不上报挂断(Linux 上报,两平台实测);stderr 不是 tty(重定向到
+/// 文件/管道)时永远不会 HUP → 恒 false
+pub(crate) fn terminal_hung_up() -> bool {
+    let mut pfd = libc::pollfd {
+        fd: 2,
+        events: libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    // SAFETY: 单 fd 零超时 poll,只读 revents
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// 终端死透后的收尾护栏:把 stdout/stderr 接到 /dev/null。终端已死,
+/// 后面任何库的报错打印(ratatui 的 `Terminal::drop` 会 `eprintln!`
+/// 「Failed to show the cursor」、crossterm 的 restore)对死终端写都会
+/// EIO——`eprintln!` 写失败直接 panic,干净退出就变成 panic 101。
+/// 写进 /dev/null 之后,这些打印全部无害化
+pub(crate) fn neuter_dead_terminal() {
+    let null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .expect("open /dev/null");
+    use std::os::fd::AsRawFd;
+    // SAFETY: dup2 到 1/2(清 CLOEXEC,进程马上就要退出,无所谓)
+    unsafe {
+        libc::dup2(null.as_raw_fd(), 1);
+        libc::dup2(null.as_raw_fd(), 2);
+    }
 }
 
 /// 死终端看门狗:PTY master 关闭后 slave 读永远 Ok(0)/EBADF,crossterm
@@ -349,29 +445,39 @@ pub(crate) fn term_requested() -> bool {
 /// 消费,CPU 空转(soak 的 tmux kill-session 实测复现:僵而不死 23s+,
 /// ~10-70% CPU)。裸信号/关 fd 都捅不破卡死的 read,唯一干净出路 =
 /// 看门狗线程自己盯 HUP,探到直接收队:终端已经没了,没有可还原的
-/// 东西。stdin 非 tty(/dev/tty 回退形态)不起看门狗——本工具的 TUI
-/// 实际只从真终端启动。
+/// 东西。
+///
+/// 盯的就是 crossterm 事件源在读的那个终端:两个 TUI 入口都先经
+/// `attach_tty_stdin` 把控制终端接到 fd 0,这里只需要盯 fd 0
+/// (第一版只认 isatty(0)、也没有 attach:stdin 非 tty 的形态上僵尸
+/// 原样复现——实测终端消失后 R 态烧满一核,SIGTERM/SIGHUP 都杀不掉)
 pub(crate) fn spawn_tty_watchdog() {
-    if unsafe { libc::isatty(0) } != 1 {
-        return;
-    }
     let _ = std::thread::Builder::new()
         .name("ltop-ttywatch".into())
-        .spawn(|| loop {
-            let mut pfd = libc::pollfd {
-                fd: 0,
-                events: libc::POLLHUP | libc::POLLERR,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
-            if rc > 0 {
-                // HUP/ERR = 终端已死:_exit 不碰 Rust 锁、不留半截恢复
-                unsafe { libc::_exit(0) };
-            }
-            if rc < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() != std::io::ErrorKind::Interrupted {
+        .spawn(|| {
+            let fd = 0;
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLHUP | libc::POLLERR,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+                if rc > 0 {
+                    // 只认 HUP/ERR:poll 还会无条件报出别的(POLLNVAL = fd
+                    // 失效之类),那不是「终端死了」,不许拿它当死刑判决
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                        // 终端已死:_exit 不碰 Rust 锁、不留半截恢复
+                        unsafe { libc::_exit(0) };
+                    }
+                    // 别的事件:没法再从这里判断终端死活,收摊(不乱杀)
                     return;
+                }
+                if rc < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        return;
+                    }
                 }
             }
         });
@@ -420,6 +526,9 @@ fn run(
     auto_log: bool,
     follow_theme: bool,
 ) -> Result<Option<PathBuf>> {
+    // 看门狗先于一切耗时:建 App、预热采样(350ms)期间终端死了,主线程
+    // 一样会一头扎进 crossterm 的读循环
+    spawn_tty_watchdog();
     let mut app = App::new(log_interval);
     // CLI --follow-theme 在配置之上再开一档(配置默认关)
     app.theme_live_follow = app.theme_live_follow || follow_theme;
@@ -431,36 +540,51 @@ fn run(
     std::thread::sleep(Duration::from_millis(350));
     app.update();
     let mut last_tick = Instant::now();
-    spawn_tty_watchdog();
 
-    while !app.quit {
-        // SIGTERM/SIGHUP:走正常退出路径,终端由既有守卫还原
-        if term_requested() {
-            break;
-        }
-        terminal.draw(|f| ui::draw(f, &app))?;
+    // 循环收在一个闭包里:终端挂断(EIO 等)要在这一层按正常退出处理,
+    // 而不是把错误抛给调用方(那会让终端死亡变成 Error + 非零退出码)
+    let loop_res: Result<()> = (|| {
+        while !app.quit {
+            // SIGTERM/SIGHUP:走正常退出路径,终端由既有守卫还原
+            if term_requested() {
+                break;
+            }
+            terminal.draw(|f| ui::draw(f, &app))?;
 
-        let timeout = app.tick.saturating_sub(last_tick.elapsed());
-        if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(&mut app, key.code, key.modifiers);
+            let timeout = app.tick.saturating_sub(last_tick.elapsed());
+            if event::poll(timeout)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key(&mut app, key.code, key.modifiers);
+                    }
+                    Event::Mouse(m) => handle_mouse(&mut app, &m),
+                    _ => {}
                 }
-                Event::Mouse(m) => handle_mouse(&mut app, &m),
-                _ => {}
             }
-        }
 
-        if last_tick.elapsed() >= app.tick {
-            // omarchy 跟随模式(--follow-theme / theme_live_follow):主题文件
-            // 被重写(omarchy-theme-set)即热重载,下一帧 draw 拿到新调色板
-            if app.theme_live_follow {
-                theme::poll_omarchy_follow();
+            if last_tick.elapsed() >= app.tick {
+                // omarchy 跟随模式(--follow-theme / theme_live_follow):主题文件
+                // 被重写(omarchy-theme-set)即热重载,下一帧 draw 拿到新调色板
+                if app.theme_live_follow {
+                    theme::poll_omarchy_follow();
+                }
+                app.update();
+                last_tick = Instant::now();
             }
-            app.update();
-            last_tick = Instant::now();
         }
+        Ok(())
+    })();
+    // 终端挂断(事件循环里的 draw/poll 报了 EIO):没有可还原的对象,
+    // 也没有可报告的对象——按正常退出收场,与看门狗的 _exit(0) 同义。
+    // 先把 1/2 接到 /dev/null:后面的 restore、Terminal::drop(它会
+    // eprintln!「Failed to show the cursor」)对死终端写一律 EIO,
+    // eprintln! 写失败就是 panic,干净退出就变成 panic 101
+    if terminal_hung_up() {
+        neuter_dead_terminal();
+        let log_path = app.log.finalize();
+        return Ok(log_path);
     }
+    loop_res?;
     // 录制收尾:flush+关闭,路径由 cli_main 在备用屏关闭后打印
     // (restore 前打印会被 LeaveAlternateScreen 连屏丢弃)
     let log_path = app.log.finalize();
@@ -2105,21 +2229,28 @@ mod tests {
         let before = all_pids();
         let new_pid =
             start_cmd(&["sleep".to_string(), "30".to_string()]).expect("spawn detached sleep");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert!(
-            pid_runs(new_pid, "sleep"),
-            "detached child must be alive and running sleep"
-        );
+        // 轮询到条件成立为止,不 sleep 固定时长再断言:满载的并行测试里
+        // 150ms/300ms 偶发不够(Air 全量并行下实测过一次偶败)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_runs(new_pid, "sleep") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached child must come up and run sleep"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         kill_pid(new_pid);
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        while pid_runs(new_pid, "sleep") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "killed child must be reaped, not left as a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         // the pid is fresh (never seen in this process' snapshot before)
         assert!(!before.contains(&new_pid));
         // and reaped: start_cmd's reap thread must have waited it, leaving no
         // zombie entry behind (the old "drop the Child" code leaked one)
-        assert!(
-            !pid_runs(new_pid, "sleep"),
-            "killed child must be reaped, not left as a zombie"
-        );
     }
 
     /// p/c focus: first press focuses, second press unfocuses — and unfocusing
