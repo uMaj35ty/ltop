@@ -8,14 +8,25 @@ readme = "README.md"
 repository = "https://github.com/uMaj35ty/ltop"
 default-run = "ltop"
 autobins = false
-# the docs-site media tree ships via the GitHub release and the website,
-# not the crate — assets/ itself must stay (themes are include_str!'d at
-# build time). The screenshots pushed 0.2.12 past crates.io's 10 MiB cap
+# a distribution package carries only what the application needs: the
+# GitHub repo is the only full copy (the docs site, screenshots, tests,
+# changelog and release tooling live there and run in CI/repo only). assets/ itself must
+# stay (themes are include_str!'d at build time); the screenshots pushed
+# 0.2.12 past crates.io's 10 MiB cap
 exclude = [
     "assets/screenshots",
     "book",
     "book-zh",
     "website",
+    "docs",
+    "deploy",
+    "scripts",
+    "tests",
+    ".github",
+    ".gitignore",
+    "deny.toml",
+    "CHANGELOG.md",
+    "SECURITY.md",
 ]
 
 [[bin]]
@@ -39,6 +50,13 @@ unicode-width = "0.2"
 # aya/eBPF 加载器仅 Linux(ltop-bpf 二进制);mac 构建不引入
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = "0.16.0"
+
+# macOS 的事件源换纯 poll(2) 实现(crossterm 的 use-dev-tty):默认的
+# mio/kqueue 实现在 mac 上对「stdin 非 tty → /dev/tty dup2 到 fd 0」的
+# fd 注册失败,事件源起不来(use-dev-tty 正是为这类 mac 问题而设)。
+# Linux 保持默认实现不动
+[target.'cfg(target_os = "macos")'.dependencies]
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 aya-obj = "0.6"

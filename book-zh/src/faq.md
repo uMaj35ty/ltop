@@ -96,6 +96,16 @@ eBPF 助手运行下限 = glibc 2.35 + 有 kprobes + 内核 BTF 的内核（CO-R
 只要二进制能链接就能跑。Ubuntu 的 `-kvm` 云内核裁了 kprobes——换
 `generic` 内核。Ubuntu 22.04 的原版 5.15 generic 内核自带 BTF。
 
+## 终端关了（或 ssh 断了）——ltop 还在跑吗？
+
+不在。两个 TUI（主监视器和 `ltop fleet`）都带一个看门狗线程，盯着自己
+正在读的那个终端：终端一挂断（tmux `kill-session`、ssh 断线、窗口关闭）
+进程约一秒内自行退出，即使 stdin 不是终端（`ltop < /dev/null`，macOS
+也一样）。
+事后没有东西要收拾：终端已经没了，无从还原；正在进行的录制至多丢最后
+一行。活着的终端不会被碰；外部 `kill -TERM`、`kill -INT`、`kill -QUIT`
+走正常退出路径，终端恢复正常输入模式（不会留在 raw 状态）。
+
 ## ltop 会不会偷偷联网/狂扫我的网络？
 
 没有遥测，永远没有。唯一的对外动作是 LAN 扫描: 往自己子网发小 UDP 包

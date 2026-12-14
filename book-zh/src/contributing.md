@@ -39,7 +39,9 @@ PR 的标准。
 - 从 `master` 拉分支;一个 PR 只做一件事。
 - 提交信息惯例:一行高密度摘要,讲清做了什么与为什么(见 `git log`)。
 - CI 必须绿(三个 CI 目标的 test + clippy)。发版由维护者执行:tag →
-  签名 tarball → Homebrew tap → crates.io → 文档站。
+  GitHub Release 上的 tarball + `SHA256SUMS`(二进制不签名)→ Homebrew
+  tap(只跟稳定版 tag)→ crates.io(稳定版,人工发布)。文档站从 `master`
+  部署——改动了书、站点或文档的推送,或手动触发——打 tag 本身不触发。
 
 ## 安全敏感改动
 

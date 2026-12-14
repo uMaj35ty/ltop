@@ -54,9 +54,19 @@ same `[key] label` footer. Three boxes:
 - **¹fleet** — Σ rx / Σ tx braille graphs for the whole fleet with a
   step-scaled peak (instant rise, halving steps down, so one burst does
   not flatten the history *and* the old graph keeps its exact shape
-  between events), a **true-time x-axis** (every sample carries its
-  beat's timestamp and is resampled onto a uniform time grid, so jittery
-  poll latency cannot distort the scroll speed), **stacked per node**: every alive node gets a fixed
+  between events) floored by the window maximum (a burst still on
+  screen is never clipped; the `peak` figure in the plot header is the
+  scale the graph actually uses, 64 KiB/s at the minimum that idle
+  graphs keep), a **true-time x-axis** (every sample carries its beat's
+  timestamp and is resampled onto a uniform time grid, so jittery poll
+  latency cannot distort the scroll speed; a gap longer than two
+  intervals — space-pause, system sleep — is folded to a single step
+  rather than bridged by a ramp nobody measured; changing the interval
+  keeps every retained beat on screen, and the chart remembers the last
+  four hours of samples by timestamp (not a fixed beat count), so a
+  wide window is drawn from real history for as long as ltop has been
+  running),
+  **stacked per node**: every alive node gets a fixed
   identity-colored band (layer order = declaration order, band thickness
   = its share of the beat's Σ), so who is eating the bandwidth is
   readable straight off the graph. With six to eight alive nodes the
@@ -92,8 +102,11 @@ zoom the focused box.
   after it — the menu holds the graph mode (`n`: stacked bands → hybrid
   bands + Σ trace → plain Σ line; with more than eight alive nodes
   every mode renders the plain Σ line), the sort order (`s`), the
-  layout (`Tab`) and the help entry; arrow keys are conventional and
-  not shown
+  layout (`Tab`) and the help entry. **↑/↓** (or **j/k**) select a row,
+  **enter** / **→** / **space** cycle it, **←** cycles back, and the key
+  printed on a row (`n`, `s`, `Tab`, `h`) acts on that row; **esc** /
+  **m** close it, and while it is open the footer lists only the keys
+  that still work. Arrow keys are conventional and not shown
 - **space** pause / resume background polling, **r** pull one round now
 - **- / +** poll interval: shorter / longer (stepped 1 s … 60 s)
 - **c** copy `ssh <node> 'kill <pid>'` for the selected node's most active
@@ -119,7 +132,8 @@ in ²nodes / ³alerts to select it, double-click to open the detail, the
 wheel moves the selection in whichever box is under the pointer (the
 view follows while that box has focus), and the nodes scrollbar supports
 track-click paging and thumb dragging. Inside popups, the wheel scrolls
-and a click outside closes them. (Under tmux, events only reach ltop
+and a click outside closes them; menu rows are clickable (a double-click
+cycles the row). (Under tmux, events only reach ltop
 when tmux's own mouse mode is off.)
 
 Non-interactive runs (`--once`, or stdout not a terminal) print one table
@@ -145,7 +159,9 @@ individual pulls take. A node that fails is retried with a growing
 backoff (interval ×2, ×4, … capped at max(interval, 30 s)) instead of hammering every
 beat, and picking itself back up within one beat once it answers again.
 **space** pauses polling entirely (in-flight pulls still land, the beat
-freezes), **r** pulls every idle node immediately. One consequence of
+freezes; on the chart the pause is folded to a single step, so the
+history before and after it stays adjacent), **r** pulls every idle node
+immediately. One consequence of
 the fixed beat: rate rules only count *fresh* samples, so a slow node
 that answers less often than once per beat neither triggers an alert on
 a stale spike nor resets one with stale calm. `--once` keeps the old

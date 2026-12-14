@@ -144,7 +144,8 @@ characters dropped), and the CLI output paths sanitize them explicitly.
 
 Releases are built from tagged commits with `--locked` (Cargo.lock is
 committed). All GitHub Actions are pinned to commit SHAs; workflows run
-least-privilege (CI is read-only; only the release job holds
-`contents: write`, and the tap job's token never persists on the runner).
+least-privilege (CI and the release build are read-only; `contents: write`
+is held by two jobs only — the release job and the site deploy, which
+pushes `gh-pages` — and the tap job's token never persists on the runner).
 Dependabot (actions + crates) and secret scanning with push protection are
 enabled on the repository.

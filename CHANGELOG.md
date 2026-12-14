@@ -3,7 +3,7 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — 0.3.0-beta (fleet)
+## [0.3.0-beta] - 2026-12-14
 
 ### Added
 
@@ -20,10 +20,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - **The fleet footer follows the main monitor's convention and gains an
   m settings menu**: `q` quit leads, `m` menu sits right after it —
   the menu holds the graph mode, sort order, layout and the help entry
-  (↑↓ select, enter cycles, esc closes; q closes the menu first). The
-  footer drops the arrow keys (conventional, never shown) and the
-  help/graph/sort/layout hints now live in the menu instead of
-  cluttering the footer; the help list leads with q and skips arrows.
+  (↑↓ or j/k select, enter/→/space cycle the row, ← cycles back, the
+  key printed on a row acts on that row, esc closes; q closes the menu
+  first). Rows are clickable (a double-click cycles), the wheel moves
+  the selection, and while the menu is open the footer lists only the
+  keys that still work. The footer drops the arrow keys (conventional,
+  never shown) and the help/graph/sort/layout hints now live in the
+  menu instead of cluttering the footer; the help list leads with q and
+  skips arrows.
 - **¹fleet graph modes (`n`)**: the Σ chart cycles stacked per-node
   bands → hybrid (bands + a Σ trace line riding the top, the main
   monitor's hybrid treatment applied to the stacked chart) → a plain Σ
@@ -125,6 +129,78 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Fixed
 
+- **The plain Σ line ran backwards in time** (line mode, and the fallback
+  used beyond eight alive nodes): the visible window was sliced
+  newest-first while its timestamps stayed oldest-first, so the newest
+  sample was drawn at the left edge — a burst appeared on the left and
+  travelled right. The stacked and hybrid bands were unaffected (their
+  trace is derived from the band tops). Rendering-level tests now pin
+  the orientation of every mode.
+- **Changing the poll interval keeps the whole retained history on
+  screen**: the window was cut by sample count (the last `width`
+  samples) while the grid is laid out in time, so after `+` the retained
+  samples covered one corner of the window and the rest was painted as
+  zero although the history was still in memory — with 240 one-second
+  beats, going to 5 s left 33 of the 42 classic-layout columns blank and
+  going to 2 s left 59 of the 118 wide-layout ones. The whole retained
+  history is resampled onto the grid now, in either direction, so both
+  cases show data in every column. Retention itself is by time span
+  now: the chart remembers the last four hours of samples, pruned by
+  timestamp instead of a fixed 240-beat count (one-second beats used to
+  cover four minutes), so a window `width × interval` seconds wide is
+  drawn from real measurements for as long as ltop has been running,
+  and only the time before ltop started stays empty.
+- **Pauses and suspend no longer draw ramps nobody measured**: a gap
+  longer than two intervals (space-pause, system sleep, or the coarse
+  beats sampled before `-`) is folded to a single nominal step, so the
+  graph shows what the beat axis always showed — the two ends adjacent —
+  instead of a linear bridge across the gap, and a pause longer than the
+  window no longer pushes the earlier history off the chart.
+- **The stacked and hybrid charts no longer clip spikes that are still
+  in the window**: their scale used the step peak alone, which halves
+  every beat and soon drops below a spike still on screen — the spike
+  was flattened to the ceiling and 3M looked like 4M. All three modes
+  now share the main monitor's rule (the larger of the window maximum
+  and the step peak), and the `peak` label reports the scale the graph
+  actually uses — 64 KiB/s at the minimum that idle graphs keep.
+- **A fresh install no longer hears about a config it never had**: with
+  no `~/.config/ltop/config.conf` yet — the starting point of every new
+  machine — every entry point printed `ltop: cannot read config — using
+  defaults (No such file or directory)`: `--schema` once, `--dump` and
+  `--json` twice, `fleet --help` too, the fleet table on every round,
+  and the TUI left the line on screen after it exited. A missing file is
+  the normal first-run state and is silent again; a file that exists but
+  cannot be read (or is not UTF-8) still warns, now once per process
+  like bad-value lines. Covered by tests that run the real binary against
+  an empty HOME.
+- **The m menu works with the mouse**: the popup's hit rectangle was
+  cleared every frame while the menu was open (the frame-end check did
+  not know about the menu), so the mouse could not see it — an outside
+  click did not close it, clicks and the wheel went through to the box
+  underneath, and a double-click opened a node detail with the menu
+  still up.
+- **Menu keys match what the menu shows**: the keys printed on the rows
+  (`n`, `s`, `Tab`, `h`) now act on their row (only `h` did), `←` cycles
+  backwards, and `j`/`k`/`l` follow the main monitor's menu habits.
+- **Smaller fleet view fixes**: dominant-band hysteresis no longer paints
+  a band's lone first dot in its neighbour's colour; the zh menu lines
+  its values up (labels are padded by display width, not character
+  count); the fleet title reads `n graph …` with a space; beyond eight
+  alive nodes it says `line`, the mode actually drawn; the zh help and
+  detail popups carry their zh titles.
+- **Housekeeping**: end-to-end regression tests run the real `ltop` in a
+  real PTY for the dead-terminal and signal cases
+  (`tests/tty_watchdog.rs`); the detached-child test polls for its
+  conditions instead of sleeping fixed intervals (it could fail under a
+  full parallel run on macOS), and a scheduler test waits for its gated
+  pull to start instead of assuming the fetch thread was already
+  scheduled; the crate package carries only what the
+  application needs (the docs, the changelog, the security note, deploy
+  files, scripts, tests and CI files are excluded);
+  `pin-project-lite` moved off a
+  yanked release; the `cargo-deny-action` pin is locked to a commit like
+  every other action; the contributing guide describes the release
+  pipeline as it is (tarballs + `SHA256SUMS`, not signed).
 - **Graphs no longer morph while idle ("old graph changes as the x-axis
   moves")**: the y-scale peak decayed continuously (×0.97 per beat), so
   the scale — and with it the entire drawn history — reshaped every
@@ -137,10 +213,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   inside crossterm's tty read loop (EOF/EBADF never break there, so the
   event call never returns and the SIGTERM flag check is never reached —
   measured: 23s+ alive at 10–70% CPU, immune to SIGTERM/SIGHUP). A
-  watchdog thread polls stdin for HUP and takes the process down
-  directly; a live terminal is never touched (12s live-soak no false
+  watchdog thread polls the terminal for HUP/ERR and takes the process
+  down directly; a live terminal is never touched (12s live-soak no false
   kill), and the normal SIGTERM path still works. Both the main monitor
-  and the fleet TUI get it.
+  and the fleet TUI get it. Three gaps found later in this cycle are
+  closed in the same place: `ltop < /dev/null` (crossterm then reads
+  `/dev/tty`, which the watchdog did not watch — the zombie came back
+  unchanged, one full core), any poll event other than HUP/ERR counting
+  as "dead", and arming only after the warm-up sampling. An external
+  SIGINT/SIGQUIT during a TUI session now takes the normal exit path
+  too, instead of dying with the terminal left in raw mode; the
+  headless CLI, `--once` and `fleet setup` keep the default immediate
+  Ctrl-C.
+- **The TUIs now run even when stdin is not a terminal** (`ltop <
+  /dev/null`, launch scripts, setsid wrappers): on macOS crossterm's
+  event source cannot initialize from a non-tty stdin and the TUI died
+  at once with a cryptic `Failed to initialize input reader`. Both TUIs
+  now attach the controlling terminal to stdin themselves before
+  drawing, and on macOS the event source runs on plain file-descriptor
+  polling (`use-dev-tty`; the kqueue-based one cannot initialize in
+  that shape), so it works on every platform. With no controlling
+  terminal at all they say so in plain words instead of crossterm's
+  error. And when the terminal does hang up, the shutdown is clean:
+  the streams are pointed at `/dev/null` first and the process exits 0,
+  where ratatui's `Terminal::drop` used to print its restore error to
+  the dead terminal and end in a panic (`exit 101`). The headless forms
+  (`--json`, `--dump`, `--schema`, `fleet --once`, `fleet setup`) never
+  touch stdin.
 - **A swallowed clear now gets its closure**: the hourly budget could
   swallow the resolved notice of a fired episode with no retry (fires
   retry via due, clears didn't) — the user got the alert push and never
@@ -1254,5 +1353,21 @@ First public release.
 - x86_64 Linux only; a launch check aborts with a clear message on other architectures.
 - Data scopes differ by design (PROCS = payload via eBPF; NET box = NIC bytes incl. headers/retransmits) — see the in-app help panel and README "Data scopes".
 
+[0.3.0-beta]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0-beta
+[0.2.13]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.13
+[0.2.12]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.12
+[0.2.11]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.11
+[0.2.10]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.10
+[0.2.9]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.9
+[0.2.8]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.8
+[0.2.7]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.7
+[0.2.6]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.6
+[0.2.5]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.5
+[0.2.4]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.4
+[0.2.3]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.3
+[0.2.2]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.2
+[0.2.1]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.1
+[0.2.0]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.0
+[0.1.3]: https://github.com/uMaj35ty/ltop/releases/tag/v0.1.3
 [0.1.2]: https://github.com/uMaj35ty/ltop/releases/tag/v0.1.2
 [0.1.1]: https://github.com/uMaj35ty/ltop/releases/tag/v0.1.1
