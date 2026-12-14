@@ -3,7 +3,7 @@
 //! file immediately (no hot file watching — restart-free by construction).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::app::LayoutMode;
 use crate::collect::conn::{ConnFilter, ConnSort};
@@ -454,32 +454,15 @@ impl Config {
         if let Some(dir) = path.parent() {
             sweep_stale_atomic_tmp(dir, "config");
         }
-        let content = match fs::read(&path).map(String::from_utf8) {
-            Ok(Ok(text)) => text,
-            // 文件在但读不动/不是 UTF-8:出声,不静默当没配置
-            Ok(Err(_)) => {
-                eprintln!(
-                    "ltop: config file is not valid UTF-8 — using defaults ({})",
-                    path.display()
-                );
-                return cfg;
-            }
-            Err(e) => {
-                eprintln!(
-                    "ltop: cannot read config — using defaults ({e}) ({})",
-                    path.display()
-                );
-                return cfg;
-            }
-        };
-        for line in content.lines() {
-            cfg.apply_line(line);
-        }
-        // 坏值行出声:静默回落等于"配置没生效"且没人知道(fleet 的同款
-        // 纪律)。Config::load 每次运行会被调多次(App::new/boot),只警
-        // 告一次
+        let unreadable = cfg.read_from(&path);
+        // 出声:读不动 / 不是 UTF-8 / 坏值行——静默回落等于「配置没生效」
+        // 且没人知道(fleet 的同款纪律)。Config::load 每次运行会被调多次
+        // (App::new/boot,fleet 表格模式每轮一次),只警告一次
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !cfg.bad_lines.is_empty() && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if let Some(w) = unreadable {
+                eprintln!("ltop: {w}");
+            }
             for bad in &cfg.bad_lines {
                 let bad = crate::sanitize_text(bad);
                 eprintln!(
@@ -488,6 +471,35 @@ impl Config {
             }
         }
         cfg
+    }
+
+    /// 读 `path` 处的配置盖到 self 上(load_persisted 的内核;测试带临时
+    /// 文件直调)。返回 Some(警告文案) = 文件在却读不动 / 不是 UTF-8,出声
+    /// 归调用方;None = 读到了,**或者文件不存在**——还没建过 config.conf
+    /// 是每个新装用户的常态,不是错误,一个字都不该出声。第八轮把
+    /// NotFound 并进「读不动」一起警告:新装机器上连 `fleet --help` 都先
+    /// 吐一行 cannot read config,TUI 启动时那行还留在屏幕上(修后复查时
+    /// 沙箱 HOME 里抓到——两台开发机都有配置文件,实机从没见过)
+    fn read_from(&mut self, path: &Path) -> Option<String> {
+        match fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    for line in text.lines() {
+                        self.apply_line(line);
+                    }
+                    None
+                }
+                Err(_) => Some(format!(
+                    "config file is not valid UTF-8 — using defaults ({})",
+                    path.display()
+                )),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!(
+                "cannot read config — using defaults ({e}) ({})",
+                path.display()
+            )),
+        }
     }
 
     /// 单行应用(load_persisted 的循环体;测试直调以覆盖未知键保留)
@@ -805,6 +817,72 @@ mod tests {
         assert!(c.extra.iter().any(|l| l.contains("boxes = xyz")));
         assert!(c.sweep, "坏值不改动默认");
         assert!(c.boxes.iter().all(|&b| b), "all-off 守卫保住默认");
+    }
+
+    /// 带序号的临时 config.conf 路径(目录已建)
+    fn tmp_config(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("ltop-cfg-read-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.conf")
+    }
+
+    #[test]
+    fn a_missing_config_file_is_the_normal_first_run_not_an_error() {
+        // 新装用户没有 config.conf:默认值,且不产出任何警告文案。第八轮
+        // 的「读不动要出声」把 NotFound 也算了进去——`fleet --help` 都先吐
+        // 一行 cannot read config
+        let path = tmp_config("missing");
+        let mut c = Config::default();
+        assert_eq!(c.read_from(&path), None);
+        assert_eq!(c.tick_ms, Config::default().tick_ms);
+        assert!(matches!(c.lang, Lang::En), "没文件 = 默认语言");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_config_file_speaks_up() {
+        // 用「文件的位置是个目录」制造读失败:不是 NotFound,也不靠 chmod
+        // (root 下 chmod 拦不住读)
+        let path = tmp_config("unreadable");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut c = Config::default();
+        let warning = c.read_from(&path).expect("文件在却读不动,必须出声");
+        assert!(
+            warning.starts_with("cannot read config — using defaults"),
+            "{warning}"
+        );
+        assert!(warning.contains("config.conf"), "{warning}");
+        assert_eq!(c.tick_ms, Config::default().tick_ms, "默认值不动");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_non_utf8_config_file_speaks_up() {
+        let path = tmp_config("utf8");
+        std::fs::write(&path, [0xff, 0xfe, 0xfd, b'\n']).unwrap();
+        let mut c = Config::default();
+        let warning = c.read_from(&path).expect("不是 UTF-8,必须出声");
+        assert!(
+            warning.starts_with("config file is not valid UTF-8 — using defaults"),
+            "{warning}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_present_config_file_is_applied_including_its_bad_lines() {
+        let path = tmp_config("applied");
+        std::fs::write(&path, "lang = zh\nsweep = maybe\n").unwrap();
+        let mut c = Config::default();
+        assert_eq!(c.read_from(&path), None, "读到了就没有读盘警告");
+        assert!(matches!(c.lang, Lang::Zh));
+        assert_eq!(c.bad_lines, vec!["sweep = maybe".to_string()]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
