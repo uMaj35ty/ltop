@@ -69,7 +69,33 @@ struct FleetShared {
     round: u64,
 }
 
-const SUM_HIST_CAP: usize = 240;
+/// 走线历史按**时间跨度**留存:最近 HIST_HORIZON_S 秒内的样本全保留,
+/// 更老的按 ts 丢掉(Σ 与每台节点同款)。按拍数留存的旧策略只有 240 拍
+/// ——1s 节拍下只覆盖 4 分钟,调大间隔后的宽窗口(列数 × 新间隔秒)
+/// 拿这点历史去铺,左侧必然大片补零;按时间留存之后,窗口有多宽就画
+/// 多长的真实测量,左侧空着的只有「ltop 还没跑那么久」的部分。
+/// 内存上限与跨度成正比:1s 节拍跑满 4 小时 = 14400 样本/序列
+/// (24B → 345KB),Σ + 64 台节点 ≈ 22MB 封顶;间隔越大样本越少
+const HIST_HORIZON_S: u64 = 4 * 3600;
+/// 保险丝:跨度上限在最小节拍(1s)下的样本数是 14400,这里留足余量;
+/// 只防时间倒流之类的病态输入把 Vec 撑爆
+const SUM_HIST_CAP: usize = 16_384;
+
+/// 走线历史推进一步:追加,然后按时间跨度丢最旧(Σ 与每台节点共用)
+pub(crate) fn push_beat(hist: &mut Vec<(f64, f64, u64)>, rx: f64, tx: f64, ts: u64) {
+    hist.push((rx, tx, ts));
+    let horizon_start = ts.saturating_sub(HIST_HORIZON_S);
+    let drop = hist.partition_point(|s| s.2 < horizon_start);
+    // 至少留最新一个:长时间停走(休眠过夜)后的一步不能把历史清空
+    let drop = drop.min(hist.len() - 1);
+    if drop > 0 {
+        hist.drain(..drop);
+    }
+    if hist.len() > SUM_HIST_CAP {
+        let over = hist.len() - SUM_HIST_CAP;
+        hist.drain(..over);
+    }
+}
 
 impl FleetShared {
     fn new(nodes: &[cfg::NodeCfg]) -> Self {
@@ -126,16 +152,10 @@ impl FleetShared {
                 None => (0.0, 0.0, now),
             };
             let h = self.node_hist.entry(t.clone()).or_default();
-            h.push(pt);
-            if h.len() > SUM_HIST_CAP {
-                h.remove(0);
-            }
+            push_beat(h, pt.0, pt.1, pt.2);
         }
         self.round += 1;
-        self.sum_hist.push((sum.0, sum.1, now));
-        if self.sum_hist.len() > SUM_HIST_CAP {
-            self.sum_hist.remove(0);
-        }
+        push_beat(&mut self.sum_hist, sum.0, sum.1, now);
     }
 
     /// 一组拉取一起落地再推进一步(测试的直连路径)
@@ -156,10 +176,19 @@ impl FleetShared {
                 raws.insert(t.clone(), r.clone());
             }
         }
+        // 图只画在线节点的走线(stack_bands 只吃 alive),node_hist 就只
+        // 带在线的:留存上限从 240 提到 2048 之后,整表克隆的尺寸不再是
+        // 小数(64 台 × 上限 ≈ 3MB/帧)
+        let node_hist = self
+            .node_hist
+            .iter()
+            .filter(|(t, _)| self.samples.get(*t).is_some_and(|s| s.error.is_none()))
+            .map(|(t, h)| (t.clone(), h.clone()))
+            .collect();
         ui::UiView {
             order: self.order.clone(),
             samples: self.samples.clone(),
-            node_hist: self.node_hist.clone(),
+            node_hist,
             raws,
             round: self.round,
             sum_hist: self.sum_hist.clone(),
@@ -1050,6 +1079,13 @@ fn run_tui(
     }
 
     let _guard = Guard;
+    // 终端先行:stdin 不是 tty 时把控制终端接到 fd 0(mac 上 crossterm 的
+    // 事件源在这条路直接起不来)。旗标先于 setup():动终端之后才装的话,
+    // 中间来一个外部 kill -INT 会把终端留在 raw + 备用屏上。看门狗紧接着
+    // 装:它盯的就是 fd 0,越早越好
+    crate::attach_tty_stdin()?;
+    crate::install_interrupt_flag();
+    crate::spawn_tty_watchdog();
     let mut terminal = setup()?;
 
     let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
@@ -1074,8 +1110,6 @@ fn run_tui(
     };
 
     let mut ui = ui::UiState::new();
-    // 与主监视器同款死终端看门狗(fleet.rs:1096 同一个 crossterm 陷阱)
-    crate::spawn_tty_watchdog();
     let res = (|| -> Result<()> {
         loop {
             // 每帧只带出要展开的节点快照(选中行 + 详情弹窗的那一两个)
@@ -1171,34 +1205,18 @@ fn run_tui(
                     }
                     _ => {}
                 },
-                // m 设置菜单:↑↓ 选、enter/→/space 循环选中项,h 直接开帮助;
-                // esc/m/q 关(q 的守卫臂在上面已兜)
-                _ if ui.menu.is_some() => match k.code {
-                    KeyCode::Esc | KeyCode::Char('m') => ui::close_modal(&mut ui),
-                    KeyCode::Up => {
-                        if let Some(s) = ui.menu.as_mut() {
-                            *s = s.saturating_sub(1);
-                        }
+                // m 设置菜单:路由在 ui::on_menu_key(↑/k ↓/j 选、enter/→/l/
+                // space 正循环、← 反循环、行首标的键 n/s/Tab/h 直通对应行);
+                // esc/m 关,q 的守卫臂在上面已兜
+                _ if ui.menu.is_some() => {
+                    // ssh 的 esc 序列会被解析成带 ALT/CTRL 的幽灵键:不进菜单
+                    if !ghost {
+                        ui::on_menu_key(&mut ui, k.code);
                     }
-                    KeyCode::Down => {
-                        if let Some(s) = ui.menu.as_mut() {
-                            *s = (*s + 1).min(ui::menu_len() - 1);
-                        }
-                    }
-                    KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ') => ui::menu_cycle(&mut ui),
-                    KeyCode::Char('h') | KeyCode::Char('?') => {
-                        ui::close_modal(&mut ui);
-                        ui.help = true;
-                        ui.help_scroll = 0;
-                    }
-                    _ => {}
-                },
+                }
                 KeyCode::Esc => ui.zoom = None,
                 KeyCode::Char('m') if !ghost => ui.menu = Some(0),
-                KeyCode::Char('h') | KeyCode::Char('?') => {
-                    ui.help = true;
-                    ui.help_scroll = 0;
-                }
+                KeyCode::Char('h') | KeyCode::Char('?') => ui::open_help(&mut ui),
                 KeyCode::Char('s') => ui.sort = ui.sort.next(),
                 // Σ 图形态:stack(色带)→ hybrid(色带+Σ 描线)→ line(纯线)
                 KeyCode::Char('n') => ui.sum_mode = ui.sum_mode.next(),
@@ -1257,10 +1275,19 @@ fn run_tui(
 
     ctl.stop.store(true, Ordering::Relaxed);
     let poller_gone = poller.join().is_err();
+    // 终端挂断(事件循环里的 draw/poll 报了 EIO):没有可还原的对象,
+    // 也没有可报告的对象——按正常退出收场,与看门狗的 _exit(0) 同义。
+    // 先接走 1/2:后面的 restore、Terminal::drop(它会 eprintln!
+    // 「Failed to show the cursor」)对死终端写一律 EIO,eprintln! 写
+    // 失败就是 panic,干净退出就变成 panic 101
+    let terminal_dead = crate::terminal_hung_up();
+    if terminal_dead {
+        crate::neuter_dead_terminal();
+    }
     drop(terminal);
     restore();
     std::io::stdout().flush().ok();
-    if poller_gone {
+    if poller_gone && !terminal_dead {
         // TUI 里 poller 崩溃曾被 join() 静默吞掉:画面停在 …、退出码 0、
         // 零诊断。panic 本身的报错已经在 stderr,这里补一条指引
         eprintln!(
@@ -1271,6 +1298,9 @@ fn run_tui(
                 "ltop fleet: 轮询线程崩溃了——panic 详情见上方输出",
             )
         );
+    }
+    if terminal_dead {
+        return Ok(());
     }
     res
 }
@@ -1517,6 +1547,66 @@ mod tests {
         );
         assert_eq!(t, "⚠ ltop fleet");
         assert_eq!(b, "still");
+    }
+
+    #[test]
+    fn retention_keeps_the_horizon_by_time_not_by_count() {
+        // 1s 节拍推 2 万拍(5.5 小时):留存的是最近 4 小时(14400 个
+        // 样本),不是「最后 N 个样本」——跨度恒定,与节拍快慢无关
+        let mut h = Vec::new();
+        for i in 0..20u64 {
+            push_beat(&mut h, 10.0, 5.0, 1_000 + i);
+        }
+        assert_eq!(h.len(), 20, "跨度之内一个不少");
+        for i in 20..20_000u64 {
+            push_beat(&mut h, 10.0, 5.0, 1_000 + i);
+        }
+        assert_eq!(h.last().map(|s| s.2), Some(20_999), "最新样本在");
+        assert_eq!(
+            h.first().map(|s| s.2),
+            Some(1_000 + 20_000 - 1 - HIST_HORIZON_S),
+            "最老样本 = 视界边缘:留存按时间,不按拍数"
+        );
+        assert_eq!(h.len(), (HIST_HORIZON_S + 1) as usize);
+        assert!(
+            h.windows(2).all(|w| w[0].2 < w[1].2),
+            "ts 严格递增(重采样与断档折叠的前提)"
+        );
+        assert!(
+            h.iter().all(|s| s.0 == 10.0 && s.1 == 5.0),
+            "值原样保留,没有合并/插值"
+        );
+    }
+
+    #[test]
+    fn a_slow_cadence_keeps_its_span_and_a_fast_one_appends_without_loss() {
+        // 60s 节拍采 100 拍(跨度 5940s),再切 1s 节拍:慢节拍的历史
+        // 原样都在(跨度没出视界),快节拍从后面接上——两种节拍的样本
+        // 共存于同一条走线,谁也不挤掉谁
+        let mut h = Vec::new();
+        for i in 0..100u64 {
+            push_beat(&mut h, 10.0, 5.0, 1_000 + i * 60);
+        }
+        assert_eq!(h.len(), 100);
+        for i in 0..600u64 {
+            push_beat(&mut h, 20.0, 10.0, 1_000 + 99 * 60 + i);
+        }
+        assert_eq!(h.len(), 700, "跨度 9940s < 视界:一个不丢");
+        assert_eq!(h.first().map(|s| (s.2, s.0)), Some((1_000, 10.0)));
+        assert_eq!(h.last().map(|s| (s.2, s.0)), Some((7_539, 20.0)));
+    }
+
+    #[test]
+    fn a_long_sleep_collapses_to_the_last_sample_not_to_zero() {
+        // 休眠过夜:重启后第一步只留最新样本(不许把整个 Vec 清空,
+        // 也不许把停走前的老样本当成「刚刚」画出来)
+        let mut h = Vec::new();
+        for i in 0..50u64 {
+            push_beat(&mut h, 10.0, 5.0, 1_000 + i);
+        }
+        push_beat(&mut h, 7.0, 3.0, 1_000 + 86_400);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.last().map(|s| (s.2, s.0)), Some((87_400, 7.0)));
     }
 
     #[test]

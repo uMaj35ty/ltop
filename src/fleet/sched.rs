@@ -469,6 +469,12 @@ mod tests {
         } = rig(&["fast", "slow"], Vec::new());
         let (base, sec) = (Instant::now(), Duration::from_secs(1));
         s.step(base, &shared); // 首格:两个节点各起一次拉取
+                               // 计数是在拉取线程里才加的:慢节点的线程可能还没被调度到就走到下面
+                               // 那条「不重复起」的断言(满载的 runner 上实测偶发),先等它起跑
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while count(&counts, "slow") == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         settle(&s, "fast");
         s.step(base + sec, &shared); // fast 落地;slow 还在飞;节拍 1 照常推进
         {

@@ -786,7 +786,9 @@ pub(crate) fn braille_stacked(
                 }
             }
             if let Some(prev) = prev_band {
-                if band != prev && per[prev] + 1 >= best_n {
+                // 两段都在场才算近并列:空格子的主段是初值 0,新段冒头的
+                // 单点格(0 比 1)若也沿用左格主段,那个点就被涂成别人的颜色
+                if band != prev && per[prev] > 0 && per[prev] + 1 >= best_n {
                     band = prev;
                 }
             }
@@ -975,6 +977,33 @@ mod stacked_tests {
             cs[1].iter().all(|&(k, _)| k == 0),
             "底线保持段 a: {:?}",
             cs[1]
+        );
+    }
+
+    #[test]
+    fn lone_dot_of_a_band_keeps_its_own_color() {
+        // 高 2(8 点行)、max=16:样本0 = a 占 y0-3、b=0;样本1 = a 占 y0-3、
+        // b 刚冒出 1 个点(y4,右子列)。顶行第 2 格里只有 b 的这 1 个点——
+        // 迟滞不许把它涂成左格的主段:左格是空格子,主段只是初值 0(a)
+        let (a, b) = (Color::Green, Color::Cyan);
+        let lines = braille_stacked(
+            &[(vec![8.0, 8.0], a), (vec![0.0, 2.0], b)],
+            2,
+            2,
+            16.0,
+            None,
+        );
+        let top = cells(&lines, &[a, b]);
+        let top = &top[0];
+        assert_eq!(
+            top[0],
+            (0, '\u{2800}'),
+            "c=0 顶行没有点(基线空位 + 样本0 的 b 还是 0)"
+        );
+        assert_eq!(
+            top[1],
+            (1, '\u{2880}'),
+            "格内唯一的点属于 b,格子必须是 b 色"
         );
     }
 

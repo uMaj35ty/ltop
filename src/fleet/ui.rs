@@ -148,6 +148,9 @@ fn scroll_modal(ui: &mut UiState, d: i32) {
         ui.detail_scroll = (ui.detail_scroll as i32 + d * 2).max(0) as u16;
     } else if ui.alert_detail.is_some() {
         ui.alert_detail_scroll = (ui.alert_detail_scroll as i32 + d * 2).max(0) as u16;
+    } else if ui.menu.is_some() {
+        // 菜单只有几行、不用滚:滚轮 = 上下移动选中行(与 ↑↓ 同义)
+        menu_move(ui, d);
     }
 }
 
@@ -192,6 +195,22 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                 // 点击会被当成双击,把刚关掉的详情又打开(评审轮 4 实指)
                 ui.last_click = None;
                 close_modal(ui);
+            }
+            MouseEventKind::Down(MouseButton::Left) if ui.menu.is_some() => {
+                // 菜单行可点选:标题行之下第 N 行 = 第 N 项;同一行双击 =
+                // 循环该项(与 enter 同义)
+                let hit = row
+                    .saturating_sub(rect.y)
+                    .checked_sub(1)
+                    .filter(|r| (*r as usize) < menu_len());
+                if let Some(r) = hit {
+                    let r = r as usize;
+                    if dbl && ui.menu == Some(r) {
+                        menu_cycle(ui, false);
+                    } else {
+                        ui.menu = Some(r);
+                    }
+                }
             }
             _ => {}
         }
@@ -369,6 +388,11 @@ impl FleetLayout {
             Self::Classic => Self::Wide,
             Self::Wide => Self::Classic,
         }
+    }
+
+    /// 反方向循环(菜单里的 ←)
+    pub fn prev(self) -> Self {
+        self.next()
     }
 
     pub fn label(self) -> &'static str {
@@ -646,6 +670,15 @@ impl SumMode {
         }
     }
 
+    /// 反方向循环(菜单里的 ←)
+    pub fn prev(self) -> Self {
+        match self {
+            SumMode::Stack => SumMode::Line,
+            SumMode::Hybrid => SumMode::Stack,
+            SumMode::Line => SumMode::Hybrid,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             SumMode::Stack => "stack",
@@ -663,6 +696,17 @@ impl SortMode {
             SortMode::Tx => SortMode::Procs,
             SortMode::Procs => SortMode::Conns,
             SortMode::Conns => SortMode::Cfg,
+        }
+    }
+
+    /// 反方向循环(菜单里的 ←)
+    pub fn prev(self) -> Self {
+        match self {
+            SortMode::Cfg => SortMode::Conns,
+            SortMode::Rx => SortMode::Cfg,
+            SortMode::Tx => SortMode::Rx,
+            SortMode::Procs => SortMode::Tx,
+            SortMode::Conns => SortMode::Procs,
         }
     }
 
@@ -890,8 +934,13 @@ pub fn draw(f: &mut Frame, view: &UiView, ui: &mut UiState, zh: bool) {
     }
     // 没有任何弹窗在画(告警解除把详情弹窗自动关掉是最常见的来路):
     // 上一帧的命中矩形必须作废,否则 on_mouse 还把那片屏幕当弹窗——
-    // 点里面没反应、滚轮被吞,直到一次多余的框外点击
-    if !ui.help && ui.detail.is_none() && ui.alert_detail.is_none() {
+    // 点里面没反应、滚轮被吞,直到一次多余的框外点击。
+    // 条件必须覆盖 draw() 画出的每一种弹窗:漏掉一种 = 那种弹窗的矩形
+    // 每帧刚设好就被抹掉,鼠标等于看不见它(点外面关不掉、点击穿透到底下
+    // 的盒子——m 菜单第一版就漏在这里)
+    let no_popup =
+        !ui.help && ui.detail.is_none() && ui.alert_detail.is_none() && ui.menu.is_none();
+    if no_popup {
         ui.popup_rect = None;
     }
 }
@@ -937,9 +986,15 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
         text_s(format!("poll {}s", view.interval)),
         key_span("+"),
     ]);
+    // >8 台存活时渲染回落成纯 Σ 线:标题如实写 line,不许宣称画着色带
+    let shown_mode = if up > STACK_FALLBACK_NODES {
+        SumMode::Line
+    } else {
+        ui.sum_mode
+    };
     rest.push(vec![
         key_span("n"),
-        text_s(format!("graph {}", ui.sum_mode.label())),
+        text_s(format!(" graph {}", shown_mode.label())),
     ]);
     let inner = box_frame(
         f,
@@ -961,10 +1016,13 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
     .split(inner);
 
     // 堆叠段(节点身份色)先组好:走线与状态条图例共用一套色;
-    // 段的样本按真实时间重采样到与 Σ 同一张均匀网格
+    // 段的样本按时间重采样到与 Σ 同一张均匀网格
+    let width = chunks[2].width as usize;
     let ts: Vec<u64> = view.sum_hist.iter().map(|s| s.2).collect();
-    let grid = time_grid(&ts, view.interval, chunks[2].width as usize);
-    let stack = stack_bands(view, &grid, chunks[2].width as usize);
+    let cuts = gap_cuts(&ts, view.interval);
+    let ts_c: Vec<u64> = ts.iter().map(|&t| chart_time_of(&cuts, t)).collect();
+    let grid = time_grid(&ts_c, view.interval, width);
+    let stack = stack_bands(view, &grid, &cuts);
 
     // 节点状态条:每台一个 ▲ 在线 / ▼ 失败 / … 首轮未回,选中的加粗;
     // 在线节点用它的堆叠身份色(= 图例),回落 Σ 时保持 hi()。
@@ -1023,22 +1081,15 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
 
     let cur = view.sum_hist.last().copied().unwrap_or((0.0, 0.0, 0));
     let has_hist = !view.sum_hist.is_empty();
-    // 时间加权:x 轴 = 真实时间。样本带拍时间戳,重采样到窗口的均匀
+    // 时间加权:x 轴 = 测量时间。样本带拍时间戳,重采样到窗口的均匀
     // 时间网格——拍距抖动(慢节点拖拍)被吸收,历史曲线横向速度恒定,
-    // 事件的位置不再随拍距漂移
-    let ts: Vec<u64> = view.sum_hist.iter().map(|s| s.2).collect();
-    let grid = time_grid(&ts, view.interval, chunks[2].width as usize);
-    let n = ts.len().min(chunks[2].width as usize);
-    let (rx_vals, tx_vals): (Vec<f64>, Vec<f64>) = view
-        .sum_hist
-        .iter()
-        .rev()
-        .take(n)
-        .map(|s| (s.0, s.1))
-        .unzip();
-    let ts_w = &ts[ts.len() - n..];
-    let rx_hist = resample_time(ts_w, &rx_vals, &grid);
-    let tx_hist = resample_time(ts_w, &tx_vals, &grid);
+    // 事件的位置不再随拍距漂移。整段历史都参与重采样,不按「最后 width 个」
+    // 截尾:截尾在调大间隔后只留窗口右侧一小段样本、左边整片补零(数据明明
+    // 还在);网格按时间自己挑窗内的样本。历史本身覆盖整个运行时长——超容
+    // 量时最旧一半两两合并(push_beat),老时段以粗分辨率留在图上
+    let (rx_vals, tx_vals): (Vec<f64>, Vec<f64>) = view.sum_hist.iter().map(|s| (s.0, s.1)).unzip();
+    let rx_hist = resample_time(&ts_c, &rx_vals, &grid);
+    let tx_hist = resample_time(&ts_c, &tx_vals, &grid);
     let (rx_st, tx_st) = match &stack {
         Some((rx, tx, _)) => (Some(rx.clone()), Some(tx.clone())),
         None => (None, None),
@@ -1065,7 +1116,7 @@ fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState) {
             stacked: tx_st,
         },
     ] {
-        draw_plot(f, p, ui.sum_mode, ui.graph);
+        draw_plot(f, p, shown_mode, ui.graph);
     }
 }
 
@@ -1111,8 +1162,36 @@ pub(crate) type Bands = Vec<Band>;
 /// (逐拍重排会让色带上下跳、节点换排名就换色,时序没法读,实拍抓过);
 /// 面积图的正统语义就是固定层序 + 段厚表份额。
 /// 返回 (rx 段, tx 段, 图例:节点 → 状态条颜色)
+/// 图的「测量时间轴」上的中断表:Σ 历史里相邻样本的间隔超过
+/// 2×interval 就是一次中断——space 暂停、系统休眠,或改小间隔之前的粗
+/// 节拍。返回 (中断后首个样本的墙钟 ts, 到此累计抹掉的时间):中断多出
+/// 的时间整段抹掉、只留一个名义步长,于是暂停前后两列相邻(拍轴时代的
+/// 语义)。不折叠的后果有两个:空洞被两端样本线性插值成一段没人测量过
+/// 的斜坡;暂停得比窗口久时,恢复后整幅历史都滑出窗口、画成一片「零」
+fn gap_cuts(ts: &[u64], interval: u64) -> Vec<(u64, u64)> {
+    let iv = interval.max(1);
+    let mut cuts = Vec::new();
+    let mut cut = 0u64;
+    for (i, &t) in ts.iter().enumerate().skip(1) {
+        // 样本 ts 单调不降;真出现回拨(理论上不该有)按无中断处理
+        if let Some(gap) = t.checked_sub(ts[i - 1]).filter(|&g| g > 2 * iv) {
+            cut += gap - iv;
+            cuts.push((t, cut));
+        }
+    }
+    cuts
+}
+
+/// 墙钟 ts → 测量时间轴上的 ts(同一张中断表对所有序列生效:Σ 与每台
+/// 节点的历史共享同一批中断点,各序列的样本才落在同一列)
+fn chart_time_of(cuts: &[(u64, u64)], t: u64) -> u64 {
+    let i = cuts.partition_point(|&(at, _)| at <= t);
+    let cut = if i == 0 { 0 } else { cuts[i - 1].1 };
+    t.saturating_sub(cut)
+}
+
 /// 显示网格:width 个点按轮询间隔铺满标称窗口(右端 = 末样本 ts,向左
-/// 每列退一个 interval)。样本按真实 ts 落位到这张标称网格——早场数据
+/// 每列退一个 interval)。样本按 ts 落位到这张标称网格——早场数据
 /// 不足时左侧留空(补零语义不变),拍距抖动由重采样吸收
 fn time_grid(ts: &[u64], interval: u64, width: usize) -> Vec<u64> {
     let width = width.max(1);
@@ -1125,7 +1204,8 @@ fn time_grid(ts: &[u64], interval: u64, width: usize) -> Vec<u64> {
 
 /// 时间加权重采样:(ts, val) 样本(单调不降)映射到均匀网格 grid。
 /// 网格点早于首样本 → 0(节点入表前的左补零语义不变);两样本之间
-/// 线性插值——拍距抖动被吸收,x 轴 = 真实时间
+/// 线性插值——拍距抖动被吸收,x 轴 = 测量时间(中断已由 gap_cuts 折叠,
+/// 这里相邻样本最多隔一个名义步长)
 fn resample_time(ts: &[u64], vals: &[f64], grid: &[u64]) -> Vec<f64> {
     if ts.is_empty() || vals.is_empty() {
         return vec![0.0; grid.len()];
@@ -1152,7 +1232,7 @@ fn resample_time(ts: &[u64], vals: &[f64], grid: &[u64]) -> Vec<f64> {
 fn stack_bands(
     view: &UiView,
     grid: &[u64],
-    width: usize,
+    cuts: &[(u64, u64)],
 ) -> Option<(Bands, Bands, HashMap<String, Color>)> {
     let alive: Vec<&String> = view
         .order
@@ -1183,14 +1263,13 @@ fn stack_bands(
     }
 
     // 每节点样本重采样到 Σ 的均匀时间网格(短历史的节点左补零,与
-    // braille_stacked 的补零语义一致)
+    // braille_stacked 的补零语义一致);与 Σ 共用同一张中断表
     let hist = |t: &String, kind: usize| -> Vec<f64> {
         match view.node_hist.get(t) {
             Some(h) => {
-                let n = h.len().min(width);
-                let (ts, vals): (Vec<u64>, Vec<f64>) = h[h.len() - n..]
+                let (ts, vals): (Vec<u64>, Vec<f64>) = h
                     .iter()
-                    .map(|p| (p.2, if kind == 0 { p.0 } else { p.1 }))
+                    .map(|p| (chart_time_of(cuts, p.2), if kind == 0 { p.0 } else { p.1 }))
                     .unzip();
                 resample_time(&ts, &vals, grid)
             }
@@ -1239,14 +1318,24 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, sum: SumMode, mode: GraphMode) {
         stacked,
     } = p;
     let col = grad.at(0.5);
+    // 刻度 = max(台阶峰值, 窗口内 Σ 的最大值),三种形态与主监视器同一规则
+    // (braille_graph 内部就是这么算的)。没有窗口最大值兜底的话,台阶峰值
+    // 每拍砍半、很快落到窗内某个旧样本之下,那个样本就被贴顶裁剪——一次
+    // 突发在头几拍里被削平,看不出它有多大,"旧样本保持形状"对堆叠图不成立
+    let win_max = hist.iter().copied().fold(0.0f64, f64::max);
+    let shown = peak.max(win_max);
+    let scale = GRAPH_FLOOR.max(shown);
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {mark} "), bold(col)),
             Span::styled(fmt_speed(rate), bold(col)),
-            // 首轮未回没有峰值可报(阻尼下限 1B/s 只是防零除,不是数据)
+            // 首轮未回没有峰值可报(阻尼下限 1B/s 只是防零除,不是数据);
+            // 报的是图实际用的刻度——只报台阶峰值的话,尖峰还在窗口里时
+            // 标签会低于刻度(尖峰画在半高,标签却写着更小的数);流量整体
+            // 低于 GRAPH_FLOOR 时同理——图按下限画,标签不能报一个更小的数
             Span::styled(
                 if peak > 0.0 {
-                    format!("   peak {}", fmt_speed(peak))
+                    format!("   peak {}", fmt_speed(scale))
                 } else {
                     String::new()
                 },
@@ -1255,8 +1344,8 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, sum: SumMode, mode: GraphMode) {
         ])),
         head,
     );
-    // 堆叠:每节点一段身份色,缩放仍用 Σ 的阻尼峰值;line 形态才放弃
-    // 色带;hybrid 在色带顶部叠一条本系列色的 Σ 描线
+    // 堆叠:每节点一段身份色;line 形态才放弃色带;hybrid 在色带顶部叠
+    // 一条本系列色的 Σ 描线
     let lines = match (&stacked, sum) {
         (Some(bands), s) if !bands.is_empty() && s != SumMode::Line => {
             let line = if s == SumMode::Hybrid {
@@ -1268,7 +1357,7 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, sum: SumMode, mode: GraphMode) {
                 bands,
                 graph.width as usize,
                 graph.height as usize,
-                GRAPH_FLOOR.max(peak),
+                scale,
                 line,
             )
         }
@@ -1276,7 +1365,7 @@ fn draw_plot(f: &mut Frame, p: Plot<'_>, sum: SumMode, mode: GraphMode) {
             hist,
             graph.width as usize,
             graph.height as usize,
-            GRAPH_FLOOR.max(peak),
+            scale,
             grad,
             mode,
             1.0,
@@ -1936,7 +2025,15 @@ pub fn footer_spans(ui: &UiState, zh: bool, max_w: usize) -> Vec<Span<'static>> 
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    let keys: Vec<Vec<Span>> = if ui.zoom.is_some() {
+    let keys: Vec<Vec<Span>> = if ui.menu.is_some() {
+        // 菜单态页脚只留此刻真管用的键(主 TUI 的菜单态同样换成菜单专用
+        // 页脚):enter/space 现在是「循环选中项」而不是详情/暂停,
+        // r/c/z/1-3 不响应,不能再照常宣传
+        vec![
+            key("q", &tr("close", "关闭")),
+            key("enter", &tr("cycle", "循环")),
+        ]
+    } else if ui.zoom.is_some() {
         vec![
             key("q", &tr("quit", "退出")),
             key("z", &tr("exit zoom", "退出放大")),
@@ -1987,29 +2084,88 @@ fn menu_rows(ui: &UiState, zh: bool) -> Vec<(&'static str, String, String)> {
     ]
 }
 
-/// m 菜单行数(键路由的 ↑↓ 夹紧用)
+/// m 菜单的行下标(与 menu_rows 同序):行首标的键直通到对应行
+pub(crate) const MENU_GRAPH: usize = 0;
+pub(crate) const MENU_ORDER: usize = 1;
+pub(crate) const MENU_LAYOUT: usize = 2;
+pub(crate) const MENU_HELP: usize = 3;
+
+/// m 菜单行数(↑↓ 夹紧用)
 pub(crate) fn menu_len() -> usize {
     4
 }
 
-/// m 菜单:循环选中行的选项(h 行 = 打开帮助)
-pub(crate) fn menu_cycle(ui: &mut UiState) {
+/// m 菜单里上下移动选中行(夹在首末行之间)
+pub(crate) fn menu_move(ui: &mut UiState, d: i32) {
+    let sel = ui.menu.unwrap_or(0);
+    ui.menu = Some((sel as i32 + d).clamp(0, menu_len() as i32 - 1) as usize);
+}
+
+/// m 菜单:循环选中行的选项(backward = 反方向);h 行 = 打开帮助
+pub(crate) fn menu_cycle(ui: &mut UiState, backward: bool) {
     let sel = ui.menu.unwrap_or(0);
     match sel {
-        0 => ui.sum_mode = ui.sum_mode.next(),
-        1 => ui.sort = ui.sort.next(),
-        2 => ui.layout = ui.layout.next(),
-        _ => {
-            ui.menu = None;
-            ui.popup_rect = None;
-            ui.help = true;
-            ui.help_scroll = 0;
+        MENU_GRAPH => {
+            ui.sum_mode = if backward {
+                ui.sum_mode.prev()
+            } else {
+                ui.sum_mode.next()
+            }
         }
+        MENU_ORDER => {
+            ui.sort = if backward {
+                ui.sort.prev()
+            } else {
+                ui.sort.next()
+            }
+        }
+        MENU_LAYOUT => {
+            ui.layout = if backward {
+                ui.layout.prev()
+            } else {
+                ui.layout.next()
+            }
+        }
+        _ => open_help(ui),
     }
 }
 
-/// m 设置菜单:一行一项(键 + 标签 + 当前值),↑↓ 选、enter 循环;
-/// 与主监视器的 m 菜单同一交互习惯
+/// 打开帮助(菜单里的 h 行 / 菜单外的 h、?):走 close_modal 收敛——滚动位
+/// 归零、双击余温清掉
+pub(crate) fn open_help(ui: &mut UiState) {
+    close_modal(ui);
+    ui.help = true;
+}
+
+/// m 设置菜单的按键路由(返回是否已处理):↑/k ↓/j 选行,enter/→/l/space
+/// 正循环,← 反循环;行首自己标的键(n/s/Tab/h)直通对应行——行上写着
+/// `[n] graph` 就得按 n 真管用,与 h 同待遇。esc/m 关闭;q 由调用方的
+/// 守卫臂先兜(close_modal)。j/k/←/l 与主监视器菜单同习惯
+pub(crate) fn on_menu_key(ui: &mut UiState, code: crossterm::event::KeyCode) -> bool {
+    use crossterm::event::KeyCode;
+    let row = |ui: &mut UiState, row: usize| {
+        ui.menu = Some(row);
+        menu_cycle(ui, false);
+    };
+    match code {
+        KeyCode::Esc | KeyCode::Char('m') => close_modal(ui),
+        KeyCode::Up | KeyCode::Char('k') => menu_move(ui, -1),
+        KeyCode::Down | KeyCode::Char('j') => menu_move(ui, 1),
+        KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+            menu_cycle(ui, false)
+        }
+        KeyCode::Left => menu_cycle(ui, true),
+        KeyCode::Char('n') => row(ui, MENU_GRAPH),
+        KeyCode::Char('s') => row(ui, MENU_ORDER),
+        KeyCode::Tab => row(ui, MENU_LAYOUT),
+        KeyCode::Char('h') | KeyCode::Char('?') => row(ui, MENU_HELP),
+        _ => return false,
+    }
+    true
+}
+
+/// m 设置菜单:一行一项(键 + 标签 + 当前值),↑↓ 选、enter/→ 循环;
+/// 键位习惯与主监视器的菜单一致(j/k 上下、←→ 反/正循环)
 fn draw_menu(f: &mut Frame, area: Rect, ui: &mut UiState, zh: bool) {
     let sel = ui.menu.unwrap_or(0).min(menu_len() - 1);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -2024,9 +2180,12 @@ fn draw_menu(f: &mut Frame, area: Rect, ui: &mut UiState, zh: bool) {
         } else {
             (dim(), dim())
         };
+        // 标签按显示宽度补位:中文标签是双宽字符,按字符数补会让各行的
+        // 值起始列参差不齐("图"比"排序"少一列)
+        let pad = " ".repeat(6usize.saturating_sub(disp_w(&label)));
         lines.push(Line::from(vec![
             Span::styled(format!("{cursor}[{k:<3}] "), keyst),
-            Span::styled(format!("{label:<6} "), valst),
+            Span::styled(format!("{label}{pad} "), valst),
             Span::styled(val, if picked { valst } else { dim() }),
         ]));
     }
@@ -2035,8 +2194,8 @@ fn draw_menu(f: &mut Frame, area: Rect, ui: &mut UiState, zh: bool) {
             " {}",
             crate::pick_s(
                 zh,
-                "↑↓ select   enter cycle   esc close",
-                "↑↓ 选择   enter 循环   esc 关闭"
+                "↑↓ select   ←→ cycle   esc close",
+                "↑↓ 选择   ←→ 循环   esc 关闭"
             )
         ),
         dim(),
@@ -2212,7 +2371,7 @@ fn draw_help(f: &mut Frame, area: Rect, ui: &mut UiState, zh: bool) -> u16 {
         tr("press esc / h to close", "按 esc / h 关闭"),
         dim(),
     )));
-    popup(f, area, "help", lines, 120, ui.help_scroll, ui)
+    popup(f, area, &tr("help", "帮助"), lines, 120, ui.help_scroll, ui)
 }
 
 /// 详情弹窗的一个分组:标题 + 若干 `标签  值` 行
@@ -2476,7 +2635,15 @@ fn draw_detail(
     zh: bool,
 ) -> u16 {
     let lines = detail_lines(target, view.raws.get(target), view.samples.get(target), zh);
-    popup(f, area, "detail", lines, 78, ui.detail_scroll, ui)
+    popup(
+        f,
+        area,
+        &crate::pick_s(zh, "detail", "详情"),
+        lines,
+        78,
+        ui.detail_scroll,
+        ui,
+    )
 }
 
 fn line_w(l: &Line) -> usize {
@@ -2557,6 +2724,62 @@ mod tests {
         // 全部同秒(span=0):退化为末值平铺,不崩
         let out0 = super::resample_time(&[7, 7], &[3.0, 9.0], &[7, 7, 7]);
         assert_eq!(out0, vec![9.0, 9.0, 9.0]);
+    }
+
+    #[test]
+    fn the_left_key_is_the_inverse_of_the_right_key_in_every_cycle() {
+        // ← 的映射是手写的三张表,哪一行抄错都会让「← 再 →」回不到原处
+        for m in [SumMode::Stack, SumMode::Hybrid, SumMode::Line] {
+            assert_eq!(m.prev().next(), m, "{m:?}: ← 之后 → 应回到原处");
+            assert_eq!(m.next().prev(), m, "{m:?}: → 之后 ← 应回到原处");
+        }
+        for m in [
+            SortMode::Cfg,
+            SortMode::Rx,
+            SortMode::Tx,
+            SortMode::Procs,
+            SortMode::Conns,
+        ] {
+            assert_eq!(m.prev().next(), m, "{m:?}: ← 之后 → 应回到原处");
+            assert_eq!(m.next().prev(), m, "{m:?}: → 之后 ← 应回到原处");
+        }
+        for m in [FleetLayout::Classic, FleetLayout::Wide] {
+            assert_eq!(m.prev().next(), m, "{m:?}: ← 之后 → 应回到原处");
+            assert_eq!(m.next().prev(), m, "{m:?}: → 之后 ← 应回到原处");
+        }
+        // 环的两端也钉住:stack 的 ← 是 line,cfg 的 ← 是 conns
+        assert_eq!(SumMode::Stack.prev(), SumMode::Line);
+        assert_eq!(SortMode::Cfg.prev(), SortMode::Conns);
+    }
+
+    #[test]
+    fn gap_cuts_fold_pauses_and_coarse_beats() {
+        use super::{chart_time_of, gap_cuts};
+        let fold = |ts: &[u64], iv: u64| {
+            let cuts = gap_cuts(ts, iv);
+            ts.iter()
+                .map(|&t| chart_time_of(&cuts, t))
+                .collect::<Vec<_>>()
+        };
+        // space 暂停 498s:前后两拍在图上相邻(只隔一个名义步长)
+        assert_eq!(
+            fold(&[1000, 1002, 1500, 1502], 2),
+            vec![1000, 1002, 1004, 1006]
+        );
+        // 改小间隔之前的粗节拍(60s 一拍,现在 2s):逐拍压成 2s 步长
+        let coarse: Vec<u64> = (0..5).map(|i| 1000 + i * 60).collect();
+        assert_eq!(fold(&coarse, 2), vec![1000, 1002, 1004, 1006, 1008]);
+        // 2×interval 以内的拍距抖动不算中断(秒级 ts 的 ±1 抖动照常插值)
+        assert_eq!(gap_cuts(&[1000, 1002, 1005, 1007], 2), vec![]);
+        // 边界钉死:恰好 2×interval 还是一拍慢(照常插值),再多 1s 才是中断
+        assert_eq!(gap_cuts(&[1000, 1002, 1004, 1008], 2), vec![]);
+        assert_eq!(gap_cuts(&[1000, 1002, 1004, 1009], 2), vec![(1009, 3)]);
+        // interval=0 按 1 处理:3s 的空洞照折叠
+        assert_eq!(fold(&[10, 13], 0), vec![10, 11]);
+        // 时钟回拨/空历史/单样本:不 panic、不折叠
+        assert_eq!(gap_cuts(&[1000, 1002, 1001, 1003], 2), vec![]);
+        assert_eq!(gap_cuts(&[], 2), vec![]);
+        assert_eq!(gap_cuts(&[7], 2), vec![]);
     }
 
     #[test]
@@ -2659,6 +2882,425 @@ mod tests {
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    // ---- Σ 图时间轴的渲染级守护:把缓冲区里的盲文解码成逐列点数 ----
+    // (纯函数 time_grid/resample_time 各自方向正确,不代表调用点把它们接对——
+    // line 形态曾把「最新在前」的值配给正序的 ts,整条 Σ 线左右镜像,纯函数
+    // 测试全绿。朝向、截尾、中断折叠都必须在画出来的图上断言)
+
+    /// Σ 历史由 beats(i)/ts(i) 给出;两台节点平分 Σ(色带 = Σ 的一半 + 一半)。
+    /// 推进走真实的留存路径 push_beat:n 超过容量时,画出来的就是合并后的
+    /// 真实历史(渲染级测试测的必须是调用点,不是理想化的手工 Vec)
+    fn hist_view(
+        beats: impl Fn(usize) -> f64,
+        ts: impl Fn(usize) -> u64,
+        n: usize,
+        interval: u64,
+    ) -> UiView {
+        let order = vec!["a".to_string(), "b".to_string()];
+        let mut node_hist = HashMap::new();
+        let mut sum_hist = Vec::new();
+        for i in 0..n {
+            let (v, t) = (beats(i), ts(i));
+            for name in &order {
+                let h = node_hist.entry(name.clone()).or_insert_with(Vec::new);
+                crate::fleet::push_beat(h, v / 2.0, v / 2.0, t);
+            }
+            crate::fleet::push_beat(&mut sum_hist, v, v, t);
+        }
+        let mut samples = HashMap::new();
+        for (i, name) in order.iter().enumerate() {
+            let raw = model::fixture::snap("h", i as f64, 5.0);
+            samples.insert(name.clone(), model::aggregate(name, &raw, 7));
+        }
+        UiView {
+            samples,
+            node_hist,
+            raws: HashMap::new(),
+            last_ok: HashMap::new(),
+            alerts: vec![],
+            sum_hist,
+            order,
+            round: 9,
+            now: 0,
+            interval,
+        }
+    }
+
+    /// 画一帧,返回 ¹fleet rx 图的逐列点数(只含图内各列;8 点盲文,点数即高度)
+    fn rx_graph_heights(view: &UiView, ui: &mut UiState) -> Vec<usize> {
+        rx_graph_heights_at(120, 30, view, ui)
+    }
+
+    /// 同上,终端尺寸由调用方给(wide 布局的图在 120×30 里只有 3 行高)
+    fn rx_graph_heights_at(w: u16, h: u16, view: &UiView, ui: &mut UiState) -> Vec<usize> {
+        crate::theme::init();
+        let lines = draw_at_lang(w, h, view, ui, false);
+        let is_braille = |c: char| ('\u{2800}'..'\u{2900}').contains(&c);
+        // rx 图 = ¹fleet 里第一段连续的盲文行(其下隔着 TX 行头才是 tx 图)
+        let first = (1..lines.len())
+            .find(|&r| lines[r].chars().any(is_braille))
+            .expect("rx 图有盲文行");
+        let mut block = Vec::new();
+        let mut r = first;
+        while r < lines.len() && lines[r].chars().any(is_braille) {
+            block.push(r);
+            r += 1;
+        }
+        let cols: Vec<usize> = lines[first]
+            .chars()
+            .enumerate()
+            .filter(|(_, c)| is_braille(*c))
+            .map(|(x, _)| x)
+            .collect();
+        let (lo, hi) = (*cols.first().unwrap(), *cols.last().unwrap());
+        (lo..=hi)
+            .map(|x| {
+                block
+                    .iter()
+                    .map(|&r| {
+                        let c = lines[r].chars().nth(x).unwrap() as u32;
+                        (c - 0x2800).count_ones() as usize
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn line_mode_history_runs_oldest_left_newest_right() {
+        // 随时间上升的斜坡:line 形态必须右高左低(新数据在右)
+        let view = hist_view(|i| 5.0e4 * (i as f64 + 1.0), |i| 1000 + i as u64 * 2, 60, 2);
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        let hs = rx_graph_heights(&view, &mut ui);
+        assert!(hs.len() >= 40, "图宽 {}: {:?}", hs.len(), hs);
+        assert!(
+            hs[hs.len() - 1] > hs[0] * 3,
+            "斜坡应向右上升(新数据在右):{hs:?}"
+        );
+        assert!(
+            hs.windows(2).all(|w| w[1] + 2 >= w[0]),
+            "单调上升的斜坡不许在图里出现下跌:{hs:?}"
+        );
+    }
+
+    #[test]
+    fn line_mode_pulse_sits_at_its_true_age() {
+        // 100 拍 @2s,恒 1e5,倒数第 20 拍一个 4e6 的脉冲:它必须落在距右缘
+        // 约 20 列的地方(镜像会把它挪到距左缘 20 列;整幅 42 列时两端可分)
+        let view = hist_view(
+            |i| if i == 79 { 4.0e6 } else { 1.0e5 },
+            |i| 1000 + i as u64 * 2,
+            100,
+            2,
+        );
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        let hs = rx_graph_heights(&view, &mut ui);
+        // 一个样本占相邻两格(各一个子列):脉冲落在距右缘 20/21 列的两格
+        let hit: Vec<usize> = (0..hs.len()).filter(|&c| hs[c] >= 40).collect();
+        let from_right: Vec<usize> = hit.iter().map(|&c| hs.len() - 1 - c).collect();
+        assert_eq!(from_right, vec![20, 19], "脉冲应距右缘 20 列:{hs:?}");
+    }
+
+    #[test]
+    fn growing_the_interval_keeps_the_history_the_window_can_hold() {
+        // 240 拍 @1s 恒值,+ 键把间隔调到 5s:窗口 42 列 × 5s = 210s,
+        // 240 秒的历史盖得住——必须整幅有数据(按「最后 width 个」截尾的
+        // 旧实现只留右侧一小段样本,左边整片补零)
+        let view = hist_view(|_| 1.0e6, |i| 1000 + i as u64, 240, 5);
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        let hs = rx_graph_heights(&view, &mut ui);
+        // 首列的左子列是绘图基线(只有半格),其余列应满高;补零列 ≤ 3 点
+        let full = hs.iter().filter(|&&h| h >= 40).count();
+        assert_eq!(full, hs.len(), "窗口内的历史一列都不该丢:{hs:?}");
+    }
+
+    #[test]
+    fn a_window_wider_than_the_history_blanks_only_what_was_never_measured() {
+        // 240 拍 @1s 的历史盖 239s;wide 布局 118 列 @5s 的窗口是 590s。
+        // 历史盖得住的右端必须整列有数据,空着的只允许是「历史开始之前」
+        // 的左端——按个数截尾的旧实现在同一个窗口里空了 94 列(修后 70,
+        // 少掉的正是留存历史本可盖住的那 24 列)。窗口比留存历史宽是
+        // 真时间轴的固有代价:那部分按新节拍从右往左填,与刚启动时一样
+        let view = hist_view(|_| 1.0e6, |i| 1000 + i as u64, 240, 5);
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        ui.layout = FleetLayout::Wide;
+        let hs = rx_graph_heights_at(120, 30, &view, &mut ui);
+        let top = hs.iter().copied().max().unwrap_or(0);
+        let n = hs.len();
+        let first_full = hs
+            .iter()
+            .position(|&h| h >= top / 2)
+            .expect("右侧应有满高列");
+        let covered = n - first_full;
+        assert!(
+            hs[first_full..].iter().all(|&h| h >= top / 2),
+            "历史盖得住的右端不许有空列:{hs:?}"
+        );
+        assert!(
+            hs[..first_full].iter().all(|&h| h <= top / 4),
+            "历史开始之前只能是基线:{hs:?}"
+        );
+        // 239s 的历史落在 5s 一列的网格上:约 48 列
+        assert!(
+            (44..=52).contains(&covered),
+            "历史应盖住约 48 列,实际 {covered}:{hs:?}"
+        );
+    }
+
+    #[test]
+    fn a_window_wider_than_the_start_cadence_fills_from_retained_history() {
+        // 治根的正身:1s 节拍采了 5.5 小时(2 万拍,超出 4 小时视界的
+        // 老样本已按时间淘汰),把间隔调到 60s——窗口 118 列 × 60s ≈ 118
+        // 分钟,视界盖得住,整幅必须是真实测量(恒值 1e6 → 满高),而不
+        // 是按拍数留存时代的左侧大片补零(当时只剩 240 拍 = 4 分钟,
+        // 70/118 列是空的)
+        let view = hist_view(|_| 1.0e6, |i| 1000 + i as u64, 20_000, 60);
+        assert_eq!(
+            view.sum_hist.first().map(|s| s.2),
+            Some(1000 + 19_999 - 4 * 3600),
+            "留存按时间视界淘汰,不按拍数"
+        );
+        assert_eq!(
+            view.sum_hist.last().map(|s| s.2),
+            Some(20_999),
+            "最新样本在"
+        );
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        ui.layout = FleetLayout::Wide;
+        let hs = rx_graph_heights_at(120, 30, &view, &mut ui);
+        let top = hs.iter().copied().max().unwrap_or(0);
+        assert!(top >= 12, "图画出来了(最高 {top} 点)");
+        assert!(
+            hs.iter().all(|&h| h >= top / 2),
+            "118 列 × 60s 的宽窗口必须整幅是真实历史:{hs:?}"
+        );
+    }
+
+    #[test]
+    fn shrinking_the_interval_keeps_the_chart_full() {
+        // 240 拍 @60s 的粗节拍历史,- 键把间隔调到 2s:粗节拍逐拍压成 2s
+        // 步长,窗口 84s 里是最后 42 拍——整幅有数据(不折叠时窗口里只剩
+        // 最后 2 拍,其余补零)
+        let view = hist_view(|_| 1.0e6, |i| 100_000 + i as u64 * 60, 240, 2);
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        let hs = rx_graph_heights(&view, &mut ui);
+        let full = hs.iter().filter(|&&h| h >= 40).count();
+        assert_eq!(full, hs.len(), "粗节拍历史应逐拍铺满窗口:{hs:?}");
+    }
+
+    #[test]
+    fn pause_gap_neither_bridges_nor_blanks() {
+        // 暂停前 40 拍恒 4e6,停 600s,恢复后 20 拍恒 1e6:两段各自是平台,
+        // 中间不许出现被线性插值编出来的斜坡;600s 远宽于 84s 的窗口,
+        // 前一段也不许整片滑出窗口被画成「零」
+        let view = hist_view(
+            |i| if i < 40 { 4.0e6 } else { 1.0e6 },
+            |i| {
+                if i < 40 {
+                    1000 + i as u64 * 2
+                } else {
+                    1680 + (i as u64 - 40) * 2
+                }
+            },
+            60,
+            2,
+        );
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        let hs = rx_graph_heights(&view, &mut ui);
+        let count =
+            |r: std::ops::RangeInclusive<usize>| hs.iter().filter(|&&h| r.contains(&h)).count();
+        // 首列只有右子列(基线),满高的一半 44 也算高
+        let (high, low, bridge) = (count(44..=usize::MAX), count(0..=30), count(31..=43));
+        assert!(high >= 20, "暂停前的一段必须还在图上:{hs:?}");
+        assert!(low >= 18, "恢复后的一段:{hs:?}");
+        assert!(
+            bridge <= 1,
+            "两段之间不许出现插值斜坡(过渡列 {bridge}):{hs:?}"
+        );
+        let first_low = (0..hs.len()).find(|&c| hs[c] <= 30).unwrap();
+        let last_high = (0..hs.len()).rev().find(|&c| hs[c] >= 80).unwrap();
+        assert!(last_high < first_low, "暂停前的一段在左、恢复后在右:{hs:?}");
+    }
+
+    #[test]
+    fn a_spike_still_in_the_window_is_never_clipped() {
+        // 100 拍 @2s:恒 1e5,倒数第 30 拍一个 3e6、下一拍 4e6 的突发。
+        // 台阶峰值在突发后每拍砍半(三拍就落到 5e5),但突发还在窗口里:
+        // 刻度必须由窗口最大值兜住——两个尖峰按真实比例画出、分得出高低。
+        // 只用台阶峰值做刻度时,刻度一落到 3e6 以下两个尖峰都被削成平顶
+        // (夹具下会画成 [62, 88, 62],空闲列也被抬到 36)
+        let view = hist_view(
+            |i| match i {
+                69 => 3.0e6,
+                70 => 4.0e6,
+                _ => 1.0e5,
+            },
+            |i| 1000 + i as u64 * 2,
+            100,
+            2,
+        );
+        for mode in [SumMode::Stack, SumMode::Hybrid, SumMode::Line] {
+            let mut ui = UiState::new();
+            ui.sum_mode = mode;
+            ui.graph = GraphMode::Solid;
+            // 突发后三拍安静:台阶峰值 4e6 → 2e6 → 1e6 → 5e5
+            ui.update_peaks(1, 4.0e6, 0.0);
+            for r in 2..=4 {
+                ui.update_peaks(r, 1.0e5, 0.0);
+            }
+            assert!(ui.peak.0 < 1.0e6, "台阶峰值应已回落:{}", ui.peak.0);
+            let hs = rx_graph_heights(&view, &mut ui);
+            let idle = *hs[2..=8].iter().max().unwrap();
+            assert!(
+                idle <= 6,
+                "{mode:?}: 空闲列应贴着图底(刻度没被台阶峰值拉低):{hs:?}"
+            );
+            // [3e6 | 4e6] 那一格:两段各按真实高度画(描线另加 2 点),
+            // 不到 88 的满格——满格 = 被贴顶裁剪。hybrid 的最大列是描线
+            // 在陡降处的竖直连接笔画,所以按「含不含这一格」判
+            let blend = 77 + if mode == SumMode::Hybrid { 2 } else { 0 };
+            let top = *hs.iter().max().unwrap();
+            let ok = if mode == SumMode::Hybrid {
+                hs.contains(&blend)
+            } else {
+                (blend..=blend).contains(&top)
+            };
+            assert!(
+                ok,
+                "{mode:?}: 3e6 与 4e6 必须分得出高低(应有一格 {blend} 点):{hs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn peak_label_reports_the_scale_the_graph_actually_uses() {
+        // 同一份历史:台阶峰值已经回落,但尖峰还在窗口里——标签必须报图
+        // 实际的刻度(窗口最大值),不能报一个更小的台阶峰值
+        let view = hist_view(
+            |i| if i == 70 { 4.0e6 } else { 1.0e5 },
+            |i| 1000 + i as u64 * 2,
+            100,
+            2,
+        );
+        let mut ui = UiState::new();
+        for r in 1..=4 {
+            ui.update_peaks(r, if r == 1 { 4.0e6 } else { 1.0e5 }, 0.0);
+        }
+        assert!(ui.peak.0 < 1.0e6, "台阶峰值应已回落:{}", ui.peak.0);
+        let lines = draw_at(120, 30, &view, &mut ui);
+        let head = lines.iter().find(|l| l.contains("▼ RX")).expect("rx 行头");
+        assert!(
+            head.contains(&format!("peak {}", fmt_speed(4.0e6))),
+            "标签应报窗口最大值 4e6:{head}"
+        );
+        // 流量整体低于 GRAPH_FLOOR(64KiB/s):图按下限画,标签也必须报
+        // 下限——报 1KiB/s 的话,照着标签换算高度会差 64 倍
+        let idle = hist_view(|_| 1024.0, |i| 1000 + i as u64, 60, 1);
+        let mut ui = UiState::new();
+        ui.update_peaks(1, 1024.0, 0.0);
+        let lines = draw_at(120, 30, &idle, &mut ui);
+        let head = lines.iter().find(|l| l.contains("▼ RX")).expect("rx 行头");
+        assert!(
+            head.contains(&format!("peak {}", fmt_speed(GRAPH_FLOOR))),
+            "低于下限时刻度就是下限,标签应报 {}:{head}",
+            fmt_speed(GRAPH_FLOOR)
+        );
+        // 没有历史:不报峰值(1B/s 的下限不是数据)
+        let empty = hist_view(|_| 0.0, |i| 1000 + i as u64, 0, 2);
+        let mut ui = UiState::new();
+        let lines = draw_at(120, 30, &empty, &mut ui);
+        assert!(
+            lines.iter().all(|l| !l.contains("peak")),
+            "首轮未回不该报峰值"
+        );
+    }
+
+    #[test]
+    fn bands_and_sigma_line_agree_column_by_column() {
+        // 同一份起伏的历史:stack 的色带总高与 line 的 Σ 高逐列一致。
+        // 色带与 Σ 线是两条管线(Σ 走 sum_hist、色带走 node_hist),任何一条
+        // 的朝向、截尾、中断折叠或刻度规则出错,这里立刻对不上
+        let view = hist_view(
+            |i| 4.0e5 * (1.0 + (i % 17) as f64),
+            |i| 1000 + i as u64 * 2,
+            120,
+            2,
+        );
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Stack;
+        let bands = rx_graph_heights(&view, &mut ui);
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        let line = rx_graph_heights(&view, &mut ui);
+        assert_eq!(bands.len(), line.len());
+        let worst = bands
+            .iter()
+            .zip(&line)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(
+            worst <= 6,
+            "色带总高与 Σ 线逐列对不上(最大差 {worst} 点)\n色带 {bands:?}\nΣ 线 {line:?}"
+        );
+    }
+
+    #[test]
+    fn bands_follow_the_sigma_line_across_a_pause_gap() {
+        // 中断表对 Σ 和每台节点是同一张(stack_bands 的 hist() 也走
+        // chart_time_of)。色带那一路漏折的话,Σ 线把暂停折成一步、色带
+        // 却按墙钟时间铺——同一个网格上两条管线逐列对不上。暂停前 40 拍
+        // 4e6,停 680s,恢复后 20 拍 1e6
+        let view = hist_view(
+            |i| if i < 40 { 4.0e6 } else { 1.0e6 },
+            |i| {
+                if i < 40 {
+                    1000 + i as u64 * 2
+                } else {
+                    1000 + 79 + 680 + (i - 40) as u64 * 2
+                }
+            },
+            60,
+            2,
+        );
+        let mut ui = UiState::new();
+        ui.sum_mode = SumMode::Stack;
+        let bands = rx_graph_heights(&view, &mut ui);
+        ui.sum_mode = SumMode::Line;
+        ui.graph = GraphMode::Solid;
+        let line = rx_graph_heights(&view, &mut ui);
+        assert_eq!(bands.len(), line.len());
+        let worst = bands
+            .iter()
+            .zip(&line)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(
+            worst <= 6,
+            "跨暂停的色带总高与 Σ 线逐列对不上(最大差 {worst} 点)\n色带 {bands:?}\nΣ 线 {line:?}"
+        );
+        // 暂停前后两段都是平台,接缝是一步到位的(没有横跨空洞的斜坡)
+        let top = bands.iter().copied().max().unwrap();
+        let high = bands.iter().filter(|&&h| h >= top - 6).count();
+        let low = bands.iter().filter(|&&h| h > 0 && h <= top / 3).count();
+        assert!(high >= 15 && low >= 8, "两段平台都该在窗口里:{bands:?}");
     }
 
     #[test]
@@ -3213,25 +3855,261 @@ mod tests {
         assert_eq!(menu_rows(&ui, false).len(), super::menu_len());
         // 图行循环
         assert_eq!(ui.sum_mode.label(), "stack");
-        super::menu_cycle(&mut ui);
+        menu_cycle(&mut ui, false);
         assert_eq!(ui.sum_mode.label(), "hybrid");
         // 排序/布局行
         ui.menu = Some(1);
-        super::menu_cycle(&mut ui);
+        menu_cycle(&mut ui, false);
         assert_eq!(ui.sort.label(), "rx");
         ui.menu = Some(2);
-        super::menu_cycle(&mut ui);
+        menu_cycle(&mut ui, false);
         assert_eq!(ui.layout.label(), "wide");
         // 帮助行:开帮助、关菜单
         ui.menu = Some(3);
-        super::menu_cycle(&mut ui);
+        menu_cycle(&mut ui, false);
         assert!(ui.help && ui.menu.is_none());
+        // ← 的反方向循环:每一行都回到上一个取值
+        ui.menu = Some(MENU_GRAPH);
+        menu_cycle(&mut ui, false);
+        assert_eq!(ui.sum_mode.label(), "line");
+        menu_cycle(&mut ui, true);
+        assert_eq!(ui.sum_mode.label(), "hybrid");
+        ui.menu = Some(MENU_ORDER);
+        menu_cycle(&mut ui, true);
+        assert_eq!(ui.sort.label(), "cfg", "排序反循环回到 cfg");
+        ui.menu = Some(MENU_LAYOUT);
+        menu_cycle(&mut ui, true);
+        assert_eq!(ui.layout.label(), "classic");
+        ui.menu = Some(MENU_HELP);
+        menu_cycle(&mut ui, true);
+        assert!(ui.help && ui.menu.is_none(), "帮助行两个方向都是开帮助");
         // close_modal 收敛路径覆盖菜单
         ui.menu = Some(2);
         super::close_modal(&mut ui);
         assert_eq!(ui.menu, None);
         // ↑↓ 夹紧边界由 menu_len 把关
         assert!(super::menu_len() >= 1);
+    }
+
+    fn mouse(
+        kind: crossterm::event::MouseEventKind,
+        col: u16,
+        row: u16,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::empty(),
+        }
+    }
+
+    #[test]
+    fn menu_keeps_its_popup_rect_and_blocks_what_is_underneath() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        // 菜单开着一帧之后命中矩形必须还在:帧尾的「没有弹窗在画」判定
+        // 曾漏掉 menu,popup() 刚记下的矩形同帧被抹——鼠标看不见菜单,
+        // 点外面关不掉、点击/滚轮穿透到底下的盒子
+        let view = mk_view(3, 0);
+        let mut ui = UiState::new();
+        ui.menu = Some(0);
+        let _ = draw_at(120, 30, &view, &mut ui);
+        ui.popup_rect.expect("菜单开着时命中矩形必须保留");
+        // 点弹窗外面(左上角的 ¹fleet 区域):关菜单,焦点不动
+        on_mouse(
+            &mut ui,
+            &view,
+            &mouse(MouseEventKind::Down(MouseButton::Left), 3, 3),
+        );
+        assert!(ui.menu.is_none(), "点弹窗外面应当关掉菜单");
+        assert_eq!(ui.focus, BOX_NODES, "关弹窗的点击不穿透到底下的盒子");
+    }
+
+    #[test]
+    fn menu_rows_respond_to_their_own_key_hints() {
+        // 行上写着 `[n] graph` / `[s] order` / `[Tab] layout` / `[h] help`:
+        // 这四个键在菜单里必须真管用(第一版只有 h 直通,其余是死键)
+        use crossterm::event::KeyCode;
+        let mut ui = UiState::new();
+        ui.menu = Some(0);
+        assert!(on_menu_key(&mut ui, KeyCode::Char('n')));
+        assert_eq!((ui.menu, ui.sum_mode.label()), (Some(MENU_GRAPH), "hybrid"));
+        assert!(on_menu_key(&mut ui, KeyCode::Char('s')));
+        assert_eq!((ui.menu, ui.sort.label()), (Some(MENU_ORDER), "rx"));
+        assert!(on_menu_key(&mut ui, KeyCode::Tab));
+        assert_eq!((ui.menu, ui.layout.label()), (Some(MENU_LAYOUT), "wide"));
+        assert!(on_menu_key(&mut ui, KeyCode::Char('h')));
+        assert!(ui.help && ui.menu.is_none(), "h 直通帮助行");
+
+        // 主监视器菜单同款:j/k 上下、← 反循环、enter/→/l/space 正循环
+        let mut ui = UiState::new();
+        ui.menu = Some(0);
+        on_menu_key(&mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.menu, Some(1));
+        on_menu_key(&mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.menu, Some(2));
+        on_menu_key(&mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.menu, Some(3));
+        on_menu_key(&mut ui, KeyCode::Char('j'));
+        assert_eq!(ui.menu, Some(3), "末行夹住");
+        on_menu_key(&mut ui, KeyCode::Char('k'));
+        assert_eq!(ui.menu, Some(2));
+        // 布局只有两个取值:← 和 → 都是翻转(反循环在图形态/排序行才分方向)
+        assert_eq!(ui.layout.label(), "classic");
+        on_menu_key(&mut ui, KeyCode::Left);
+        assert_eq!(ui.layout.label(), "wide");
+        on_menu_key(&mut ui, KeyCode::Right);
+        assert_eq!(ui.layout.label(), "classic");
+        on_menu_key(&mut ui, KeyCode::Enter);
+        assert_eq!(ui.layout.label(), "wide");
+        on_menu_key(&mut ui, KeyCode::Char('l'));
+        assert_eq!(ui.layout.label(), "classic");
+        on_menu_key(&mut ui, KeyCode::Char(' '));
+        assert_eq!(ui.layout.label(), "wide");
+        // 没绑定的键不处理;esc/m 关闭
+        assert!(
+            !on_menu_key(&mut ui, KeyCode::Char('z')),
+            "z 在菜单里不响应"
+        );
+        assert_eq!(ui.menu, Some(2));
+        assert!(on_menu_key(&mut ui, KeyCode::Char('m')));
+        assert!(ui.menu.is_none());
+        ui.menu = Some(1);
+        assert!(on_menu_key(&mut ui, KeyCode::Esc));
+        assert!(ui.menu.is_none());
+    }
+
+    #[test]
+    fn menu_wheel_and_click_select_rows() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let view = mk_view(3, 0);
+        let mut ui = UiState::new();
+        ui.menu = Some(0);
+        let _ = draw_at(120, 30, &view, &mut ui);
+        let rect = ui.popup_rect.unwrap();
+        let at = |kind| mouse(kind, rect.x + 2, rect.y + 1);
+        // 滚轮 = 上下移动选中行(首末夹住)
+        on_mouse(&mut ui, &view, &at(MouseEventKind::ScrollDown));
+        assert_eq!(ui.menu, Some(1));
+        on_mouse(&mut ui, &view, &at(MouseEventKind::ScrollUp));
+        assert_eq!(ui.menu, Some(0));
+        on_mouse(&mut ui, &view, &at(MouseEventKind::ScrollUp));
+        assert_eq!(ui.menu, Some(0), "首行夹住");
+        // 点第 3 行 = 选中第 3 项;同一行紧接着再点(双击窗口内)= 循环该项
+        let row2 = rect.y + 1 + 2;
+        let click = || mouse(MouseEventKind::Down(MouseButton::Left), rect.x + 4, row2);
+        on_mouse(&mut ui, &view, &click());
+        assert_eq!(ui.menu, Some(2));
+        assert_eq!(ui.layout.label(), "classic");
+        on_mouse(&mut ui, &view, &click());
+        assert_eq!(ui.layout.label(), "wide", "双击菜单行 = enter");
+        assert_eq!(ui.menu, Some(2), "循环之后菜单仍开着");
+        // 点标题行 / 提示行:不改选中
+        let edge = |row| mouse(MouseEventKind::Down(MouseButton::Left), rect.x + 4, row);
+        on_mouse(&mut ui, &view, &edge(rect.y));
+        assert_eq!(ui.menu, Some(2));
+        on_mouse(&mut ui, &view, &edge(rect.y + 5));
+        assert_eq!(ui.menu, Some(2));
+    }
+
+    #[test]
+    fn menu_values_line_up_in_both_languages() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        // 标签按显示宽度补位(中文标签是双宽字符):四行的值必须从同一列
+        // 开始。按单元格量——拼接成字符串再量会被中文的续格(缓冲区里
+        // 也是空格符号)带歪
+        for zh in [false, true] {
+            crate::theme::init();
+            let view = mk_view(3, 0);
+            let mut ui = UiState::new();
+            ui.menu = Some(0);
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| draw(f, &view, &mut ui, zh)).unwrap();
+            let rect = ui.popup_rect.expect("菜单矩形");
+            let buf = term.backend().buffer();
+            for r in rect.y + 1..rect.y + 5 {
+                // 行内布局:`▸ [n  ] ` 8 列 + 标签补到 6 列 + 1 格分隔 + 值
+                let (sep, val) = (rect.x + 1 + 14, rect.x + 1 + 15);
+                let cells: Vec<String> = (rect.x..rect.right())
+                    .map(|x| buf[(x, r)].symbol().to_string())
+                    .collect();
+                assert_eq!(
+                    buf[(sep, r)].symbol(),
+                    " ",
+                    "zh={zh} 第 {} 行:标签补位不足,值提前了 {cells:?}",
+                    r - rect.y,
+                );
+                assert_ne!(
+                    buf[(val, r)].symbol(),
+                    " ",
+                    "zh={zh} 第 {} 行:值没有从第 15 列开始 {cells:?}",
+                    r - rect.y,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn menu_state_footer_lists_only_keys_that_still_work() {
+        // 菜单态下 enter/space 是「循环选中项」,r/c/z/1-3 不响应:页脚
+        // 不能再照常宣传 [enter] detail / [space] pause / …
+        let flat = |ui: &UiState| {
+            footer_spans(ui, false, usize::MAX)
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        let mut ui = UiState::new();
+        ui.menu = Some(0);
+        let s = flat(&ui);
+        assert!(
+            s.contains("[q] close") && s.contains("[enter] cycle"),
+            "{s}"
+        );
+        for gone in [
+            "[enter] detail",
+            "[space] pause",
+            "[m] menu",
+            "[r] refresh",
+            "[c] copy kill",
+            "[z] zoom",
+            "[1-3]",
+        ] {
+            assert!(!s.contains(gone), "菜单态页脚不该再出现 {gone}:{s}");
+        }
+        ui.menu = None;
+        let s = flat(&ui);
+        assert!(
+            s.contains("[enter] detail") && s.contains("[space] pause"),
+            "菜单关了回到常驻页脚:{s}"
+        );
+    }
+
+    #[test]
+    fn title_reports_the_graph_that_is_actually_drawn() {
+        // >8 台存活时渲染回落成纯 Σ 线:标题必须如实写 line(曾照旧写
+        // stack/hybrid);键与标签之间留一格(曾拼成 "ngraph stack")
+        crate::theme::init();
+        let all_alive = |n: usize| {
+            let mut view = mk_view(n, 0);
+            for (i, t) in view.order.iter().enumerate() {
+                let raw = model::fixture::snap("h", i as f64, 5.0);
+                view.samples.insert(t.clone(), model::aggregate(t, &raw, 7));
+            }
+            view
+        };
+        let mut ui = UiState::new();
+        assert_eq!(ui.sum_mode, SumMode::Stack);
+        let lines = draw_at(200, 40, &all_alive(9), &mut ui);
+        assert!(lines[0].contains("n graph line"), "{}", lines[0]);
+        // 8 台及以内:标题跟着 n 选的形态走
+        let mut ui = UiState::new();
+        let lines = draw_at(200, 40, &all_alive(8), &mut ui);
+        assert!(lines[0].contains("n graph stack"), "{}", lines[0]);
+        ui.sum_mode = SumMode::Hybrid;
+        let lines = draw_at(200, 40, &all_alive(8), &mut ui);
+        assert!(lines[0].contains("n graph hybrid"), "{}", lines[0]);
     }
 
     #[test]
@@ -3727,10 +4605,10 @@ mod tests {
     fn band_colors_follow_declaration_order_across_liveness() {
         crate::theme::init();
         let mut view = mk_view(6, 0); // node2/node5 失败,存活 = 0/1/3/4
-        let (_, _, c_all) = stack_bands(&view, &[0], 40).expect("4 台存活可堆叠");
+        let (_, _, c_all) = stack_bands(&view, &[0], &[]).expect("4 台存活可堆叠");
         view.samples
             .insert("node0".into(), model::failed("node0", "down".into()));
-        let (_, _, c_after) = stack_bands(&view, &[0], 40).expect("仍有 3 台存活");
+        let (_, _, c_after) = stack_bands(&view, &[0], &[]).expect("仍有 3 台存活");
         assert_eq!(c_after["node1"], c_all["node1"], "node1 不许换色");
         assert_eq!(c_after["node3"], c_all["node3"], "node3 不许换色");
     }
