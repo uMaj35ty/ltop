@@ -6,6 +6,17 @@ snapshot (schema v1) and aggregates the answers into one table. Nodes need
 nothing but an installed ltop (any version ≥ 0.2.3) and SSH key access —
 no daemon, no agent, no open port, no new software.
 
+## Usage in three commands
+
+```console
+$ ltop fleet setup air                              # key doctor on the node (once)
+$ ltop fleet --host air --host fedora --save        # add nodes, persist to fleet.conf
+$ ltop fleet                                        # the control room
+```
+
+The sections below are the detail behind those lines — set up, add
+nodes, run it, the second source, alerts and every option.
+
 ## Set up a node
 
 ```console

@@ -187,6 +187,37 @@ ltop report &lt;file&gt; --json  # ~1k token">复制</button></div>
   </div>
 </section>
 
+<section id="fleet">
+  <div class="wrap">
+    <h2><span class="tag" style="color:var(--cyan)">→</span> Fleet——一个终端,整个局域网</h2>
+    <p class="sec-sub"><code>ltop fleet</code> 把所有机器聚合成一屏:真时间轴的逐节点堆叠 rx/tx 图表、
+    带详情行的节点表、接了系统通知的阈值告警。走加固的纯密钥 SSH——节点不装任何新东西——或走
+    <code>ssh -W</code> 隧道的毫秒级 <code>ltop serve</code> HTTP 第二来源。</p>
+    <figure class="hero-shot">
+      <div class="frame">
+        <div class="cap"><i class="r"></i><i class="y"></i><i class="g"></i>&nbsp; ltop fleet — 5 nodes · 5 up · ⚠ 2 · stack</div>
+        <img src="assets/screenshots/fleet-classic.webp" alt="ltop fleet:五个节点在 dracula 主题下按节点堆叠 rx/tx 色带,节点表带选中节点的详情行,两条活跃阈值告警已接系统通知">
+      </div>
+      <figcaption>五台机器,一个管理端:逐节点身份色带——谁在吃带宽,直接从图上读——节点表带
+      选中节点的详情行,阈值告警已接系统通知。</figcaption>
+    </figure>
+    <div class="install">
+      <div class="bar"><i class="r"></i><i class="y"></i><i class="g"></i><span class="t">fleet 三条命令</span></div>
+      <div class="row">
+        <code><span class="p">$</span> ltop fleet setup air                            <span class="c"># 节点上的配钥医生(一次)</span></code>
+        <button class="copy" data-copy="ltop fleet setup air">copy</button>
+      </div>
+      <div class="row">
+        <code><span class="p">$</span> ltop fleet --host air --host fedora --save   <span class="c"># 添加节点,写入 fleet.conf</span></code>
+        <button class="copy" data-copy="ltop fleet --host air --host fedora --save">copy</button>
+      </div>
+      <div class="row">
+        <code><span class="p">$</span> ltop fleet                                  <span class="c"># 控制室:图表、节点表、告警</span></code>
+        <button class="copy" data-copy="ltop fleet">copy</button>
+      </div>
+    </div>
+  </div>
+</section>
 <section id="roadmap" class="alt">
   <div class="wrap">
     <h2>路线图</h2>

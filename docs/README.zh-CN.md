@@ -120,6 +120,24 @@ ltop report <watch 打印的路径> --json   # ~2 KB 摘要(单文件)
   发行版(含 SELinux enforcing 与无 BTF 内核)及 Apple Silicon 实机验证
   ——矩阵与平台差异见[兼容性页](https://umaj35ty.github.io/ltop/docs/compat.html)
 
+## Fleet——一个终端,整个局域网
+
+`ltop fleet` 把所有机器聚合成一屏——加固的纯密钥 SSH,节点不装任何新
+东西:无守护进程、无 agent、不开端口(或走 `ssh -W` 隧道的毫秒级
+`ltop serve` HTTP 第二来源):
+
+![Fleet 视图——五节点、逐节点堆叠 rx/tx 色带、带系统通知的阈值告警](../assets/screenshots/fleet-classic.webp)
+
+```console
+$ ltop fleet setup air                        # 节点上的配钥医生(一次)
+$ ltop fleet --host air --host fedora --save  # 添加节点,写入 fleet.conf
+$ ltop fleet                                  # 控制室:图表、节点表、告警
+```
+
+逐节点堆叠 rx/tx 图表(x 轴 = 真实时间)、选中行详情、接了系统通知的
+阈值告警、`m` 设置菜单、全程鼠标可用。安全模型与全部选项见手册的
+Fleet 章。
+
 ## 数据口径(对不上不是 bug)
 
 - **PROCS** = 应用载荷字节;**NET 盒** = 网卡字节(含 IP/TCP 头、重传、

@@ -5,6 +5,16 @@
 装了 ltop(任意 ≥ 0.2.3 版本)和 SSH 密钥访问——不要守护进程、不要
 agent、不开端口、不装新软件。
 
+## 三条命令的用法
+
+```console
+$ ltop fleet setup air                              # 节点上的配钥医生(一次)
+$ ltop fleet --host air --host fedora --save        # 添加节点,写入 fleet.conf
+$ ltop fleet                                        # 控制室
+```
+
+本章其余部分就是这三行背后的细节——配钥、加节点、跑起来、第二来源、告警与全部选项。
+
 ## 配置一个节点
 
 ```console

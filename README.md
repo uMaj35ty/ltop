@@ -140,6 +140,27 @@ combination. Details: [AI agents on the docs](https://umaj35ty.github.io/ltop/do
   Apple Silicon hardware — the [compatibility page](https://umaj35ty.github.io/ltop/docs/compat.html)
   has the matrix and platform caveats
 
+## Fleet — one terminal, the whole LAN
+
+`ltop fleet` aggregates every machine into one view over hardened
+key-only ssh — nodes install nothing new: no daemon, no agent, no open
+port (or a millisecond `ltop serve` HTTP second source through an
+`ssh -W` tunnel):
+
+![Fleet view — five nodes, per-node stacked rx/tx bands, threshold alerts with system notifications](assets/screenshots/fleet-classic.webp)
+
+```console
+$ ltop fleet setup air                        # key doctor on the node (once)
+$ ltop fleet --host air --host fedora --save  # add nodes, persist to fleet.conf
+$ ltop fleet                                  # the control room: charts, table, alerts
+```
+
+Per-node stacked rx/tx charts on a true-time axis, a node table with a
+selected-row detail line, threshold alerts wired to system
+notifications, the `m` settings menu, fully mouse-driven. The manual's
+[Fleet chapter](https://umaj35ty.github.io/ltop/docs/fleet.html) has the
+security model and every option.
+
 ## Data scopes (a mismatch is not a bug)
 
 - **PROCS** = application payload bytes; the **NET box** = NIC bytes
