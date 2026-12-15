@@ -114,7 +114,7 @@ pub fn parse_alert_line(line: &str) -> Option<AlertRule> {
             if dir != ">" {
                 return None;
             }
-            let v = parse_rate(it.next()?)?;
+            let v = parse_rate(threshold_of(rest))?;
             match metric {
                 "rx" => Some(AlertRule::NodeRx(v)),
                 "tx" => Some(AlertRule::NodeTx(v)),
@@ -132,7 +132,7 @@ pub fn parse_alert_line(line: &str) -> Option<AlertRule> {
             if dir != ">" || metric != "net" {
                 return None;
             }
-            let v = parse_rate(it.next()?)?;
+            let v = parse_rate(threshold_of(rest))?;
             Some(AlertRule::ProcNet(name.to_string(), v))
         }
         "conn" => {
@@ -151,6 +151,22 @@ pub fn parse_alert_line(line: &str) -> Option<AlertRule> {
         "node-down" => Some(AlertRule::NodeDown),
         _ => None,
     }
+}
+
+/// `>` 之后的阈值余文,原样交给 parse_rate(它自带 trim 与单位解析)。
+/// 早期实现按空白取词:`alert node rx > 500 KiB/s` 的阈值被截成
+/// `500`(= 500 B/s),单位静默丢弃,告警错拍 512× 才响。行尾 ` #` 注释
+/// 与 cfg 的值内联注释同款约定,剥掉后再解析
+fn threshold_of(rest: &str) -> &str {
+    let after = match rest.split_once('>') {
+        Some((_, a)) => a,
+        None => return "",
+    };
+    let plain = match after.find(" #") {
+        Some(i) => &after[..i],
+        None => after,
+    };
+    plain.trim()
 }
 
 /// 一次评估喂进来的每节点数据
@@ -817,10 +833,28 @@ mod tests {
             parse_alert_line("alert node-down"),
             Some(AlertRule::NodeDown)
         );
-        assert_eq!(parse_alert_line("alert node rx >= 5"), None, "只收 >");
+        assert_eq!(
+            parse_alert_line("alert node rx >= 5"),
+            None,
+            "只收 >"
+        );
         assert_eq!(parse_alert_line("alert node zz > 5"), None);
         assert_eq!(parse_alert_line("alert wat"), None);
         assert_eq!(parse_alert_line("node rx > 5"), None, "必须有 alert 前缀");
+        // 阈值带空格的单位("500 KiB/s"):早期按空白取词把阈值截成
+        // "500"(= 500 B/s),单位静默丢弃,告警错拍 512× 才响
+        assert_eq!(
+            parse_alert_line("alert node rx > 500 KiB/s"),
+            Some(AlertRule::NodeRx(500.0 * 1024.0))
+        );
+        assert_eq!(
+            parse_alert_line("alert node tx > 1.5 MiB/s"),
+            Some(AlertRule::NodeTx(1.5 * 1024.0 * 1024.0))
+        );
+        assert!(matches!(
+            parse_alert_line("alert proc chrome net > 20 MiB/s"),
+            Some(AlertRule::ProcNet(_, _))
+        ));
         // source() 回写规范形
         assert_eq!(
             parse_alert_line("alert node rx > 50.0M").unwrap().source(),

@@ -3,6 +3,18 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+
+- **A fleet alert threshold written with a space was parsed as bare
+  bytes**: `alert node rx > 500 KiB/s` fired at 500 B/s — 512× too
+  early, silently. The alert-line parser passed only the first
+  whitespace-separated word of the threshold to the bandwidth parser
+  (which accepts `KiB/s` and trailing spaces just fine); it now hands
+  over the whole expression, with the trailing `#` comment still
+  stripped, and parse tests pin the spaced forms.
+
 ## [0.3.0] - 2026-12-15
 
 Stable cut of the 0.3.0 line: everything listed under
@@ -1365,6 +1377,7 @@ First public release.
 
 [0.3.0-beta]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0-beta
 [0.3.0]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0
+[0.3.1]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.1
 [0.2.13]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.13
 [0.2.12]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.12
 [0.2.11]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.11
