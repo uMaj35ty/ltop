@@ -833,11 +833,7 @@ mod tests {
             parse_alert_line("alert node-down"),
             Some(AlertRule::NodeDown)
         );
-        assert_eq!(
-            parse_alert_line("alert node rx >= 5"),
-            None,
-            "只收 >"
-        );
+        assert_eq!(parse_alert_line("alert node rx >= 5"), None, "只收 >");
         assert_eq!(parse_alert_line("alert node zz > 5"), None);
         assert_eq!(parse_alert_line("alert wat"), None);
         assert_eq!(parse_alert_line("node rx > 5"), None, "必须有 alert 前缀");
