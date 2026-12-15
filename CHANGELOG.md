@@ -3,6 +3,13 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-15
+
+Stable cut of the 0.3.0 line: everything listed under
+[0.3.0-beta](https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0-beta)
+shipped as written, and the beta soaked on two machines with no further
+code changes — this release retires the beta suffix.
+
 ## [0.3.0-beta] - 2026-12-14
 
 ### Added
@@ -1357,6 +1364,7 @@ First public release.
 - Data scopes differ by design (PROCS = payload via eBPF; NET box = NIC bytes incl. headers/retransmits) — see the in-app help panel and README "Data scopes".
 
 [0.3.0-beta]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0-beta
+[0.3.0]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0
 [0.2.13]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.13
 [0.2.12]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.12
 [0.2.11]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.11

@@ -14,7 +14,7 @@ $ ltop fleet setup air
 doctor 会找到本机公钥,把一次性授权原样交给 `ssh-copy-id`(密码提示属于
 ssh 而非 ltop——ltop 全程不经手凭据),验证节点上 `ltop --json` 可用并
 报告版本,最后打印推荐的 *force-command* `authorized_keys` 行——
-把密钥锁死为只执行快照命令(见[安全 → Fleet](security.md#fleetssh-多机聚合030-beta))。
+把密钥锁死为只执行快照命令(见[安全 → Fleet](security.md#fleetssh-多机聚合030))。
 
 ## 添加节点
 
@@ -208,7 +208,7 @@ alert node-down            # 节点连续 3 轮失联
 打住);告警规则每 fleet 至多 **64** 条——超限行启动时警告一次、原行
 留在文件里。有活跃告警时 ¹fleet 标题显示 `⚠ N`,³alerts 盒子
 逐条列出;非 tty 运行输出 `⚠ …`/`✓ 已解除…` 行。通知为何从不携带远端 stderr
-原文,见[安全 → Fleet](security.md#fleetssh-多机聚合030-beta)。
+原文,见[安全 → Fleet](security.md#fleetssh-多机聚合030)。
 
 ## 选项
 
@@ -227,10 +227,10 @@ alert node-down            # 节点连续 3 轮失联
 | `setup <目标> [--cmd <命令>]` | 密钥 doctor:装钥、验证、打印硬化行;`--cmd` 覆盖验证用的远端命令(macOS 给全路径) |
 
 安全边界——只收密钥、零凭据存储、force-command 建议、控制只到复制为
-止——见[安全 → Fleet](security.md#fleetssh-多机聚合030-beta)。
+止——见[安全 → Fleet](security.md#fleetssh-多机聚合030)。
 
 ## 兼容性
 
-线上格式是 additive-only 契约的 schema v1 快照:0.3.0-beta 管理机可以
+线上格式是 additive-only 契约的 schema v1 快照:0.3.0 管理机可以
 混跑 0.2.3 和 0.2.13 的节点,未来节点加字段旧管理机也会忽略。低于
 0.2.3(没有 `--json`)的节点在表里原位报告并给升级提示,不会静默失败。

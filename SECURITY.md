@@ -12,8 +12,8 @@ Only the latest release line receives security fixes:
 
 | Version | Supported |
 | --- | --- |
-| 0.2.x (latest) | ✅ |
-| 0.3.0-beta (pre-release) | ✅ — fixes land on the branch |
+| 0.2.x | ✅ |
+| 0.3.0 (latest) | ✅ |
 | older | ❌ — please upgrade |
 
 ## Reporting a vulnerability
@@ -65,7 +65,7 @@ address; the parsers are bounds-checked pure Rust with fuzz-resistant
 fallbacks. The TUI renders untrusted strings through ratatui (control
 characters dropped), and the CLI output paths sanitize them explicitly.
 
-### `ltop fleet` (SSH multi-node aggregation; 0.3.0-beta)
+### `ltop fleet` (SSH multi-node aggregation; 0.3.0)
 
 - **Key-only, batch-mode.** Every pull runs `ssh -o BatchMode=yes` —
   password auth cannot hang the poller because it cannot happen at all.

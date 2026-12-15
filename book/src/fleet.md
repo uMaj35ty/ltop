@@ -17,7 +17,7 @@ The doctor finds a local public key, hands the one-time authorization to
 sees credentials), verifies `ltop --json` works on the node and reports its
 version, then prints the recommended *force-command*
 `authorized_keys` line that locks the key to exactly the snapshot command
-(see [Security → Fleet](security.md#fleet-ssh-aggregation-030-beta)).
+(see [Security → Fleet](security.md#fleet-ssh-aggregation-030)).
 
 ## Add nodes
 
@@ -267,7 +267,7 @@ in the resolved notice ("also seen: …"). The per-node baseline caps at
 rules cap at **64** per fleet — over-cap lines warn at startup and stay
 in the file. The ¹fleet title shows `⚠ N` while alerts are active, the
 ³alerts box lists them, and non-tty runs print `⚠ …`/`✓ resolved …` lines. See
-[Security → Fleet](security.md#fleet-ssh-aggregation-030-beta) for why
+[Security → Fleet](security.md#fleet-ssh-aggregation-030) for why
 notifications never carry raw remote stderr.
 
 ## Options
@@ -288,12 +288,12 @@ notifications never carry raw remote stderr.
 
 Security boundaries — key-only pulls, no credential storage, the
 force-command recommendation, and the copy-only control surface — are
-described in [Security → Fleet](security.md#fleet-ssh-aggregation-030-beta).
+described in [Security → Fleet](security.md#fleet-ssh-aggregation-030).
 
 ## Compatibility
 
 The wire format is the schema-v1 snapshot with an additive-only contract:
-a 0.3.0-beta manager happily mixes nodes running 0.2.3 and 0.2.13, and
+a 0.3.0 manager happily mixes nodes running 0.2.3 and 0.2.13, and
 future nodes may add fields the old manager ignores. Nodes older than
 0.2.3 (no `--json`) are reported in place with an upgrade hint instead of
 failing silently.

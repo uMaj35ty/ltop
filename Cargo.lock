@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "ltop"
-version = "0.3.0-beta"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aya",

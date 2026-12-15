@@ -53,7 +53,7 @@ validated together with the source address, all parsers are bounds-checked
 pure Rust, untrusted strings are sanitized before they reach any terminal
 output, and the eBPF snapshot reader caps file size.
 
-## Fleet (SSH aggregation, 0.3.0-beta)
+## Fleet (SSH aggregation, 0.3.0)
 
 `ltop fleet` is key-only by construction: every pull runs
 `ssh -o BatchMode=yes`, so password auth cannot hang the poller because it
