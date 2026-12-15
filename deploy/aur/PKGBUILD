@@ -1,6 +1,6 @@
 # Maintainer: uMaj35ty <arcadelogic@foxmail.com>
 pkgname=ltop-bin
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="btop-styled TUI monitoring for local network, LAN neighbours and disk I/O"
 arch=($CARCH)
@@ -13,7 +13,7 @@ provides=('ltop' 'ltop-bpf')
 conflicts=('localist-top' 'localist-top-bin')
 source=("ltop-$pkgver-x86_64-linux.tar.gz::$url/releases/download/v$pkgver/ltop-$pkgver-x86_64-linux.tar.gz"
         "ltop-bpf.service::$url/raw/v$pkgver/deploy/ltop-bpf.service")
-sha256sums=('b449dc716f2068d8a6fd1e44a8d9a989b9e5543cf6488690ec2e734411dc3201'
+sha256sums=('3c24c82eb00fa7f3c37cb54c6bda1a887be761484ee7aa1a0b2b4de5ecc1d64a'
             '64ef16f6e052feb9065acb1c9be518707f99e935e00061374c9b36670fa8e21a')
 options=('!strip')
 
