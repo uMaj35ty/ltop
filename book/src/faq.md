@@ -82,9 +82,12 @@ counters-only; `--dump` skips it but truncates values — parse `--json`.
 
 Write volume scales with `--interval`: 1 s ≈ 8 KB/line ≈ 28 MB/h; the 5 s
 default is ~5–6 MB/h. Captures default to `--retention 7` days (purged at
-the next watch start; `0` keeps forever). Long-term recording is the
+the next watch start; `0` keeps forever) — that purge touches the default
+directory only, and an explicit `--out` is never purged or overwritten
+(running watch on an existing `--out` path fails loudly instead).
+Long-term recording is the
 monitoring log's job (`L` / `--log`), which defaults to 60 s granularity and
-7-day retention.
+7-day retention and stops itself at 256 MiB.
 
 ## The `loli` command is gone
 
@@ -110,10 +113,23 @@ in particular.
 
 ## Old kernels / cloud images
 
-glibc 2.35+ and a kernel with kprobes are the runtime floor for the eBPF
-helper; the TUI itself runs on anything the binary links against. Ubuntu's
-`-kvm` cloud kernel trims kprobes — use the `generic` kernel. Ubuntu 22.04's
-5.15 works **without BTF** (CO-RE resolves at load time).
+glibc 2.35+, kprobes, and kernel BTF are the runtime floor for the eBPF
+helper (CO-RE relocations resolve against the kernel BTF at load time — a
+BTF-less kernel fails the load outright); the TUI itself runs on anything
+the binary links against. Ubuntu's `-kvm` cloud kernel trims kprobes — use
+the `generic` kernel. Ubuntu 22.04's stock 5.15 generic kernel ships BTF.
+
+## I closed the terminal (or my ssh session dropped) — is ltop still running?
+
+No. Both TUIs (the main monitor and `ltop fleet`) run a small watchdog
+that polls the terminal they are reading: the moment it hangs up — tmux
+`kill-session`, a dropped ssh connection, a closed window — the process
+exits on its own within about a second, even when stdin is not the
+terminal (`ltop < /dev/null`, macOS included). Nothing is left behind: a dead terminal
+cannot be restored, and a recording in progress loses at most its last
+line. A terminal that is alive is never touched, and `kill -TERM`,
+`kill -INT` or `kill -QUIT` from outside take the normal exit path,
+leaving your terminal in cooked mode.
 
 ## Does ltop phone home?
 

@@ -12,7 +12,8 @@ Only the latest release line receives security fixes:
 
 | Version | Supported |
 | --- | --- |
-| 0.2.x (latest) | ✅ |
+| 0.2.x | ✅ |
+| 0.3.0 (latest) | ✅ |
 | older | ❌ — please upgrade |
 
 ## Reporting a vulnerability
@@ -64,6 +65,71 @@ address; the parsers are bounds-checked pure Rust with fuzz-resistant
 fallbacks. The TUI renders untrusted strings through ratatui (control
 characters dropped), and the CLI output paths sanitize them explicitly.
 
+### `ltop fleet` (SSH multi-node aggregation; 0.3.0)
+
+- **Key-only, batch-mode.** Every pull runs `ssh -o BatchMode=yes` —
+  password auth cannot hang the poller because it cannot happen at all.
+  ltop never stores, asks for, or forwards passwords or key passphrases;
+  the one-time key installation (`ltop fleet setup`) hands the terminal
+  to `ssh-copy-id` and any password prompt belongs to ssh, not ltop.
+  There is no `password =` field in `fleet.conf` and none will be added.
+- **Least-capability argv.** Every pull runs ssh with
+  `ForwardAgent=no`, `ClearAllForwardings=yes`, `PermitLocalCommand=no`
+  and `-T` (no TTY), so nothing in the user's ssh config can hand the
+  manager's agent, ports or X11 to a node, and no `LocalCommand` from
+  `~/.ssh/config` runs on the manager. A pulled snapshot is the only
+  thing that comes back; there is no channel back into the manager or
+  onward to other hosts.
+- **No credential library.** fleet shells out to the system `ssh` binary;
+  there is no in-process SSH implementation. Host-key verification is
+  never relaxed: there is no `StrictHostKeyChecking=no` convenience flag,
+  and first-contact fingerprint confirmation happens interactively in the
+  user's own ssh session.
+- **The manager key is the blast radius.** Whoever holds the fleet key
+  can read metrics from every node it is installed on. The recommended
+  hardening (printed by `fleet setup`) is a per-node *force-command*
+  authorized_keys line locked to exactly `ltop --json` with port/agent/
+  X11 forwarding disabled — a leaked key can then only read metrics.
+- **Control surface is copy-only.** The `c` key copies a
+  `ssh <node> 'kill <pid>'` line to the clipboard (OSC 52). ltop itself
+  never executes anything on a node beyond the read-only snapshot
+  command. Decide in fleet, act in your own terminal.
+- **The HTTP second source (`ltop serve`) is token-gated and
+  loopback-first.** Nodes can expose the same snapshot over HTTP instead
+  of an ssh-pulled `ltop --json`: `ltop serve` binds `127.0.0.1` by
+  default and requires `Authorization: Bearer <token>` (constant-time
+  compare; the token is 128 bits of OS randomness, stored 0600 in the
+  node's state dir, printed once at generation). The manager reaches a
+  loopback-bound serve through `ssh -W` — the tunnel rides the same
+  hardened argv and host-key verification as command pulls. `--bind` may
+  expose serve on a Tailnet/LAN address for direct pulls; the token then
+  is the only gate (ltop warns on non-loopback binds). A force-command
+  `authorized_keys` line refuses the `direct-tcpip` channel `ssh -W`
+  needs, so tunnel and force-command hardening are mutually exclusive
+  for the same key — pick per node. Either way the endpoint is read-only
+  (`GET /json`), returns only what `ltop --json` already returns, and
+  never executes anything.
+- **ControlMaster persistence is bounded and visible.** With `master =
+  on` (the default), fleet keeps one authenticated connection per node
+  alive for up to **10 minutes** (`ControlPersist=600`) so later rounds
+  reuse it — that connection outlives an exited `ltop fleet` session by
+  up to ten minutes, and it is still an authenticated session to the
+  node (albeit one that can only run the node's own command line, which
+  under the force-command hardening is exactly `ltop --json`). Turn it
+  off with `master = off` in `fleet.conf`; close a socket immediately
+  with `ssh -O exit <target>` (or delete it). The sockets live in
+  `XDG_RUNTIME_DIR` (0700 on systemd hosts), falling back to the
+  system temp dir on macOS/elsewhere, with ssh's own 0600 socket
+  permissions.
+- **Untrusted data everywhere.** Hostnames, process names and ssh stderr
+  come from remote machines and are treated as adversarial: everything
+  is sanitized (control characters stripped) and truncated before it can
+  reach the terminal; stderr is classified by substring match and never
+  echoed raw. The `fleet.conf` node table is written **0600** (it
+  reveals LAN topology).
+- Node count is capped at 64 so a typo'd config cannot become a fork
+  bomb.
+
 ### Known, by-design trade-offs (not vulnerabilities)
 
 - `--out`/`--csv`/`--replay` accept arbitrary paths **within the calling
@@ -78,7 +144,8 @@ characters dropped), and the CLI output paths sanitize them explicitly.
 
 Releases are built from tagged commits with `--locked` (Cargo.lock is
 committed). All GitHub Actions are pinned to commit SHAs; workflows run
-least-privilege (CI is read-only; only the release job holds
-`contents: write`, and the tap job's token never persists on the runner).
+least-privilege (CI and the release build are read-only; `contents: write`
+is held by two jobs only — the release job and the site deploy, which
+pushes `gh-pages` — and the tap job's token never persists on the runner).
 Dependabot (actions + crates) and secret scanning with push protection are
 enabled on the repository.

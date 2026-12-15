@@ -5,8 +5,13 @@
 //! Compatibility contract: the `schema` field lets consumers branch; fields
 //! are additive-only within a schema version (new keys may appear, existing
 //! keys never change meaning or disappear). Deserialize derives this side so
-//! report can read back what watch/monlog wrote; serde ignores unknown keys,
-//! which is what makes the additive contract work across versions.
+//! report can read back what watch/monlog wrote. Both directions of the
+//! contract hold: serde ignores unknown keys (old binaries read new files),
+//! and every struct is `#[serde(default)]` (new binaries read old files —
+//! missing fields become zero-values). The known cost: a syntactically
+//! valid line missing a whole section deserializes to empty defaults
+//! instead of being rejected — the up-front `schema` check is what still
+//! gates torn/half-written lines.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +19,8 @@ use crate::app::App;
 
 pub const SCHEMA: u32 = 1;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Snapshot {
     pub schema: u32,
     pub meta: Meta,
@@ -25,7 +31,8 @@ pub struct Snapshot {
     pub procs: Vec<ProcSnapshot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Meta {
     pub hostname: String,
     pub ts: u64,
@@ -36,7 +43,8 @@ pub struct Meta {
     pub udp_helper: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IfaceSnapshot {
     pub name: String,
     pub operstate: String,
@@ -54,13 +62,15 @@ pub struct IfaceSnapshot {
     pub alive_tx: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NetSnapshot {
     pub selected: String,
     pub interfaces: Vec<IfaceSnapshot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NeighborSnapshot {
     pub ip: String,
     /// None on macOS (system sanitizes MACs for non-Apple-signed binaries)
@@ -72,14 +82,16 @@ pub struct NeighborSnapshot {
     pub tracked: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LanSnapshot {
     pub subnets: Vec<String>,
     pub gateways: Vec<String>,
     pub neighbours: Vec<NeighborSnapshot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiskDevSnapshot {
     pub name: String,
     pub mounts: Vec<String>,
@@ -91,14 +103,16 @@ pub struct DiskDevSnapshot {
     pub iops: f64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiskSnapshot {
     pub devices: Vec<DiskDevSnapshot>,
     pub session_read: u64,
     pub session_write: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnSnapshot {
     pub proto: String,
     pub local: String,
@@ -114,7 +128,8 @@ pub struct ConnSnapshot {
     pub bps_sent: f64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProcSnapshot {
     pub pid: u32,
     pub name: String,

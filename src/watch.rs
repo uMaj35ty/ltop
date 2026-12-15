@@ -258,19 +258,37 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
     let start = Instant::now();
 
     let path = opts.out.clone().unwrap_or_else(default_out);
-    // 产物保留期:启动时清理过期文件(当前写的文件时间戳是 now,永不会命中)
-    let purged = purge_in(
-        path.parent().unwrap_or(std::path::Path::new("/tmp")),
-        opts.retention_days,
-    );
-    if purged > 0 {
-        eprintln!(
-            "{}",
-            p(
-                &format!("ltop watch: purged {purged} capture file(s) past retention"),
-                &format!("ltop watch: 已清理 {purged} 个超过保留期的采集文件")
-            )
+    if opts.out.is_some() {
+        // 显式 --out:用户自己选的路径,重跑不许静默截掉旧采集(默认路径
+        // 有 -<pid> 后缀天然不撞);保留期也只管默认目录——自定义目录里
+        // 同前缀的旧文件可能是用户存档,替用户删是越权
+        if path.exists() {
+            bail!(
+                "{}",
+                p(
+                    &format!(
+                        "{} already exists — remove it or pick another path",
+                        path.display()
+                    ),
+                    &format!("{} 已存在——删掉它或换一个路径", path.display()),
+                )
+            );
+        }
+    } else {
+        // 产物保留期:启动时清理过期文件(当前写的文件时间戳是 now,永不会命中)
+        let purged = purge_in(
+            path.parent().unwrap_or(std::path::Path::new("/tmp")),
+            opts.retention_days,
         );
+        if purged > 0 {
+            eprintln!(
+                "{}",
+                p(
+                    &format!("ltop watch: purged {purged} capture file(s) past retention"),
+                    &format!("ltop watch: 已清理 {purged} 个超过保留期的采集文件")
+                )
+            );
+        }
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| {
@@ -280,17 +298,23 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
             )
         })?;
     }
-    let mut w = std::fs::File::create(&path).with_context(|| {
-        p(
-            &format!("cannot create {}", path.display()),
-            &format!("创建 {} 失败", path.display()),
-        )
-    })?;
-    // 采集文件记录全量连接对端/进程名,隐私敏感:显式 0600(同 monlog)
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    // 采集文件记录全量连接对端/进程名,隐私敏感:建文件即 0600(与
+    // serve-token 同款纪律——先 0644 落盘再收紧留有一个可读窗口)
+    let mut w = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| {
+                p(
+                    &format!("cannot create {}", path.display()),
+                    &format!("创建 {} 失败", path.display()),
+                )
+            })?
+    };
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -312,6 +336,9 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
     )?;
 
     let mut lines = 0usize;
+    // 与 TUI 录制同一字节上限:watch 是无人值守形态,更没有人为它看盘,
+    // 无上限的长跑会把盘吃穿(超限那行不落盘,头部快照不受影响)
+    let mut bytes: u64 = 0;
     let mut reason = p("duration reached", "duration 到点");
     'outer: loop {
         // 先落盘再睡:warm-up 第二个样本即窗口基线;信号/duration 到点时
@@ -323,7 +350,14 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
             snap.conns
                 .retain(|c| c.process.as_deref().is_some_and(|pn| proc_matches(f, pn)));
         }
-        writeln!(w, "{}", serde_json::to_string(&snap).unwrap_or_default())?;
+        let row = serde_json::to_string(&snap).unwrap_or_default();
+        let n = row.len() as u64 + 1;
+        if bytes + n > crate::log::MAX_RECORD_BYTES {
+            reason = p("size cap (256 MiB) reached", "大小到顶(256 MiB)");
+            break;
+        }
+        writeln!(w, "{row}")?;
+        bytes += n;
         lines += 1;
         if STOP.load(Ordering::SeqCst) {
             reason = p("SIGINT/SIGTERM received", "收到 SIGINT/SIGTERM");
@@ -368,7 +402,9 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
         }
         app.update();
     }
-    w.flush()?;
+    // flush 失败不许吞掉 reason 汇总:先汇总后传播 IO 错,排障时知道
+    // 这份采集停在哪
+    let flushed = w.flush();
     eprintln!(
         "{}",
         p(
@@ -384,6 +420,7 @@ pub(crate) fn execute(opts: WatchOpts, zh: bool) -> Result<usize> {
             )
         )
     );
+    flushed?;
     Ok(lines)
 }
 

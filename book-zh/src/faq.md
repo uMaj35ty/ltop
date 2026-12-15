@@ -51,7 +51,7 @@ Linux 上这意味着 eBPF 助手没在跑——查 `ltop --json` 的 `meta.udp_
 ## CONNS 里有个叫 "n/a" 的组（旧版本显示 uid:4294967295）
 
 macOS 上的对应情形: 非特权的 ltop 只能归属**你自己用户**的 socket
-（libproc，与 Linux 读自己的 /proc/<pid>/fd 同语义）。其他用户、系统守护
+（libproc，与 Linux 读自己的 `/proc/<pid>/fd` 同语义）。其他用户、系统守护
 进程和内核的连接看得到流量，但归不到进程，于是聚在 `n/a` 组里——0.2.12
 起如此; 旧版本把哨兵值原样打成 `uid:4294967295`，是同一个桶。这是权限
 边界，不是数据缺失。想看归属，用 `sudo ltop` 跑一次即可（root 能枚举
@@ -66,8 +66,9 @@ macOS 上的对应情形: 非特权的 ltop 只能归属**你自己用户**的 s
 
 写盘量随 `--interval` 线性: 1 秒 ≈ 8 KB/行 ≈ 28 MB/h; 默认 5 秒约
 5–6 MB/h。采集文件默认 `--retention 7` 天（下次 watch 启动时清理;
-`0` 永久保留）。长期记录是监控日志的活（`L` / `--log`）——默认 60 秒
-粒度、7 天保留。
+`0` 永久保留）——清理只碰默认目录,显式 `--out` 既不清理也不覆盖
+(对已存在的 `--out` 路径重跑会大声报错退出)。长期记录是监控日志的活
+（`L` / `--log`）——默认 60 秒粒度、7 天保留,写满 256 MiB 自动停。
 
 ## `loli` 命令没了
 
@@ -90,9 +91,20 @@ framebuffer 控制台可能缺字形。macOS 自带 Terminal 的裸渲染尤其�
 
 ## 老内核/云镜像
 
-eBPF 助手运行下限 = glibc 2.35 + 有 kprobes 的内核; TUI 本身只要二进制
-能链接就能跑。Ubuntu 的 `-kvm` 云内核裁了 kprobes——换 `generic` 内核。
-Ubuntu 22.04 的 5.15 **无 BTF 可跑**（CO-RE 加载时解析）。
+eBPF 助手运行下限 = glibc 2.35 + 有 kprobes + 内核 BTF 的内核（CO-RE
+重定位在载入期对内核 BTF 解析——无 BTF 的内核直接载入失败）; TUI 本身
+只要二进制能链接就能跑。Ubuntu 的 `-kvm` 云内核裁了 kprobes——换
+`generic` 内核。Ubuntu 22.04 的原版 5.15 generic 内核自带 BTF。
+
+## 终端关了（或 ssh 断了）——ltop 还在跑吗？
+
+不在。两个 TUI（主监视器和 `ltop fleet`）都带一个看门狗线程，盯着自己
+正在读的那个终端：终端一挂断（tmux `kill-session`、ssh 断线、窗口关闭）
+进程约一秒内自行退出，即使 stdin 不是终端（`ltop < /dev/null`，macOS
+也一样）。
+事后没有东西要收拾：终端已经没了，无从还原；正在进行的录制至多丢最后
+一行。活着的终端不会被碰；外部 `kill -TERM`、`kill -INT`、`kill -QUIT`
+走正常退出路径，终端恢复正常输入模式（不会留在 raw 状态）。
 
 ## ltop 会不会偷偷联网/狂扫我的网络？
 

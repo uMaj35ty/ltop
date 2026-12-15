@@ -208,8 +208,15 @@ pub fn theme_name() -> String {
 /// Load theme once at startup: --theme <file> > Omarchy state > btop current.theme.
 /// Returns a human-readable description of the source.
 pub fn init() -> String {
-    if let Some(p) = std::env::args()
-        .position(|a| a == "--theme")
+    let pos = std::env::args().position(|a| a == "--theme");
+    if pos.is_some() && std::env::args().nth(pos.unwrap() + 1).is_none() {
+        // 旗标带了但值缺失:与"路径错"同一待遇——出声,不静默回退
+        crate::usage_warn(
+            "--theme needs a file argument — falling back to the candidate theme",
+            "--theme 缺少文件参数——已回退到候选主题",
+        );
+    }
+    if let Some(p) = pos
         .and_then(|i| std::env::args().nth(i + 1))
         .map(PathBuf::from)
     {
@@ -232,7 +239,7 @@ pub fn init() -> String {
         }
     }
     set(Palette::default(), "dracula");
-    "built-in (dracula fallback)".to_string()
+    "built-in (no explicit theme configured)".to_string()
 }
 
 fn omarchy_candidates() -> Vec<PathBuf> {
@@ -412,6 +419,20 @@ pub(crate) fn parse_btop_str(content: &str) -> Option<Palette> {
 
 fn parse_hex(s: &str) -> Option<Color> {
     let s = s.trim().trim_start_matches('#');
+    // btop 文档也接受十进制 RGB 三元组("255 255 255"):三个 0-255 的
+    // 十进制数,静默默认会把这种跟随主题整个带歪。带 # 前缀的不进来
+    if !s.contains('#') {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() == 3 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                parts[0].parse::<u8>(),
+                parts[1].parse::<u8>(),
+                parts[2].parse::<u8>(),
+            ) {
+                return Some(Color::Rgb(r, g, b));
+            }
+        }
+    }
     // 主题文件是用户可编辑的:非 ASCII 值按字节 len() 匹配后再定界切片
     // 会落在 char boundary 中间直接 panic(启动早期,panic 钩子尚未安装)
     if !s.is_ascii() {
@@ -505,8 +526,16 @@ fn fmt_units(v: f64, units: &[&str]) -> String {
         v /= 1024.0;
         u += 1;
     }
+    // {:.0} rounds 1023.6KiB up to a printed "1024KiB" — the half-unit band
+    // below each boundary displayed in the previous unit. Carry early so a
+    // value hugging the boundary advances instead (only the capped top unit
+    // can still print 1024).
+    if u < units.len() - 1 && v >= 1023.5 {
+        v /= 1024.0;
+        u += 1;
+    }
     // Compact and width-bounded: no space before the unit, and decimals only
-    // below 10 so a value never exceeds 8 characters ("1023KiB/s"), which lets
+    // below 10 so a value never exceeds 9 characters ("1023KiB/s"), which lets
     // the table columns use fixed widths instead of sampling live content.
     if u == 0 || v >= 100.0 {
         format!("{v:.0}{}", units[u])
@@ -608,6 +637,20 @@ mod tests {
                 "theme {name} does not define main_fg"
             );
         }
+    }
+
+    #[test]
+    fn fmt_units_never_prints_1024_of_a_unit() {
+        // 每级边界前 0.5 的区间 {:.0} 会进位成 "1024<旧单位>"——提前进位,
+        // 显示永远落在下一档(封顶的最高档除外)
+        for v in [1023.5, 1023.99, 1048571.0, 1048575.9, 1073741791.0] {
+            let s = fmt_speed(v);
+            assert!(!s.contains("1024"), "{v} → {s}");
+        }
+        // 贴边但不进位的:照旧显示当前档
+        assert_eq!(fmt_speed(1023.49), "1023B/s");
+        assert_eq!(fmt_speed(1023.5), "1.0KiB/s");
+        assert_eq!(fmt_speed(1048571.0), "1.0MiB/s");
     }
 
     #[test]

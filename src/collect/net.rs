@@ -44,10 +44,20 @@ pub struct NetCollector {
 /// (旧逻辑单轮缺席即整组状态清除——图表无端重置的直接来源)
 const IFACE_GRACE_ROUNDS: u32 = 20;
 
-/// 图表缩放峰值的衰减系数:单帧尖峰(重连突发等)会把可见窗口的 max
-/// 抬高数倍,旧波形瞬间被压扁贴地、直到尖峰滑出窗口才恢复——峰值即时
-/// 跟涨、按样本 ×0.97 慢落,尖峰影响约 23 个样本减半
-const PEAK_DECAY: f64 = 0.97;
+/// 图表 y 轴刻度的量化回落(主监视器 net/disk 与 fleet Σ 共用):即时
+/// 跟涨;跌破当前刻度的一半才砍半。旧的每拍 ×0.97 连续衰减让刻度永远
+/// 在缩,整张历史图(旧样本)随之每拍变形——"旧图随 x 轴移动在变化"
+/// 的根源;台阶式回落下,没有新尖峰的拍图一个点都不动,尖峰后按拍
+/// 砍半,~log2 步降回常态
+pub(crate) fn peak_step(old: f64, new: f64) -> f64 {
+    if new > old {
+        new
+    } else if new < old / 2.0 {
+        (old / 2.0).max(1.0)
+    } else {
+        old.max(1.0)
+    }
+}
 
 impl NetCollector {
     pub fn new() -> Self {
@@ -112,9 +122,9 @@ impl NetCollector {
                 push_hist(self.history_rx.entry(name.clone()).or_default(), rxb);
                 push_hist(self.history_tx.entry(name.clone()).or_default(), txb);
                 let pr = self.peak_rx.entry(name.clone()).or_insert(0.0);
-                *pr = rxb.max(*pr * PEAK_DECAY);
+                *pr = peak_step(*pr, rxb);
                 let pt = self.peak_tx.entry(name.clone()).or_insert(0.0);
-                *pt = txb.max(*pt * PEAK_DECAY);
+                *pt = peak_step(*pt, txb);
                 self.rates.insert(
                     name.clone(),
                     IfaceRates {
@@ -368,6 +378,14 @@ fn netstat_counters_output<'a>(ifaces: impl Iterator<Item = &'a String>) -> Stri
         }
     }
     if timed_out {
+        for pid in pending.lock().unwrap().drain(..) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        // 补刀:worker 是先 spawn 后登记,首刀到点时刚 spawn 还没进
+        // pending 的 netstat 会逃过 SIGKILL;稍候再扫一遍兜底
+        std::thread::sleep(Duration::from_millis(100));
         for pid in pending.lock().unwrap().drain(..) {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
@@ -635,7 +653,7 @@ utun7      1380  <Link#41>   <#41>                     0     0           0      
         n.ingest(vec![dev("en0", 1_000_000, 0)], Instant::now());
         let spike = n.selected_peaks().0;
         assert!(spike > 0.0, "尖峰即时入峰");
-        // 尖峰后 60 轮安静:峰值应显著回落(0.97^60 ≈ 0.16)
+        // 尖峰后 60 轮安静:量化台阶回落(每拍砍半)应远低于尖峰三成
         for _ in 0..60 {
             n.ingest(vec![dev("en0", 1_001_000, 0)], Instant::now());
         }

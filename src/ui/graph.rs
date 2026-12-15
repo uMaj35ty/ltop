@@ -297,7 +297,9 @@ pub fn braille_graph(
                         prev = Some((x, y));
                     }
                 }
-                GraphMode::Solid | GraphMode::Block => unreachable!(),
+                // Solid/Block 是像素走线,不走盲文分支;今天不可达,
+                // 但新加 GraphMode 时别让这里变成 panic——静默跳过
+                GraphMode::Solid | GraphMode::Block => {}
             }
             // braille dot bits: char c = dot columns 2c (x0) + 2c+1 (x1)
             const X0: [u32; 4] = [0x01, 0x02, 0x04, 0x40];
@@ -650,5 +652,378 @@ mod block_tests {
             .max()
             .unwrap_or(0);
         assert_eq!(top, 3, "首段顶部应达首样本高度 3");
+    }
+}
+
+/// 堆叠面积图:每系列一段色带,自底向上按累计边界落位——btop Solid 的
+/// 结构(每字符左列=前一个样本、右列=本样本,c=0 的左列是基线空位),
+/// 但位归属由"该点落在哪个段的累计区间"决定:boundary_k(s) =
+/// 前 k 段的累计填充(取各自历史的尾窗、不足左补零,按累计值取整,
+/// 顶界精确、段厚不吃舍入漂移)。缩放与单系列图同口径:调用方传 Σ 的
+/// 阻尼峰值,段和即 Σ。格子颜色 = 格内点数最多的段(并列取更靠下的
+/// 段);一格一色,段间边界允许有一格的混色近似。与 braille_graph
+/// 不同,这里不看 GraphMode——堆叠本身就是面积语义,一律实心渲染。
+/// 堆叠盲文图(`line` = Some(线色) 时为 hybrid 形态:沿总顶界
+/// boundary[s][n] 画一条 2 点粗的插值折线);线点所在格整格用线色——盲文
+/// 字符一格一色,线骑在堆叠顶上时,该格的段点会被线色盖住
+pub(crate) fn braille_stacked(
+    series: &[(Vec<f64>, Color)],
+    width: usize,
+    height: usize,
+    max: f64,
+    line: Option<Color>,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let dots_h = height * 4;
+    let max = if max.is_finite() && max > 0.0 {
+        max
+    } else {
+        1.0
+    };
+    if series.is_empty() {
+        return (0..height)
+            .map(|_| Line::from(Span::raw(" ".repeat(width))))
+            .collect();
+    }
+    const X0: [u32; 4] = [0x01, 0x02, 0x04, 0x40]; // 字符的左子列
+    const X1: [u32; 4] = [0x08, 0x10, 0x20, 0x80]; // 右子列
+    let n = series.len();
+
+    // boundary[s][k](k = 0..=n):样本 s 上前 k 段的累计高度(点)。
+    // boundary[s][0] = 0 是底基线,boundary[s][n] 是总顶界
+    let boundary: Vec<Vec<usize>> = (0..width)
+        .map(|s| {
+            let mut b = vec![0usize; n + 1];
+            let mut val = 0.0f64; // 前 k 段的值和:边界 = 累计值取整
+            for k in 0..n {
+                let data = &series[k].0;
+                let v = if s < width.saturating_sub(data.len()) {
+                    0.0 // 节点入表前的历史段:左补零
+                } else {
+                    data[data.len() - (width - s)].max(0.0)
+                };
+                val += v;
+                b[k + 1] = ((val / max * dots_h as f64).round() as usize)
+                    .min(dots_h)
+                    .max(b[k]);
+            }
+            b
+        })
+        .collect();
+
+    // Σ 描线(line=Some):沿总顶界 boundary[s][n] 的插值折线,2 点粗,
+    // 与主监视器 hybrid 同款;样本 s 占子格 s(左子列=偶数样本)
+    let mut line_dots: Vec<Vec<bool>> = Vec::new();
+    if line.is_some() {
+        let mut dots = vec![vec![false; dots_h]; width];
+        let mut prev: Option<(usize, usize)> = None;
+        let mut last;
+        for s in 0..width {
+            let y = boundary[s][n].min(dots_h - 1);
+            if let Some((ps, py)) = prev {
+                last = py;
+                for (ss, col) in dots.iter_mut().enumerate().take(s + 1).skip(ps + 1) {
+                    let t = (ss - ps) as f32 / (s - ps) as f32;
+                    let yy = (py as f32 + (y as f32 - py as f32) * t).round() as usize;
+                    for y2 in last.min(yy)..=last.max(yy) {
+                        col[y2.min(dots_h - 1)] = true;
+                    }
+                    last = yy;
+                }
+            }
+            dots[s][y] = true;
+            if y + 1 < dots_h {
+                dots[s][y + 1] = true;
+            }
+            prev = Some((s, y));
+        }
+        line_dots = dots;
+    }
+
+    let mut out = Vec::with_capacity(height);
+    for l in 0..height {
+        let mut spans: Vec<Span> = Vec::new();
+        // run 键 = (段索引, 是否线格):线格必须独立成段,否则会被并进
+        // 段色 run 用错色
+        let mut run: Option<(usize, bool, String)> = None;
+        // 主段迟滞:两段点数接近(差 ≤1)时沿用左格主段——并列/近并列
+        // 逐列翻转会让色带在稳态下闪烁
+        let mut prev_band: Option<usize> = None;
+        for c in 0..width {
+            let mut bits = 0u32;
+            let mut per = vec![0u32; n];
+            let mut line_here = false;
+            let samples = [
+                (X0, if c == 0 { None } else { Some(c - 1) }), // 基线空位
+                (X1, Some(c)),
+            ];
+            for (xbits, s) in samples {
+                let Some(s) = s else { continue };
+                for (j, &xb) in xbits.iter().enumerate() {
+                    let y = dots_h - 1 - (l * 4 + j); // 自底向上的点行
+                    if !line_dots.is_empty() && line_dots[s][y] {
+                        // Σ 线点优先占位:总顶界的轨迹比段的边界更值得显示
+                        bits |= xb;
+                        line_here = true;
+                        continue;
+                    }
+                    for k in 0..n {
+                        if y < boundary[s][k + 1] {
+                            bits |= xb;
+                            per[k] += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut band = 0usize;
+            let mut best_n = 0u32;
+            for (k, &cnt) in per.iter().enumerate() {
+                if cnt > best_n {
+                    best_n = cnt;
+                    band = k;
+                }
+            }
+            if let Some(prev) = prev_band {
+                // 两段都在场才算近并列:空格子的主段是初值 0,新段冒头的
+                // 单点格(0 比 1)若也沿用左格主段,那个点就被涂成别人的颜色
+                if band != prev && per[prev] > 0 && per[prev] + 1 >= best_n {
+                    band = prev;
+                }
+            }
+            prev_band = Some(band);
+            let ch = char::from_u32(0x2800 + bits).unwrap_or(' ');
+            match &mut run {
+                Some((k, lflag, buf)) if *k == band && *lflag == line_here => buf.push(ch),
+                _ => {
+                    if let Some((k, lflag, buf)) = run.take() {
+                        let col = if lflag {
+                            line.unwrap_or(series[k].1)
+                        } else {
+                            series[k].1
+                        };
+                        spans.push(Span::styled(buf, Style::new().fg(col)));
+                    }
+                    run = Some((band, line_here, ch.to_string()));
+                }
+            }
+        }
+        if let Some((k, lflag, buf)) = run.take() {
+            let col = if lflag {
+                line.unwrap_or(series[k].1)
+            } else {
+                series[k].1
+            };
+            spans.push(Span::styled(buf, Style::new().fg(col)));
+        }
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+#[cfg(test)]
+mod stacked_tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    fn flat(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.clone()).collect()
+    }
+
+    /// 每格的(段色索引, 字符),便于逐列断言
+    fn cells(lines: &[Line], colors: &[Color]) -> Vec<Vec<(usize, char)>> {
+        lines
+            .iter()
+            .map(|l| {
+                let mut out = Vec::new();
+                for s in &l.spans {
+                    let k = colors
+                        .iter()
+                        .position(|c| *c == s.style.fg.unwrap_or(Color::Reset))
+                        .unwrap_or(99);
+                    for ch in s.content.chars() {
+                        out.push((k, ch));
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stacked_two_bands_split_by_value() {
+        // 高 2(8 点),max=100:a=b=50 → 各 4 点;a 在底、b 叠上。
+        // 左列=前样本(c=0 是基线空位),右列=本样本
+        let (a, b) = (Color::Green, Color::Cyan);
+        let lines = braille_stacked(&[(vec![50.0; 4], a), (vec![50.0; 4], b)], 4, 2, 100.0, None);
+        assert_eq!(lines.len(), 2);
+        let cs = cells(&lines, &[a, b]);
+        // 底行:char0 右列满(⢸),之后左右都满(⣿)——全是段 a
+        assert_eq!(cs[1][0], (0, '\u{28b8}'));
+        assert_eq!(cs[1][1], (0, '\u{28ff}'));
+        assert_eq!(cs[1][3], (0, '\u{28ff}'));
+        // 顶行:同样形状,全是段 b
+        assert_eq!(cs[0][0], (1, '\u{28b8}'));
+        assert_eq!(cs[0][1], (1, '\u{28ff}'));
+        assert_eq!(cs[0][3], (1, '\u{28ff}'));
+        assert_eq!(flat(&lines[1]), "⢸⣿⣿⣿");
+    }
+
+    #[test]
+    fn stacked_left_pads_short_series() {
+        // b 的历史只有 2 个样本:前两列只有 a 的带,后两列 b 才叠上来
+        let (a, b) = (Color::Green, Color::Cyan);
+        let lines = braille_stacked(
+            &[(vec![50.0; 4], a), (vec![50.0, 50.0], b)],
+            4,
+            2,
+            100.0,
+            None,
+        );
+        let cs = cells(&lines, &[a, b]);
+        // 底行:全程都是 a(⢸⣿⣿⣿)
+        assert_eq!(flat(&lines[1]), "⢸⣿⣿⣿");
+        assert!(cs[1].iter().all(|(k, _)| *k == 0));
+        // 顶行:前两列 b 还没入表(空),第三列 b 右列满(⢸),第四列全满(⣿)
+        assert_eq!(flat(&lines[0]), "\u{2800}\u{2800}\u{28b8}\u{28ff}");
+        assert_eq!(cs[0][2], (1, '\u{28b8}'));
+        assert_eq!(cs[0][3], (1, '\u{28ff}'));
+    }
+
+    #[test]
+    fn stacked_boundary_uses_cumulative_rounding() {
+        let (a, b) = (Color::Green, Color::Cyan);
+        // a=b=30,max=60:各 4 点;宽度 2
+        let lines = braille_stacked(&[(vec![30.0; 2], a), (vec![30.0; 2], b)], 2, 2, 60.0, None);
+        let cs = cells(&lines, &[a, b]);
+        assert_eq!(cs[1][0], (0, '\u{28b8}'), "底行:段 a");
+        assert_eq!(cs[0][0], (1, '\u{28b8}'), "顶行:段 b");
+        // a=0 b=100:b 独占全部点
+        let lines = braille_stacked(&[(vec![0.0; 2], a), (vec![100.0; 2], b)], 2, 2, 100.0, None);
+        let cs = cells(&lines, &[a, b]);
+        assert!(cs.iter().all(|row| row.iter().all(|(k, _)| *k == 1)));
+    }
+
+    #[test]
+    fn stacked_three_bands_fill_bottom_up() {
+        // 三段并列(各 1/3,max=3):累计 3/5/8 → 段厚 3/2/3,自底向上
+        let (a, b, c) = (Color::Green, Color::Cyan, Color::Magenta);
+        let lines = braille_stacked(
+            &[(vec![1.0; 1], a), (vec![1.0; 1], b), (vec![1.0; 1], c)],
+            1,
+            2,
+            3.0,
+            None,
+        );
+        let cs = cells(&lines, &[a, b, c]);
+        // 底行 4 点:y0-2 在 a,y3 落 b → 多数段 a(⢸ = 右列满,左列是基线)
+        assert_eq!(cs[1][0], (0, '\u{28b8}'));
+        // 顶行 4 点:y4 在 b,y5-7 在 c → 多数段 c
+        assert_eq!(cs[0][0], (2, '\u{28b8}'));
+    }
+
+    #[test]
+    fn hybrid_overlay_recolors_cells_on_the_total_trace() {
+        // 堆叠 + 描线(数据不贴顶,阻尼峰值>当前值的真实形态):线点所在
+        // 格换线色,段色的格子仍在(描线不许吞图)。height=4 时 a 占 y0-4、
+        // b 占 y5-9、Σ 线在 y9-10——中段字符三类并存
+        let (a, b, line) = (Color::Green, Color::Cyan, Color::Red);
+        let plain = braille_stacked(&[(vec![60.0; 4], a), (vec![60.0; 4], b)], 4, 4, 200.0, None);
+        let hybrid = braille_stacked(
+            &[(vec![60.0; 4], a), (vec![60.0; 4], b)],
+            4,
+            4,
+            200.0,
+            Some(line),
+        );
+        let cp = cells(&plain, &[a, b, line]);
+        let ch = cells(&hybrid, &[a, b, line]);
+        // 线色字符存在(hybrid 独有)
+        assert!(
+            ch.iter().flatten().any(|&(k, _)| k == 2),
+            "描线格必须用线色出现"
+        );
+        // 纯堆叠里没有线色
+        assert!(cp.iter().flatten().all(|&(k, _)| k != 2));
+        // 描线不许吞图:两段色的格子都还在
+        assert!(ch.iter().flatten().any(|&(k, _)| k == 0));
+        assert!(ch.iter().flatten().any(|&(k, _)| k == 1));
+    }
+
+    #[test]
+    fn dominant_band_hysteresis_stops_steady_state_flicker() {
+        // 顶线点数 col0 = 1a/3b(b 主导),col1/col2 = 2a/2b 并列:无迟滞
+        // 时并列取更靠下的段,主段 col0=b → col1 翻 a,稳态色带闪烁;
+        // 迟滞沿用左格主段,顶线整行保持 b,底线整行保持 a
+        let (a, b) = (Color::Green, Color::Cyan);
+        let lines = braille_stacked(
+            &[(vec![10.0, 12.0, 12.0], a), (vec![6.0, 4.0, 4.0], b)],
+            3,
+            2,
+            16.0,
+            None,
+        );
+        let cs = cells(&lines, &[a, b]);
+        // y 自底向上:a 占底(y0-2),b 占其余(col1/2 里 a 涨到 y<8,与 b
+        // 在顶线 4-4 并列)。无迟滞时顶线主段 col0=b → col1 翻 a;迟滞
+        // 沿用左格,顶线整行保持 b,底线整行保持 a
+        assert!(
+            cs[0].iter().all(|&(k, _)| k == 1),
+            "顶线保持段 b: {:?}",
+            cs[0]
+        );
+        assert!(
+            cs[1].iter().all(|&(k, _)| k == 0),
+            "底线保持段 a: {:?}",
+            cs[1]
+        );
+    }
+
+    #[test]
+    fn lone_dot_of_a_band_keeps_its_own_color() {
+        // 高 2(8 点行)、max=16:样本0 = a 占 y0-3、b=0;样本1 = a 占 y0-3、
+        // b 刚冒出 1 个点(y4,右子列)。顶行第 2 格里只有 b 的这 1 个点——
+        // 迟滞不许把它涂成左格的主段:左格是空格子,主段只是初值 0(a)
+        let (a, b) = (Color::Green, Color::Cyan);
+        let lines = braille_stacked(
+            &[(vec![8.0, 8.0], a), (vec![0.0, 2.0], b)],
+            2,
+            2,
+            16.0,
+            None,
+        );
+        let top = cells(&lines, &[a, b]);
+        let top = &top[0];
+        assert_eq!(
+            top[0],
+            (0, '\u{2800}'),
+            "c=0 顶行没有点(基线空位 + 样本0 的 b 还是 0)"
+        );
+        assert_eq!(
+            top[1],
+            (1, '\u{2880}'),
+            "格内唯一的点属于 b,格子必须是 b 色"
+        );
+    }
+
+    #[test]
+    fn stacked_zero_max_and_empty_series_are_safe() {
+        let (a, _b) = (Color::Green, Color::Cyan);
+        // max 传 0(理论上不该发生):不崩,按 1 处理
+        let lines = braille_stacked(&[(vec![5.0; 2], a)], 2, 2, 0.0, None);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            flat(&lines[1]),
+            "\u{28b8}\u{28ff}",
+            "max=0 钳成 1:数据全到顶界"
+        );
+        // 空系列表:全空行
+        let lines = braille_stacked(&[], 3, 2, 100.0, None);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| flat(l).chars().all(|c| c == ' ')));
+        // 有限性:inf 数据被钳到顶界,不产生异常位(char0 左列是基线)
+        let lines = braille_stacked(&[(vec![f64::INFINITY; 2], a)], 2, 2, 100.0, None);
+        assert_eq!(flat(&lines[1]), "\u{28b8}\u{28ff}");
     }
 }

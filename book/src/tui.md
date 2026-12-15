@@ -104,7 +104,10 @@ denies it.
 `L` (or start with `--log`) records per-process ledgers to
 `~/.local/state/ltop/ltop-log-<ts>.jsonl` at `log_interval_ms` (default 60 s),
 sharing the same schema-v1 snapshot format as `watch`; retention
-(`log_retention_days`, default 7) purges old files at startup. Replay and
+(`log_retention_days`, default 7) purges old files at startup. A session
+also stops by itself at **256 MiB** — the settings row shows the reason
+(size cap or a write failure), never a silently dead recorder, and each
+new session starts with a fresh budget. Replay and
 export: `--replay [--csv OUT]`. Details in [The data plane](data.md).
 
 ## Full key bindings

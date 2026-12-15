@@ -124,6 +124,29 @@ keeping those and mention the disk cost instead.
   platform binaries so the boxes show real MACs (30 s cadence).
 - `procs[].disk_*` covers only processes owned by the current user.
 
+## Fleet (multi-node snapshots from one place)
+
+`ltop fleet --once` pulls `ltop --json` from several nodes over SSH in one
+round and prints an aggregate table (per-node rx/tx, net procs — processes
+with network I/O in the sampling window, conns, top talker). Use it to
+answer "which machine is busy" across a LAN in a single step; then drill
+into a single node with plain `ssh node ltop --json` for the full snapshot
+(same schema). Nodes need only an installed ltop (>= 0.2.3) and key auth;
+a non-interactive ssh session has no PATH on macOS — give the full remote
+command via `--cmd '/opt/homebrew/bin/ltop --json'` (setup accepts the
+same flag). `ltop fleet setup <target>` installs a key and verifies a
+node. Threshold alerts (`alert node rx > 50M`, `alert proc chrome net >
+20M`, `alert conn ip <ip>`, `alert new-device`, `alert node-down` in
+~/.config/ltop/fleet.conf) push system notifications with hysteresis, a
+refire cooldown that doubles while an alert stays active, and an hourly
+cap — prefer reading the active-alert state (the TUI's ³alerts box and the
+`⚠ N` piece in the ¹fleet title) over re-polling manually. Nodes can alternatively run `ltop serve` (read-only HTTP, token-gated,
+default `127.0.0.1:7777`) and be polled with a `transport <node> = http` line in
+fleet.conf (or `--transport http` paired with that `--host`) —
+same schema, millisecond pulls; see the Fleet chapter. There is no
+`fleet --json` machine-readable
+output yet (roadmap).
+
 ## Diagnostic recipes
 
 - **Network slow?** `ltop --json` → sort `net.interfaces[]` by

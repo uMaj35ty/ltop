@@ -137,13 +137,10 @@ fn kern_proc_all() -> Vec<(u32, String, i64)> {
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let base = i * ent;
-        // struct extern_proc layout (mach/mach_time independent, stable):
-        // p_starttime (timeval: 2×i64... actually 2×i32-style timeval:
-        //   struct timeval { time_t tv_sec; suseconds_t tv_usec; } — time_t
-        //   is i64 on darwin → 16 bytes) at offset 24 of extern_proc;
-        // extern_proc header is 72 bytes, then eproc, kp_proc.p_comm at
-        // offset 392 of kinfo_proc (p_comm: [c_char; MAXCOMLEN=16]).
-        // Offsets pinned by the projection test using a C-generated fixture.
+        // kinfo_proc 布局(与下方 kp 模块的探针钉值一致,macOS 27 SDK
+        // 实测:sizeof=648,p_pid@40,p_starttime.tv_sec@0,p_comm@243;
+        // p_comm: [c_char; MAXCOMLEN=16])。旧注释里的 24/72/392 是
+        // extern_proc 时代的臆测值,已在探针落地时废弃。
         let tv_sec = i64_at(&buf, base + P_STARTTIME);
         let comm = c_str(&buf[base + P_COMM..base + P_COMM + 16]);
         out.push((u32_at(&buf, base + P_PID), comm, tv_sec));
@@ -270,8 +267,6 @@ pub fn socket_map() -> HashMap<u64, (u32, String)> {
                     SOCKET_INFO_LEN as c_int,
                 )
             };
-            #[cfg(not(target_os = "macos"))]
-            let len: c_int = 0;
             if len <= 0 {
                 continue;
             }

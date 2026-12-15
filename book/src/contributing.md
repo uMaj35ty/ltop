@@ -46,8 +46,11 @@ conventions so a first PR looks like the tenth one.
 - The commit message convention is a dense summary line describing the
   what and the why (see `git log`).
 - CI must be green (test + clippy on all three CI targets). The maintainer
-  handles releases: tag → signed tarballs → Homebrew tap → crates.io →
-  docs site.
+  handles releases: a tag → tarballs + `SHA256SUMS` on the GitHub Release
+  (the binaries are not signed) → the Homebrew tap (stable tags only) →
+  crates.io (stable releases, by hand). The docs site deploys from
+  `master` — on pushes that touch the book, the site or the docs sources,
+  or by hand — never from the tag push.
 
 ## Security-sensitive changes
 

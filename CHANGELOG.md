@@ -3,6 +3,696 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-15
+
+Stable cut of the 0.3.0 line: everything listed under
+[0.3.0-beta](https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0-beta)
+shipped as written, and the beta soaked on two machines with no further
+code changes — this release retires the beta suffix.
+
+## [0.3.0-beta] - 2026-12-14
+
+### Added
+
+- **A true-time x-axis for the fleet Σ chart**: samples now carry their
+  beat's timestamp and are resampled onto a uniform time grid before
+  rendering — uneven poll latency (a slow node dragging its beat) no
+  longer compresses or stretches parts of the scroll, so the curve's
+  horizontal speed is constant and events stay where they happened. The
+  per-node bands are resampled onto the same grid, and the "other" band
+  sums time-aligned series instead of the old position-wise patch-up.
+  Stacked cells also gain dominant-band hysteresis: near-tie columns
+  keep the left cell's band instead of flickering between two identity
+  colors in steady state.
+- **The fleet footer follows the main monitor's convention and gains an
+  m settings menu**: `q` quit leads, `m` menu sits right after it —
+  the menu holds the graph mode, sort order, layout and the help entry
+  (↑↓ or j/k select, enter/→/space cycle the row, ← cycles back, the
+  key printed on a row acts on that row, esc closes; q closes the menu
+  first). Rows are clickable (a double-click cycles), the wheel moves
+  the selection, and while the menu is open the footer lists only the
+  keys that still work. The footer drops the arrow keys (conventional,
+  never shown) and the help/graph/sort/layout hints now live in the
+  menu instead of cluttering the footer; the help list leads with q and
+  skips arrows.
+- **¹fleet graph modes (`n`)**: the Σ chart cycles stacked per-node
+  bands → hybrid (bands + a Σ trace line riding the top, the main
+  monitor's hybrid treatment applied to the stacked chart) → a plain Σ
+  line; with more than eight alive nodes every mode renders the plain
+  Σ line. The header shows the current mode (`n graph …`) and the help
+  lists the key.
+
+- **`ltop fleet` — SSH multi-node aggregation** (0.3.0-beta branch): the
+  manager polls each node's `ltop --json` (schema v1, additive-only
+  contract; nodes need any ltop ≥ 0.2.3, no new software) and aggregates
+  rx/tx (non-lo), connection counts, the processes with network I/O in
+  the sampling window (the `net procs` column) and the top talker per
+  node.
+- **Dedicated TUI in the main monitor's visual language**: three btop-style
+  boxes — ¹fleet (Σ rx/tx braille graphs with damped peaks and a per-node
+  status strip), ²nodes (the node table; the selected row keeps its numbers
+  and gains a detail line) and ³alerts (active alerts, red-bordered while
+  any is active) — with two layouts (`Tab`: classic / wide), `1/2/3` to
+  show or hide boxes, `←/→` to move the focus between boxes, `z` to zoom,
+  sort cycling (`s`: config/rx/tx/procs/conns, selection anchored to the
+  node), pause/resume (`space`), pull-now (`r`), a stepped poll interval
+  (`-` / `+`), a per-node detail popup (`enter`, rebuilt live from the last
+  good snapshot), bilingual help (`h`), and OSC 52 copy of
+  `ssh <node> 'kill <pid>'` (`c` — copy-only, ltop never executes anything
+  on nodes beyond the read-only snapshot command). The TUI reuses the theme
+  saved by the main view; `--theme <file>` overrides it for one session.
+  `--once` and non-tty stdout keep a table-per-round CLI output (the
+  future headless daemon shape). The Σ graphs are **stacked per node** —
+  each alive node a fixed identity-colored band (layer order = node
+  declaration order, thickness = its share of the beat; 6–8 alive nodes
+  stack the declaration-order top five and fold the rest into a dim
+  "other" band; >8 fall back to the plain Σ line), and the per-node
+  status strip doubles as the legend. The three boxes abut into a lattice like
+  the main monitor's (³alerts is a full-width strip along the bottom), so
+  every frame line runs from one window edge to the other; on narrow
+  terminals the footer drops whole keys instead of cutting a label.
+- **Alert details and mouse interaction**: ³alerts rows carry the
+  current measurement inline (`rx 318KiB > 100K` / `down 4 beats` —
+  refreshed every beat, the same caliber as the notifications) and
+  **enter** opens a per-alert detail: rule, node, fired-at and duration,
+  the live measurement, the refire count and cooldown tier, the last
+  notification time, with enter jumping to that node's detail. The
+  engine now exposes per-alert state (message/since/refires) instead of
+  discarding it after the notification. Mouse support (the main TUI's
+  habits): click to focus a box, click rows to select, double-click for
+  the detail, wheel to scroll, nodes-scrollbar track-click paging and
+  thumb dragging, popups close on outside click. The ³alerts ↑/↓ now
+  select rows instead of just scrolling.
+- **`ltop serve` — the second pull source**: a small read-only HTTP
+  endpoint on a node that keeps the sampler warm and answers
+  `GET /json` with the latest schema-v1 snapshot — fleet pulls return
+  in milliseconds (no per-pull two-round sampling) and the beat can go
+  down to 1 second. Token-gated (128-bit OS-random, 0600 state file,
+  constant-time compare, printed once at generation), binds
+  `127.0.0.1` by default with a loud warning on other binds, SIGPIPE
+  ignored so one dead client can't kill the server. fleet.conf gains
+  `transport`/`port`/`token <node>` lines (and `--transport`/`--port`
+  /`--token` CLI flags); the manager reaches a loopback-bound serve
+  through `ssh -W` on the same hardened argv and ControlMaster
+  machinery — or `--bind` it onto a Tailnet/LAN address for direct
+  pulls. Ships with `deploy/ltop-serve.user.service`; per-node
+  transports can mix freely in one fleet. Zero new dependencies: the
+  one-endpoint HTTP wire is hand-rolled, bound-checked pure std, shared
+  by both ends.
+- **`ltop fleet setup <target>` key doctor**: finds a local pubkey, hands
+  the one-time authorization to `ssh-copy-id` (ltop never touches
+  passwords), verifies `--json` + version on the node, resolves the remote
+  binary path and prints the force-command `authorized_keys` line.
+- **`~/.config/ltop/fleet.conf`** node table: line format with unknown
+  lines preserved, atomic write, 0600 on new files, `--save` merges CLI
+  hosts, 64-node cap.
+- **Threshold alerts with system notifications**: `alert node
+  rx/tx > <rate>`, `alert proc <name> net > <rate>`, `alert conn ip <ip>`,
+  `alert new-device` (instant, first-sight baseline) and `alert node-down`
+  (3 missed rounds, exempt from hysteresis — an unreachable node cannot
+  flap) in `fleet.conf`; hysteresis (2 consecutive rounds),
+  a 10-minute re-notify cooldown that doubles on each refire (capped at
+  16×, so persistent alerts yield the hourly budget to new fires),
+  resolved notifications, and a rolling 20-per-hour cap shared by fires,
+  refires and resolved notices. Delivery is a
+  zero-dependency shell-out
+  (`notify-send` / macOS `osascript`); a missing notifier never blocks
+  polling. Active alerts show as `⚠ N` in the ¹fleet title, as one
+  rule-and-node line each in the ³alerts box, and one line per alert in
+  non-tty output.
+  `alert new-device` notifications name the devices they saw.
+- **`ltop fleet setup <target> --cmd <remote>`**: the key doctor accepts
+  the same remote-command override as polling, for nodes off the default
+  PATH (macOS full paths); the verify pull, the `command -v` probe and
+  the printed force-command line all follow it.
+- **`deploy/ltop-fleet.user.service`**: systemd *user* unit template for
+  the headless fleet daemon (hardened sandbox, notifications degrade
+  gracefully without a session).
+- **Security documentation for the fleet surface**: SECURITY.md and the
+  books' Security → Fleet chapter cover the key-only model, the
+  force-command recommendation, the serve token threat model and the
+  dash-target rule; the Fleet chapters document flags, keys and alert
+  semantics in both languages, and the READMEs name the beta feature set.
+
+### Fixed
+
+- **The plain Σ line ran backwards in time** (line mode, and the fallback
+  used beyond eight alive nodes): the visible window was sliced
+  newest-first while its timestamps stayed oldest-first, so the newest
+  sample was drawn at the left edge — a burst appeared on the left and
+  travelled right. The stacked and hybrid bands were unaffected (their
+  trace is derived from the band tops). Rendering-level tests now pin
+  the orientation of every mode.
+- **Changing the poll interval keeps the whole retained history on
+  screen**: the window was cut by sample count (the last `width`
+  samples) while the grid is laid out in time, so after `+` the retained
+  samples covered one corner of the window and the rest was painted as
+  zero although the history was still in memory — with 240 one-second
+  beats, going to 5 s left 33 of the 42 classic-layout columns blank and
+  going to 2 s left 59 of the 118 wide-layout ones. The whole retained
+  history is resampled onto the grid now, in either direction, so both
+  cases show data in every column. Retention itself is by time span
+  now: the chart remembers the last four hours of samples, pruned by
+  timestamp instead of a fixed 240-beat count (one-second beats used to
+  cover four minutes), so a window `width × interval` seconds wide is
+  drawn from real measurements for as long as ltop has been running,
+  and only the time before ltop started stays empty.
+- **Pauses and suspend no longer draw ramps nobody measured**: a gap
+  longer than two intervals (space-pause, system sleep, or the coarse
+  beats sampled before `-`) is folded to a single nominal step, so the
+  graph shows what the beat axis always showed — the two ends adjacent —
+  instead of a linear bridge across the gap, and a pause longer than the
+  window no longer pushes the earlier history off the chart.
+- **The stacked and hybrid charts no longer clip spikes that are still
+  in the window**: their scale used the step peak alone, which halves
+  every beat and soon drops below a spike still on screen — the spike
+  was flattened to the ceiling and 3M looked like 4M. All three modes
+  now share the main monitor's rule (the larger of the window maximum
+  and the step peak), and the `peak` label reports the scale the graph
+  actually uses — 64 KiB/s at the minimum that idle graphs keep.
+- **A fresh install no longer hears about a config it never had**: with
+  no `~/.config/ltop/config.conf` yet — the starting point of every new
+  machine — every entry point printed `ltop: cannot read config — using
+  defaults (No such file or directory)`: `--schema` once, `--dump` and
+  `--json` twice, `fleet --help` too, the fleet table on every round,
+  and the TUI left the line on screen after it exited. A missing file is
+  the normal first-run state and is silent again; a file that exists but
+  cannot be read (or is not UTF-8) still warns, now once per process
+  like bad-value lines. Covered by tests that run the real binary against
+  an empty HOME.
+- **The m menu works with the mouse**: the popup's hit rectangle was
+  cleared every frame while the menu was open (the frame-end check did
+  not know about the menu), so the mouse could not see it — an outside
+  click did not close it, clicks and the wheel went through to the box
+  underneath, and a double-click opened a node detail with the menu
+  still up.
+- **Menu keys match what the menu shows**: the keys printed on the rows
+  (`n`, `s`, `Tab`, `h`) now act on their row (only `h` did), `←` cycles
+  backwards, and `j`/`k`/`l` follow the main monitor's menu habits.
+- **Smaller fleet view fixes**: dominant-band hysteresis no longer paints
+  a band's lone first dot in its neighbour's colour; the zh menu lines
+  its values up (labels are padded by display width, not character
+  count); the fleet title reads `n graph …` with a space; beyond eight
+  alive nodes it says `line`, the mode actually drawn; the zh help and
+  detail popups carry their zh titles.
+- **Housekeeping**: end-to-end regression tests run the real `ltop` in a
+  real PTY for the dead-terminal and signal cases
+  (`tests/tty_watchdog.rs`); the detached-child test polls for its
+  conditions instead of sleeping fixed intervals (it could fail under a
+  full parallel run on macOS), and a scheduler test waits for its gated
+  pull to start instead of assuming the fetch thread was already
+  scheduled; the crate package carries only what the
+  application needs (the docs, the changelog, the security note, deploy
+  files, scripts, tests and CI files are excluded);
+  `pin-project-lite` moved off a
+  yanked release; the `cargo-deny-action` pin is locked to a commit like
+  every other action; the contributing guide describes the release
+  pipeline as it is (tarballs + `SHA256SUMS`, not signed).
+- **Graphs no longer morph while idle ("old graph changes as the x-axis
+  moves")**: the y-scale peak decayed continuously (×0.97 per beat), so
+  the scale — and with it the entire drawn history — reshaped every
+  single beat. Peaks now step down in halvings: instant rise unchanged,
+  but between events the scale is frozen and old samples keep their
+  exact shape; after a spike the scale descends in ~log2 steps (main
+  monitor net/disk and the fleet Σ chart share the new peak_step).
+- **A TUI whose terminal vanished no longer hangs as a CPU-burning
+  zombie**: closing the hosting tmux/SSH session left the process stuck
+  inside crossterm's tty read loop (EOF/EBADF never break there, so the
+  event call never returns and the SIGTERM flag check is never reached —
+  measured: 23s+ alive at 10–70% CPU, immune to SIGTERM/SIGHUP). A
+  watchdog thread polls the terminal for HUP/ERR and takes the process
+  down directly; a live terminal is never touched (12s live-soak no false
+  kill), and the normal SIGTERM path still works. Both the main monitor
+  and the fleet TUI get it. Three gaps found later in this cycle are
+  closed in the same place: `ltop < /dev/null` (crossterm then reads
+  `/dev/tty`, which the watchdog did not watch — the zombie came back
+  unchanged, one full core), any poll event other than HUP/ERR counting
+  as "dead", and arming only after the warm-up sampling. An external
+  SIGINT/SIGQUIT during a TUI session now takes the normal exit path
+  too, instead of dying with the terminal left in raw mode; the
+  headless CLI, `--once` and `fleet setup` keep the default immediate
+  Ctrl-C.
+- **The TUIs now run even when stdin is not a terminal** (`ltop <
+  /dev/null`, launch scripts, setsid wrappers): on macOS crossterm's
+  event source cannot initialize from a non-tty stdin and the TUI died
+  at once with a cryptic `Failed to initialize input reader`. Both TUIs
+  now attach the controlling terminal to stdin themselves before
+  drawing, and on macOS the event source runs on plain file-descriptor
+  polling (`use-dev-tty`; the kqueue-based one cannot initialize in
+  that shape), so it works on every platform. With no controlling
+  terminal at all they say so in plain words instead of crossterm's
+  error. And when the terminal does hang up, the shutdown is clean:
+  the streams are pointed at `/dev/null` first and the process exits 0,
+  where ratatui's `Terminal::drop` used to print its restore error to
+  the dead terminal and end in a panic (`exit 101`). The headless forms
+  (`--json`, `--dump`, `--schema`, `fleet --once`, `fleet setup`) never
+  touch stdin.
+- **A swallowed clear now gets its closure**: the hourly budget could
+  swallow the resolved notice of a fired episode with no retry (fires
+  retry via due, clears didn't) — the user got the alert push and never
+  the all-clear. The engine queues the owed closure and sends it on the
+  first beat with budget room.
+- **A device seen mid-episode is no longer lost**: a new LAN device
+  detected during another device's cooldown was already in the baseline
+  (never fresh again) and reached no notification. Pending ids merge
+  into the next fire/refire message and surface in the resolved notice
+  as "(also seen: …)".
+- **The recording byte budget is per session** (a round-10 regression):
+  the counter was process-level, so a second session inherited the
+  first one's bytes and stopped at once; each session restarts from
+  zero, and the header line goes through the same auto-stop discipline
+  as snapshot rows.
+- **watch keeps user-chosen paths alone**: an explicit `--out` no longer
+  truncates an existing capture (loud bail instead) and skips the
+  retention purge (custom directories may hold user archives); a flush
+  failure no longer swallows the stop-reason summary.
+- **Replay/report rate spikes fixed for resurrected processes**: a
+  process disappearing and reappearing (name+pid reused) had its whole
+  gap delta divided by the adjacent sample interval, inflating peaks
+  tens of times; baselines are dropped on disappearance (the same
+  caliber as the conn presence guard). Replay counts unparseable lines
+  like report does ("N lines skipped"), and the report interval is a
+  true median.
+- **The additive-only schema contract is finally enforced on reads**:
+  every snapshot struct serde-defaults missing fields, so a future
+  additive change won't make new binaries reject every old recording.
+- **report/fleet agree on loopback**: the report's NIC Σ/peaks counted
+  `lo` (rx+tx double-counted, and diverging from fleet, which excludes
+  it).
+- **Display/math edge nits**: the byte-rate formatter no longer prints
+  "1024KiB" at unit boundaries (early carry); an absurd hand-written
+  alert threshold (1e300) echoes as-is instead of saturating to
+  i64::MAX; clock rollback no longer shows an inverted report window.
+- **`ltop fleet` headless forms obey SIGTERM/SIGHUP**: the production
+  loop never read the term flag (only the TUI loops did), so `systemd
+  stop` waited out the kill timeout instead of draining. The scheduler
+  now checks the flag alongside `stop`.
+- **Quitting a wide fleet no longer freezes the alt screen**: the exit
+  drain joined fetch threads one by one (64 nodes ≈ 20s worst case, and
+  a fetch whose peer holds the pipe open hung forever). The drain now
+  waits concurrently under a 1.5s cap and detaches whatever is still
+  running — children are already killed inside their threads, the
+  kernel collects the rest at exit.
+- **Starting/restarting a process from its detail panel no longer leaks
+  a zombie**: `start_cmd` dropped the Child without waiting; with a live
+  parent, init never adopts it, so every restart left a zombie until
+  ltop exited. A named reap thread waits the child (and exits with it).
+- **serve tolerates thread/socket exhaustion**: connection threads used
+  the panicking `thread::spawn` (a failed spawn killed the whole accept
+  loop); they now mirror the busy-drain discipline — `Builder` + serial
+  fallback on the original socket.
+- **The process detail panel works on macOS**: three fields read
+  `/proc` directly (no such thing there) — the selected-process overlay
+  showed `cmd` as `-` and the live detail lacked `cmd`; both now read
+  the ledger's cmdline (proc_pidpath on mac), and the status-field block
+  (uid/state/threads/VmRSS) is explicitly linux-gated like its exe/cwd
+  neighbours instead of failing silently.
+- **Recordings can't eat the disk anymore**: TUI session logs and
+  `watch` captures grew unbounded (~150–300 MB/day on a busy desktop);
+  both stop automatically at 256 MiB through the same surfaced-reason
+  channel.
+- **macOS collector race fixes**: a netstat that spawned just after the
+  timeout sweep registered its pid too late and escaped the SIGKILL (a
+  second sweep catches it); a dead RT-scan worker now releases
+  `rt_scan_busy` instead of wedging future scans.
+- **Config has its guardrails**: alert rules cap at 64 (each beat
+  evaluates rules × nodes; over-cap lines warn and stay in the file via
+  extra), `--host`/`--cmd` reject inputs over 1024 characters, and the
+  new-device baseline caps at 4096 devices per node (MAC randomization
+  can't grow it unbounded).
+- **Crash-leftover atomic-write tempfiles are swept at startup** (config
+  and fleet.conf; pid-liveness check — a concurrently writing instance
+  is never touched).
+- **The BTF story stopped contradicting itself**: compat/faq claimed a
+  BTF-less kernel runs "full" while ebpf.md (and the code — CO-RE
+  resolves against `/sys/kernel/btf/vmlinux` at load) said it fails the
+  load; docs now agree. The macOS page also matches reality: nettop's
+  per-process UDP split is a second `-m udp` pass, the NET box counts
+  via per-interface `netstat -I <iface> -b`, and source builds produce a
+  `ltop-bpf` stub (release artifacts don't ship it); the zh fleet page
+  no longer claims `--bind` lets fleet skip the ssh hop (other clients
+  reach serve directly, fleet itself still tunnels).
+- **The resolved notification follows the alert it actually announced**:
+  the clear gate keyed on activation-time settle, so a fire dropped by the
+  hourly budget left a lone "resolved" notice and a ReFire sent from a
+  flap episode never got its closure. The engine now tracks per episode
+  whether a notification really went out (`notified`) — fired episodes
+  always get their resolve, silenced episodes never announce one.
+- **A new device re-crossing within the flap window is announced**: the
+  per-device damping names the device from the episode's last announced
+  set when the re-fire beat has no fresh ids (the device entered the
+  baseline on first sight).
+- **The main monitor's surface (six boxes, config, collectors) got the
+  same sweep the fleet had**: the atomic config write fsyncs before the
+  rename; terminal-setup partial failures restore raw mode; SIGTERM/SIGHUP
+  exit through the normal restore path instead of leaving the terminal
+  raw; `--log-interval` clamps and warns like the config key; recording
+  failures surface in the settings row and auto-stop the recorder; hiding
+  the zoomed box with its digit key leaves zoom; hand-edited config lines
+  with bad values warn once and stay in the file; PROCS/CONNS click
+  mapping accounts for the two-line selected row (clicks below the
+  selection landed one row low, and the bottom border could select an
+  off-screen row); the LAN scroll clamps to the split table area so the
+  bottom neighbour is reachable when the macOS privacy hint is shown; the
+  zoom footer only shows when zoom is actually active; session logs and
+  capture files are created 0600; report/replay tables pad CJK by display
+  width; a non-UTF-8 process name no longer drops the whole disk-delta
+  entry; a dead sweep/RT-scan worker releases its busy flag instead of
+  wedging future scans; statvfs math saturates.
+- **A flapping rule can no longer starve the other rules' notifications**:
+  every re-activation used to reset the refire backoff, so a rule hovering
+  at its threshold spent two budget slots (immediate Fire + unconditional
+  Clear) per ~4-beat flap cycle and saturated the shared hourly window.
+  Re-crossing within one base cooldown of a resolve is now treated as the
+  same flap: it reuses the running backoff and **both** of its
+  notifications (fire and resolve) stay quiet — the hovering rule costs at
+  most one Fire+Clear pair per settled cycle and cannot spend the shared
+  budget from either side; only a resolve that has settled for a full base
+  cooldown starts a fresh episode with an immediate Fire.
+- **A genuinely new device is no longer swallowed by the flap window**:
+  `new-device` damps per device — another new device arriving within one
+  base cooldown of the previous resolve is a different event and is
+  announced (it would otherwise be baseline-seeded silently and never
+  mentioned anywhere).
+- **fleet.conf-derived strings are sanitized on every terminal exit**: the
+  startup warning lines (bad alert/node/key lines), the CLI table's node
+  column, the CLI alert lines and the notification bodies all pass through
+  `sanitize_text` now — a hand-edited conf line containing ANSI escapes
+  can no longer inject them into the terminal.
+- **Duplicate-key warnings now name the loser**: the superseded line (the
+  one that will be dropped by the next save) is warned, not the winner
+  that just took effect; for equal-value duplicates the surviving raw is
+  the last one written.
+- **Node lines beyond the 64-node cap are no longer silently deleted by
+  `--save`**: they warn ("node table is full") and stay in the file, a
+  65th `--host` on the CLI is rejected outright, and CLI hosts beyond a
+  full table warn with the count instead of silently dropping.
+- **Duplicate `node =` lines warn** (first wins, the loser is converged
+  away by the next save) instead of vanishing silently.
+- **A new `GraphMode` cannot panic the chart**: the braille branch's
+  `unreachable!()` for pixel modes became a silent skip.
+- **Inline comments survive `--save` on `node =` and the scalar keys**
+  (`interval`/`timeout`/`master`) too — the raw line is re-emitted while
+  its value matches, same as the per-node side lines.
+- **`--save` no longer writes a token-less http node**: the http-requires-
+  token check now runs before the file write, so an exploratory
+  `--transport http --save` without `--token` fails loudly instead of
+  poisoning fleet.conf for every later run.
+- **Resolved notifications now name the rule**, not just the node —
+  with several rules on one node, `已解除:node(alert node tx > 1G)` says
+  which one recovered.
+- **The fleet TUI `q` closes an open popup first** instead of quitting
+  the whole view (the main TUI's habit); quit is still `q` on the empty
+  state and `Ctrl-C`. Every popup close (outside click, `q`, `esc`,
+  `enter`) goes through the same path: scroll positions reset and the
+  double-click window clears, so the click right after a keyboard close
+  cannot reopen the popup.
+- **A resolved alert no longer leaves a dead selection** in ³alerts:
+  with the box focused and the selected key gone from the list (alert
+  recovered), the view re-anchors to the first row instead of showing no
+  highlight and silently ignoring Enter.
+- **The ¹fleet status strip (the stack legend) degrades whole entries**:
+  nodes that do not fit are dropped entirely with a dim `+N` marker
+  instead of clipping the next name mid-word (the one exception: a
+  single name wider than the whole strip still clips; the strip reserves
+  width for the marker by dropping entries from the tail, and skips the
+  marker entirely when nothing fits).
+- **fleet.conf survives the machine losing power**: the atomic write
+  fsyncs the temp file before the rename, so a crash can no longer
+  rename an empty or half-written file into place.
+- **Hand-written inline comments on `transport`/`port` (and the free-text
+  `cmd`/`token`) lines survive `--save`**: the original line is kept and
+  re-emitted verbatim as long as its parsed value still matches the
+  node's state; once a value changes, the canonical form replaces it.
+  (Orphan lines already kept their raw form.)
+- **Config lines that cannot work warn at startup** instead of failing
+  silently: a non-numeric `interval`, an unknown `master` value, an
+  unparseable `transport`/`port`, a duplicate known key (the later line
+  wins), and an unreadable fleet.conf (defaults used) all print one
+  stderr line each. A bad-value line stays in the file verbatim; a
+  duplicate line is converged away by the next `--save`.
+- **Rate thresholds must be positive**: `alert node rx > -5M` (or `> 0`)
+  — an always-firing rule — is rejected and lands in the warned
+  "unrecognized alert line" bucket instead of silently firing forever.
+- **`fleet setup`'s copy-paste fallback lines quote the target**: the
+  printed `ssh <target> …` and `ltop fleet --host <target> --save` lines
+  wrap anything outside the plain host charset in single quotes, so a
+  target with spaces or shell metacharacters pastes safely.
+- **The shipped `ltop-serve.user.service` could not do its first start**:
+  `ProtectSystem=strict` + `ProtectHome=read-only` left the token dir
+  unwritable, so `ltop serve` exited EROFS and `Restart=on-failure`
+  crash-looped. Both unit templates carve their write targets back out —
+  the fleet daemon's ControlMaster socket dir via `ReadWritePaths=%t`
+  (`/run/user`, which always exists) and serve via `StateDirectory=ltop`
+  (the next entry covers why the earlier `ReadWritePaths=` attempt was
+  not enough).
+- **The serve unit still crash-looped on a truly fresh node**: the
+  `ReadWritePaths=%h/.local/state/ltop` carve-out is resolved by systemd
+  during mount-namespace setup, *before* exec, and fails the whole unit
+  when the directory does not exist yet — which is exactly a fresh
+  node's first start. With `RestartSec=5` the default start-rate limit
+  never trips, so the loop was infinite. (The earlier "verified live"
+  claim was tested on a machine where the directory already existed.)
+  The unit now uses `StateDirectory=ltop`, which creates
+  `~/.local/state/ltop` before the sandbox applies and exposes it
+  read-write.
+- **Resolved notifications bypassed the anti-storm budget**: the
+  hysteresis-clear branch emitted `Clear` before the hourly-cap check
+  and the notification dispatcher had no limit of its own, so one
+  threshold-flapping rule could send uncapped "resolved" notices
+  forever — the budget capped only the fire side. Resolved notices now
+  share the same rolling hourly window; the engine state still resets,
+  so the TUI stays truthful even when a notice is dropped.
+- **The busy-503 drain was not actually bounded at 500 ms**: the accept
+  loop set the socket read timeout (5 s) before the busy check, and
+  `read_head`'s own deadline only applies *between* reads — a silent
+  client's first read blocked for the full socket timeout, so every
+  overflow connection stalled the accept thread for 5 s and a slow
+  trickle of them could keep new clients out indefinitely. The read
+  timeout is now shortened to the drain deadline before answering busy.
+- **`--transport ssh --save` could not revert an http node**: the merge
+  treated an unset CLI flag as the default value, and `Transport::Ssh`
+  (like port 7777) is both the default and a legal explicit choice — the
+  old `transport`/`port` lines were silently written back. Explicit CLI
+  values are now tracked and override the config; unset values keep it.
+- **node-down fired a round later than documented**: the 3-miss
+  threshold was additionally gated by the general 2-round hysteresis
+  (only new-device was exempt), so the notification landed on the 4th
+  consecutive failed round — an unreachable node cannot flap, so the
+  extra hysteresis was pure delay. node-down now fires on the 3rd miss
+  and clears one round after recovery.
+- **Dash-prefixed node targets reached the ssh argv verbatim**: ssh
+  parses its argv with getopt, so a `fleet.conf`/`--host` target
+  starting with `-` became ssh's own option — positioned after the
+  pinned hardening flags and able to override them (worst case, a local
+  `ProxyCommand`). `setup` already rejected these; polling does too now
+  (the CLI rejects with an error; a config line is refused with a
+  startup warning and preserved verbatim in the file).
+- **Mirror-interface dedupe missed one-directional traffic**: the gate
+  registered an interface only when `rx > 0`, so during an upload-only
+  window (`rx = 0`, `tx > 0`) a bonded node's mirrored interface
+  double-counted tx. Any interface with traffic in either direction is
+  now registered.
+- **A 5xx from serve was reported as "not a schema-v1 snapshot"**: the
+  http error classification only special-cased 4xx auth failures. A 503
+  (busy, prewarm) now reports "node serve overloaded" with the status
+  line as the hint, instead of sending the user off to check the schema.
+- **An empty serve-token file bricked `ltop serve`**: a truncated or
+  half-written token file (crash between create and write) failed the
+  `create_new` on every start with a misleading "cannot create token
+  file" — and under the unit, restart forever. An existing but empty
+  file is now reset 0600 with a fresh token, printed once as on first
+  generation.
+- **Docs claims corrected**: the stacked-graph chapter said ">8 alive
+  nodes fall back to Σ" and skipped the 6–8 regime (declaration-order
+  top-5 + a dim "other" band); a `stack_bands` doc comment described a
+  traffic-ranked stacking that the code deliberately does not do
+  (declaration order was chosen so bands never re-color); and the book's
+  Security → Fleet section — which the fleet chapters point at for the
+  token threat model — never mentioned serve or the token.
+- **Mouse hit-testing could select the wrong row** (review round, proven
+  with real SGR sequences through tmux): clicking a nodes row while the
+  box was unfocused mapped rows with the focused two-line selection
+  geometry against a table drawn one-line-per-row — clicking `n3`
+  selected `n2`. Hit-testing now uses the same focus gating and the same
+  scroll geometry as drawing, and nodes clicks map against the pre-click
+  focus.
+- **The ³alerts strip scrolled past its own selection**: it reused the
+  nodes-table follow rule (which budgets two lines for the selected row)
+  while alert rows are one line tall, so selecting a later alert hid
+  earlier rows and left a blank bottom row, and click mapping diverged
+  from what was drawn. The strip now has its own one-line follow rule,
+  shared by drawing and hit-testing.
+- **Wheel and scrollbar drags actually scroll**: both only nudged an
+  offset that the next frame's selection-anchoring reverted (with the
+  selection on the first row they did nothing at all). The wheel now
+  moves the selection (btop-style), and scrollbar paging/dragging moves
+  the selection to the top visible row, so the anchor and the viewport
+  stop fighting.
+- **Stacked-graph identity colors stay put**: colors were indexed by
+  position among *alive* nodes, so a node going down re-colored every
+  later band. Colors now follow the full declaration order; legend and
+  bands agree.
+- **HTTP pulls cannot double-count one measurement**: `ltop serve`
+  publishes a new snapshot only every node tick, so a manager polling
+  faster than that received the same snapshot repeatedly — and each
+  arrival advanced the alert hysteresis, letting a single over-threshold
+  reading fire (and a single calm reading clear). Commits are now deduped
+  by the snapshot's `meta.ts`, which the manager previously ignored.
+- **`ltop serve` hardening**: binds only after the first snapshot is
+  published (used to answer for ~2 s, and its defensive 503 branch never
+  read the request, so clients saw a connection reset instead of 503);
+  the accept loop backs off on repeated accept errors (EMFILE used to
+  spin a full core); concurrent connection threads are capped at 64;
+  request heads have a 10 s total deadline (the per-read timeout alone
+  let a 1-byte-per-5 s trickle hold a connection for a day); payload
+  bodies are shared by reference instead of copied per request before
+  auth; a pre-existing wide-permission token file is normalized to 0600
+  and the token file is created 0600 directly.
+- **`ltop fleet --once` can alert again**: the single round could never
+  satisfy the resident-mode hysteresis, so the alert path was dead and
+  the exit code was always 0. Script mode now evaluates with hysteresis
+  and node-down thresholds of 1 (`new-device` still needs the resident
+  daemon's baseline) and exits 1 when any node failed or an alert fired.
+- **A broken pipe can't kill the manager**: `cli_main` restores SIGPIPE
+  to its default for `| head`, so `pull_http` writing the request into a
+  just-died ssh could take the whole process down with it (reproduced
+  1-in-300 under CPU contention); `ltop fleet` re-ignores SIGPIPE and
+  alert lines are written through the same guarded `writeln!` as the
+  table, so `ltop fleet | head -3` now exits cleanly through the
+  documented stop-and-drain path.
+- **Config round-trip fixes**: `alert<TAB>…` lines are alert rules again
+  (they used to vanish into `extra` silently); a UTF-8 BOM no longer
+  disables the first setting; `#` is only stripped as an inline comment
+  from numeric/enum values (a token or command containing `" #"` keeps
+  it); `--save` rewrites alert lines verbatim so trailing comments
+  survive; the fleet.conf temp file is created 0600 (no 0644 window) and
+  a failed chmod fails the save instead of renaming a wide-permission
+  file into place.
+- **Failure classification and misc**: `Stdio forwarding request failed`
+  / `open failed` (serve down on an http node) classify as unreachable;
+  the remote snapshot's `schema` *value* is now checked, not just its
+  shape; the `ssh -W` tunnel argv is canonical (`-W` before the target,
+  target once — the old order worked only thanks to OpenSSH's option
+  permutation); `--transport/--port/--token` no longer leak into later
+  `--host`s; a two-segment node version no longer triggers the false
+  "--json missing" warning in setup; `setup --cmd` rejects control
+  characters (they would have split the printed force-command line);
+  the `ms` column resolves to 8 ms (was quantized at 30 ms, showing 31
+  ms for a 4 ms http pull); `alert conn ip` rejects tokens containing
+  `@` (they would corrupt the alert key).
+- **Docs match the code**: no more "sub-second" beats (floor is 1 s),
+  setup no longer claims to report latency, the backoff cap is
+  max(interval, 30 s), the request-head cap is 16 KiB, `--once` output
+  is a table per round, and the SKILL's http example uses the real
+  `transport <node> = http` syntax.
+
+
+- **The fleet TUI no longer eats keypresses.** The per-node ssh children
+  inherited the TUI's stdin and forwarded it to the remote side, so while
+  a round was in flight keypresses were swallowed by ssh instead of
+  reaching the TUI (measured: four arrow presses, one effect — and rounds
+  are in flight most of the time). Children now get `/dev/null` as stdin.
+- **The selected node keeps its numbers.** The selection overlay replaced
+  the row with other facts, hiding the selected node's rx/tx/procs/conns/
+  top talker — exactly the row you selected. The overlay now draws the row
+  itself and puts the extra facts on a second line.
+- **Popups scroll instead of running off the screen.** The detail popup
+  listed every interface (25+ on a Mac, most of them idle) and overflowed
+  the terminal; interfaces are now sorted by traffic with idle ones folded
+  into a count, and both popups scroll with a ↓/↑ marker and clamp their
+  scroll position to the content.
+- **Narrow terminals stay readable.** Table columns are kept whole (no
+  half-cut headers; the last column shrinks first) and free text is cut
+  with an ellipsis instead of running into the border mid-word.
+- **`q` no longer waits for the in-flight round.** The stop flag rides
+  into the ssh wait loop and kills the child immediately; an interrupted
+  round is discarded instead of applied (its error samples would have
+  fabricated node-down misses and could fire notifications on exit).
+- **Alert re-notifies back off exponentially** (cooldown doubling, capped
+  at 16×). Previously four always-dead nodes filled the 20/hour
+  notification budget with node-down re-fires, silently dropping new
+  alerts' notifications.
+- **Snapshot rules freeze while a node is unreachable.** A failed round
+  keeps the last good snapshot, and proc/conn rules kept evaluating it:
+  alerts re-notified against stale data every cooldown and never
+  cleared. A failed round is now "no data" — no hysteresis progress, no
+  events — and a refire requires the current round to still hold.
+- **`alert conn ip` matches the host exactly.** The remote is "ip:port";
+  substring matching made a rule for 192.168.1.1 fire on .10 and .100.
+  IPv6 remotes ("::1:443") still work via the same host-part split.
+- **`fleet setup` pins one key and sanitizes remote strings.** ssh-copy-id
+  runs with `-i <pubkey>` so the installed key is the one whose
+  force-command line gets printed; node-controlled strings (hostname,
+  remote binary path) are sanitized, and the remote path must pass a
+  shell-safe whitelist before being copied into an authorized_keys line.
+  The `command -v ltop` probe now runs under the same 20s bound as the
+  verify pull.
+- **Honest labels and first-frame table.** The process column is now
+  `net procs` (processes with network I/O in the sampling window — it
+  was silently not the total process count); nodes render a `…` pending
+  row from the first frame instead of appearing only after their first
+  round; the help text no longer claims failed rows keep the last good
+  numbers (the detail popup does).
+- **macOS connect timeouts classify as unreachable.** ssh on macOS
+  prints "Operation timed out"; it fell through to the generic
+  "pull failed" hint. The top-level `--help` also lists the `fleet`
+  subcommand now.
+- **Resolved notifications name the node.** The message was built from
+  the part of the alert key *before* the `@` — the rule text — so a
+  clear said which rule resolved but never which node.
+- **Hardening sweep (P3):** notifier processes are spawned and reaped
+  asynchronously, so a hung `notify-send`/`osascript` can no longer
+  stall the poll loop; per-node stdout is capped at 8 MiB (a mis-set
+  `--cmd` cannot balloon memory); `fleet.conf`'s atomic write gives its
+  temp file a per-process unique name (two saves in one run used to
+  collide on `create_new`) and its 0600/preserve-permissions behavior is
+  now actually tested; the TUI no longer panics on tiny terminals
+  (≤ 5 columns tripped out-of-bounds buffer writes — a 1..=60 × 1..=15
+  sweep over all popup states guards it).
+
+### Changed
+
+- **The fleet poll cadence defaults to 2 s** (was 5 s), matching the
+  main monitor's tick; the `- / +` ladder and `fleet.conf`'s
+  `interval =` key are unchanged (1 s … 60 s).
+- **Per-node polling with a fixed beat**: each node is pulled on its own
+  schedule and lands as soon as it answers — one slow or dead node (a
+  retired mDNS name can cost ~10 s per pull) no longer holds the round;
+  the graphs, the round counter and alert evaluation advance every
+  `interval` seconds regardless. Failed nodes retry with a growing
+  backoff (×2, ×4, … capped at max(interval, 30 s)) instead of hammering every beat;
+  **space** pauses polling (in-flight pulls still land), **r** pulls
+  every idle node at once, and `-` / `+` retune the beat live. Rate
+  rules only evaluate fresh samples, so a node answering slower than the
+  beat can neither fire on a stale spike nor clear on stale calm.
+  `--once` keeps the pull-all-in-parallel-then-exit semantics. Measured
+  against real nodes: with a 10 s stalling node in the list, the CLI now
+  prints exactly one table per `interval` (was ~12 s per round at
+  interval 2).
+- **Least-capability ssh argv**: every pull adds `ForwardAgent=no`,
+  `ClearAllForwardings=yes`, `PermitLocalCommand=no` and `-T`, so
+  nothing in the user's ssh config can hand the manager's agent, ports
+  or X11 to a node, and no `LocalCommand` runs on the manager.
+- **serde_json 1.0.157**: picks up the two `RawValue` deserialization
+  fixes (RUSTSEC-2026-0649 / RUSTSEC-2026-0650) — fleet parses snapshots
+  fetched over ssh, i.e. data from other machines.
+- **Quit no longer waits on dying ssh sessions**: after a timeout or
+  stop kill, the pull's pipes are drained with a 150 ms cap instead of
+  waiting for the remote side to tear the channel down (measured
+  ~0.7 s); quitting the TUI/CLI now takes ~0.2 s even with pulls in
+  flight (was ~0.75 s).
+- Poller hardening: per-node ssh children are killed on pull timeout (no
+  orphan accumulation), pipes are read concurrently (a full pipe cannot
+  stall the child), ControlMaster/ControlPersist reuses authenticated
+  connections across rounds (socket in `XDG_RUNTIME_DIR`, 0600).
+- ssh stderr is classified into actionable bilingual hints (missing key →
+  setup, host key, key permissions, resolve, unreachable, remote command
+  missing/old node, bad snapshot, timeout); details are sanitized and
+  truncated before display. A failed row shows the reason and, when it
+  fits, the next step; selecting it adds the raw detail and when the node
+  last answered, and the CLI prints the full line.
+
 ## [0.2.13] - 2026-10-31
 
 ### Added
@@ -673,5 +1363,22 @@ First public release.
 - x86_64 Linux only; a launch check aborts with a clear message on other architectures.
 - Data scopes differ by design (PROCS = payload via eBPF; NET box = NIC bytes incl. headers/retransmits) — see the in-app help panel and README "Data scopes".
 
+[0.3.0-beta]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0-beta
+[0.3.0]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0
+[0.2.13]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.13
+[0.2.12]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.12
+[0.2.11]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.11
+[0.2.10]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.10
+[0.2.9]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.9
+[0.2.8]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.8
+[0.2.7]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.7
+[0.2.6]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.6
+[0.2.5]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.5
+[0.2.4]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.4
+[0.2.3]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.3
+[0.2.2]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.2
+[0.2.1]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.1
+[0.2.0]: https://github.com/uMaj35ty/ltop/releases/tag/v0.2.0
+[0.1.3]: https://github.com/uMaj35ty/ltop/releases/tag/v0.1.3
 [0.1.2]: https://github.com/uMaj35ty/ltop/releases/tag/v0.1.2
 [0.1.1]: https://github.com/uMaj35ty/ltop/releases/tag/v0.1.1

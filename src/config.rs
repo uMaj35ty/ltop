@@ -3,7 +3,7 @@
 //! file immediately (no hot file watching — restart-free by construction).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::app::LayoutMode;
 use crate::collect::conn::{ConnFilter, ConnSort};
@@ -292,12 +292,16 @@ pub struct Config {
     /// 未知键/注释行原样保留(load 收集,content 回写):升级、降级、
     /// 用户手写内容都不因一次保存而丢失
     pub extra: Vec<String>,
+    /// 已知键的坏值行(解析失败,用默认):load 时 stderr 警告一次——
+    /// 静默回落等于"配置没生效"且没人知道
+    pub bad_lines: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             extra: Vec::new(),
+            bad_lines: Vec::new(),
             lang: Lang::En,
             layout: LayoutMode::Classic,
             // 首装默认 2.0s:采样刷新对监控场景足够,省电优先;配置文件里
@@ -334,6 +338,40 @@ fn parse_layout(s: &str) -> Option<LayoutMode> {
         "wide" => Some(LayoutMode::Wide),
         "tall" => Some(LayoutMode::Tall),
         _ => None,
+    }
+}
+
+/// 原子写崩溃残留的 tmp(`<stem>.tmp.<pid>[.<seq>]`)启动时顺手清:
+/// SIGKILL 落在 create 与 rename 之间会留小文件,每次崩溃一个,无人
+/// 收拾就永远躺在配置目录里。pid 已死才删——并发实例在写的 tmp 不动;
+/// kill 探活的 EPERM(pid 活着但属他人)只能说明原主死后 pid 被回收
+/// (他人实例写不进本人 HOME),一样当死处理。尾巴不是纯数字/点的不
+/// 认,不误伤同目录其他文件
+pub(crate) fn sweep_stale_atomic_tmp(dir: &std::path::Path, stem: &str) {
+    #[cfg(not(unix))]
+    let _ = (dir, stem);
+    #[cfg(unix)]
+    {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let prefix = format!("{stem}.tmp.");
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                continue;
+            }
+            let Some(pid) = rest.split('.').next().and_then(|p| p.parse::<u32>().ok()) else {
+                continue;
+            };
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                let _ = fs::remove_file(e.path());
+            }
+        }
     }
 }
 
@@ -412,13 +450,56 @@ impl Config {
         let Some(path) = Self::path() else {
             return cfg;
         };
-        let Ok(content) = fs::read_to_string(path) else {
-            return cfg;
-        };
-        for line in content.lines() {
-            cfg.apply_line(line);
+        // 上次崩溃/kill -9 残留的原子写 tmp 顺手清(pid 已死的才删)
+        if let Some(dir) = path.parent() {
+            sweep_stale_atomic_tmp(dir, "config");
+        }
+        let unreadable = cfg.read_from(&path);
+        // 出声:读不动 / 不是 UTF-8 / 坏值行——静默回落等于「配置没生效」
+        // 且没人知道(fleet 的同款纪律)。Config::load 每次运行会被调多次
+        // (App::new/boot,fleet 表格模式每轮一次),只警告一次
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if let Some(w) = unreadable {
+                eprintln!("ltop: {w}");
+            }
+            for bad in &cfg.bad_lines {
+                let bad = crate::sanitize_text(bad);
+                eprintln!(
+                    "ltop: config line not in effect — bad value, default kept (the line stays in the file): {bad}"
+                );
+            }
         }
         cfg
+    }
+
+    /// 读 `path` 处的配置盖到 self 上(load_persisted 的内核;测试带临时
+    /// 文件直调)。返回 Some(警告文案) = 文件在却读不动 / 不是 UTF-8,出声
+    /// 归调用方;None = 读到了,**或者文件不存在**——还没建过 config.conf
+    /// 是每个新装用户的常态,不是错误,一个字都不该出声。第八轮把
+    /// NotFound 并进「读不动」一起警告:新装机器上连 `fleet --help` 都先
+    /// 吐一行 cannot read config,TUI 启动时那行还留在屏幕上(修后复查时
+    /// 沙箱 HOME 里抓到——两台开发机都有配置文件,实机从没见过)
+    fn read_from(&mut self, path: &Path) -> Option<String> {
+        match fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    for line in text.lines() {
+                        self.apply_line(line);
+                    }
+                    None
+                }
+                Err(_) => Some(format!(
+                    "config file is not valid UTF-8 — using defaults ({})",
+                    path.display()
+                )),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!(
+                "cannot read config — using defaults ({e}) ({})",
+                path.display()
+            )),
+        }
     }
 
     /// 单行应用(load_persisted 的循环体;测试直调以覆盖未知键保留)
@@ -428,118 +509,178 @@ impl Config {
             return;
         };
         let (k, v) = (k.trim(), v.trim());
+        // 布尔键统一收口:只认 true/false,其余进坏值行(警告+保留)
+        macro_rules! bool_key {
+            ($field:expr) => {{
+                match v {
+                    "true" => $field = true,
+                    "false" => $field = false,
+                    _ => {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
+                }
+            }};
+        }
+        // 枚举键统一收口:值不在 label 集合里 = 坏值行(警告+保留)。
+        // label 必须与 collect 侧 *::label() 一致(conn_sort 的 "proc" 曾
+        // 只写不读——默认一翻就会静默回退,评审轮 8)
+        macro_rules! enum_key {
+            ($field:expr, {$($lit:literal => $variant:expr),* $(,)?}) => {{
+                match v {
+                    $($lit => $field = $variant,)*
+                    _ => {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
+                }
+            }};
+        }
+        macro_rules! num_key {
+            ($field:expr, $ty:ty, $lo:expr, $hi:expr) => {{
+                match v.parse::<$ty>() {
+                    Ok(x) => $field = x.clamp($lo, $hi),
+                    Err(_) => {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
+                }
+            }};
+        }
         match k {
-            "lang" => {
-                if let Some(x) = Lang::parse(v) {
-                    self.lang = x;
+            "lang" => match Lang::parse(v) {
+                Some(x) => self.lang = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
-            "layout" => {
-                if let Some(x) = parse_layout(v) {
-                    self.layout = x;
+            },
+            "layout" => match parse_layout(v) {
+                Some(x) => self.layout = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
+            },
             "tick_ms" => {
-                if let Ok(x) = v.parse::<u64>() {
-                    self.tick_ms = x.clamp(250, 5000);
-                }
+                num_key!(self.tick_ms, u64, 250, 5000);
             }
-            "graph_net" => {
-                if let Some(x) = parse_graph(v) {
-                    self.graph_net = x;
+            "graph_net" => match parse_graph(v) {
+                Some(x) => self.graph_net = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
-            "graph_disk" => {
-                if let Some(x) = parse_graph(v) {
-                    self.graph_disk = x;
+            },
+            "graph_disk" => match parse_graph(v) {
+                Some(x) => self.graph_disk = x,
+                None => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
-            }
+            },
             "boxes" => {
-                for (i, c) in v.chars().take(6).enumerate() {
-                    self.boxes[i] = c == '1';
-                }
-                // never allow everything off
-                if !self.boxes.iter().any(|&b| b) {
-                    self.boxes = [true; 6];
+                // 6 位 0/1 之外(长度不对/混入别的字符)按坏值行处理:
+                // all-off 守卫会把用户意图整个吞掉,得让他看见
+                if v.len() == 6 && v.chars().all(|c| c == '0' || c == '1') {
+                    for (i, c) in v.chars().enumerate() {
+                        self.boxes[i] = c == '1';
+                    }
+                    // never allow everything off:全关是用户意图无法兑现
+                    // 的形状,按坏值行出声,不许静默翻成全开
+                    if !self.boxes.iter().any(|&b| b) {
+                        self.bad_lines.push(line.to_string());
+                        self.extra.push(line.to_string());
+                    }
+                } else {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
             }
             "log_interval_ms" => {
-                if let Ok(x) = v.parse::<u64>() {
-                    self.log_interval_ms = x.clamp(1000, 3_600_000);
-                }
+                num_key!(self.log_interval_ms, u64, 1000, 3_600_000);
             }
             "log_retention_days" => {
-                if let Ok(x) = v.parse::<u32>() {
-                    self.log_retention_days = x;
-                }
+                num_key!(self.log_retention_days, u32, 0, u32::MAX);
             }
             "sweep_interval_s" => {
-                if let Ok(x) = v.parse::<u64>() {
-                    self.sweep_interval_s = x.clamp(5, 86_400);
-                }
+                num_key!(self.sweep_interval_s, u64, 5, 86_400);
             }
-            "sweep" => self.sweep = v == "true",
-            "log_tracked_only" => self.log_tracked_only = v == "true",
-            "allow_global_kill" => self.allow_global_kill = v == "true",
-            "allow_global_log" => self.allow_global_log = v == "true",
+            "sweep" => {
+                bool_key!(self.sweep);
+            }
+            "log_tracked_only" => {
+                bool_key!(self.log_tracked_only);
+            }
+            "allow_global_kill" => {
+                bool_key!(self.allow_global_kill);
+            }
+            "allow_global_log" => {
+                bool_key!(self.allow_global_log);
+            }
             "lan_sort" => {
-                self.lan_sort = match v {
+                enum_key!(self.lan_sort, {
                     "ip" => LanSort::Ip,
                     "host" => LanSort::Hostname,
                     "mac" => LanSort::Mac,
                     "iface" => LanSort::Iface,
-                    _ => self.lan_sort,
-                }
+                });
             }
-            "tombstone_ttl_ms" => {
-                if let Ok(v) = v.parse() {
-                    self.tombstone_ttl_ms = v;
+            "tombstone_ttl_ms" => match v.parse() {
+                Ok(x) => self.tombstone_ttl_ms = x,
+                Err(_) => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
+            },
+            "proc_expand_default" => {
+                bool_key!(self.proc_expand_default);
             }
-            "proc_expand_default" => self.proc_expand_default = v == "true",
-            "proc_exit_retention_min" => {
-                if let Ok(v) = v.parse() {
-                    self.proc_exit_retention_min = v;
+            "proc_exit_retention_min" => match v.parse() {
+                Ok(x) => self.proc_exit_retention_min = x,
+                Err(_) => {
+                    self.bad_lines.push(line.to_string());
+                    self.extra.push(line.to_string());
                 }
+            },
+            "net_graph_coupled" => {
+                bool_key!(self.net_graph_coupled);
             }
-            "net_graph_coupled" => self.net_graph_coupled = v == "true",
             "net_graph_scale_ratio" => {
-                if let Ok(v) = v.parse::<u32>() {
-                    self.net_graph_scale_ratio = v.clamp(2, 20);
-                }
+                num_key!(self.net_graph_scale_ratio, u32, 2, 20);
             }
             "theme" => {
                 if !v.is_empty() {
                     self.theme = v.to_string();
                 }
             }
-            "theme_live_follow" => self.theme_live_follow = v == "true",
+            "theme_live_follow" => {
+                bool_key!(self.theme_live_follow);
+            }
             "conn_filter" => {
-                self.conn_filter = match v {
+                enum_key!(self.conn_filter, {
                     "all" => ConnFilter::All,
                     "lan" => ConnFilter::Lan,
                     "tcp" => ConnFilter::Tcp,
                     "udp" => ConnFilter::Udp,
-                    _ => self.conn_filter,
-                }
+                });
             }
             "conn_sort" => {
-                self.conn_sort = match v {
+                enum_key!(self.conn_sort, {
                     "name" => ConnSort::Name,
                     "rate" => ConnSort::Rate,
                     "sum" => ConnSort::Sum,
-                    _ => self.conn_sort,
-                }
+                    "proc" => ConnSort::Proc,
+                });
             }
             "proc_sort" => {
-                self.proc_sort = match v {
+                enum_key!(self.proc_sort, {
                     "name" => ProcSort::Name,
                     "net-sum" => ProcSort::NetSum,
                     "net-rate" => ProcSort::NetRate,
                     "disk-sum" => ProcSort::DiskSum,
                     "disk-rate" => ProcSort::DiskRate,
-                    _ => self.proc_sort,
-                }
+                });
             }
             _ => self.extra.push(line.to_string()),
         }
@@ -612,23 +753,24 @@ impl Config {
         use std::io::Write;
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         let mode = fs::metadata(path).ok().map(|m| m.permissions());
-        {
+        // rename 前落盘(fleet 的同款修复);失败路径一律收走 tmp,不
+        // 留垃圾文件
+        let outcome = (|| -> std::io::Result<()> {
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)?;
             f.write_all(content.as_bytes())?;
-        }
-        if let Some(p) = mode {
-            let _ = fs::set_permissions(&tmp, p);
-        }
-        match fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
+            f.sync_all()?;
+            if let Some(p) = mode {
+                let _ = fs::set_permissions(&tmp, p);
             }
+            fs::rename(&tmp, path)
+        })();
+        if outcome.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        outcome
     }
     // 测试环境 no-op:不写宿主真实 config(与 load 隔离配套)
     #[cfg(test)]
@@ -638,6 +780,110 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_labels_all_parse_back() {
+        // conn_sort 的 "proc" 曾只写不读(label 是 proc,解析只认
+        // name/rate/sum)——默认一翻就会静默回退所有 proc-sort 用户
+        let c = Config {
+            conn_sort: ConnSort::Proc,
+            ..Default::default()
+        };
+        let text = c.content();
+        let mut back = Config::default();
+        for line in text.lines() {
+            back.apply_line(line);
+        }
+        assert_eq!(
+            back.conn_sort,
+            ConnSort::Proc,
+            "自己写出的 label 必须能读回"
+        );
+        assert!(
+            back.bad_lines.is_empty(),
+            "自己写出的内容不得有坏值行: {:?}",
+            back.bad_lines
+        );
+    }
+
+    #[test]
+    fn bad_bool_and_enum_values_warn_and_stay() {
+        let mut c = Config::default();
+        c.apply_line("sweep = 1");
+        c.apply_line("conn_sort = procx");
+        c.apply_line("boxes = xyz");
+        assert_eq!(c.bad_lines.len(), 3, "{:?}", c.bad_lines);
+        assert!(c.extra.iter().any(|l| l.contains("sweep = 1")));
+        assert!(c.extra.iter().any(|l| l.contains("boxes = xyz")));
+        assert!(c.sweep, "坏值不改动默认");
+        assert!(c.boxes.iter().all(|&b| b), "all-off 守卫保住默认");
+    }
+
+    /// 带序号的临时 config.conf 路径(目录已建)
+    fn tmp_config(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("ltop-cfg-read-{}-{tag}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.conf")
+    }
+
+    #[test]
+    fn a_missing_config_file_is_the_normal_first_run_not_an_error() {
+        // 新装用户没有 config.conf:默认值,且不产出任何警告文案。第八轮
+        // 的「读不动要出声」把 NotFound 也算了进去——`fleet --help` 都先吐
+        // 一行 cannot read config
+        let path = tmp_config("missing");
+        let mut c = Config::default();
+        assert_eq!(c.read_from(&path), None);
+        assert_eq!(c.tick_ms, Config::default().tick_ms);
+        assert!(matches!(c.lang, Lang::En), "没文件 = 默认语言");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_config_file_speaks_up() {
+        // 用「文件的位置是个目录」制造读失败:不是 NotFound,也不靠 chmod
+        // (root 下 chmod 拦不住读)
+        let path = tmp_config("unreadable");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut c = Config::default();
+        let warning = c.read_from(&path).expect("文件在却读不动,必须出声");
+        assert!(
+            warning.starts_with("cannot read config — using defaults"),
+            "{warning}"
+        );
+        assert!(warning.contains("config.conf"), "{warning}");
+        assert_eq!(c.tick_ms, Config::default().tick_ms, "默认值不动");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_non_utf8_config_file_speaks_up() {
+        let path = tmp_config("utf8");
+        std::fs::write(&path, [0xff, 0xfe, 0xfd, b'\n']).unwrap();
+        let mut c = Config::default();
+        let warning = c.read_from(&path).expect("不是 UTF-8,必须出声");
+        assert!(
+            warning.starts_with("config file is not valid UTF-8 — using defaults"),
+            "{warning}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_present_config_file_is_applied_including_its_bad_lines() {
+        let path = tmp_config("applied");
+        std::fs::write(&path, "lang = zh\nsweep = maybe\n").unwrap();
+        let mut c = Config::default();
+        assert_eq!(c.read_from(&path), None, "读到了就没有读盘警告");
+        assert!(matches!(c.lang, Lang::Zh));
+        assert_eq!(c.bad_lines, vec!["sweep = maybe".to_string()]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn content_preserves_extra_lines() {
@@ -671,6 +917,38 @@ mod tests {
             !dir.join("config.conf.tmp").exists(),
             "tmp 必须被 rename 吃掉"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_only_dead_pid_tmps() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("ltop-sweep-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 活 pid:真子进程攥着(并发实例在写的 tmp 不许动)
+        let mut alive = Command::new("sleep").arg("30").spawn().unwrap();
+        let alive_pid = alive.id();
+        // 死 pid:spawn 后立刻 wait,确定已死
+        let mut doomed = Command::new("sleep").arg("0").spawn().unwrap();
+        let dead_pid = doomed.id();
+        let _ = doomed.wait();
+        let keep = dir.join(format!("config.tmp.{alive_pid}"));
+        let stale = dir.join(format!("config.tmp.{dead_pid}.3"));
+        let junk = dir.join("config.tmp.notapid");
+        let stranger = dir.join("unrelated.file");
+        for f in [&keep, &stale, &junk, &stranger] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        sweep_stale_atomic_tmp(&dir, "config");
+        assert!(keep.exists(), "活 pid 的 tmp 不许动");
+        assert!(!stale.exists(), "死 pid 的 tmp 要清");
+        assert!(junk.exists(), "非数字尾巴不认");
+        assert!(stranger.exists(), "别的文件不碰");
+        let _ = alive.kill();
+        let _ = alive.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

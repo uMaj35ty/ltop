@@ -22,7 +22,7 @@ use crate::theme::*;
 pub use graph::GraphMode;
 use graph::{braille_bar, braille_graph};
 
-const GRAPH_FLOOR: f64 = 64.0 * 1024.0; // keep idle graphs from being pure noise
+pub(crate) const GRAPH_FLOOR: f64 = 64.0 * 1024.0; // keep idle graphs from being pure noise
 pub(crate) const THEME_VISIBLE: usize = 14;
 
 /// Screen rects of the visible boxes this frame, for mouse-wheel scrolling
@@ -59,12 +59,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let outer = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
 
-    let zoom_active = app.zoom.is_some_and(|b| {
-        matches!(
-            b,
-            crate::app::BOX_LAN | crate::app::BOX_CONNS | crate::app::BOX_PROCS
-        ) && app.visible[b]
-    });
+    let zoom_active = zoom_active(app);
 
     if zoom_active {
         // zoom:焦点盒独占主区;footer 与 popup(MenuState 分派)照常渲染
@@ -132,7 +127,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 
     match app.menu {
-        MenuState::None if app.zoom.is_some() => {
+        // 页脚跟 draw 同源:zoom_active(可见性核过)才算 zoom 态——
+        // zoom 中的盒被数字键隐藏后,页脚不得再显示 zoom 键
+        MenuState::None if crate::ui::zoom_active(app) => {
             // zoom 态 footer:该状态下可用的键(与正常态不同)
             let lang = app.lang;
             let key = |k: &str, label: &str| footer_key(k, label);
@@ -272,6 +269,22 @@ fn boxed(
     badge: usize,
     focused: bool,
 ) -> Rect {
+    let inner = box_frame(f, area, title, border, focused);
+    BOX_AREAS.lock().unwrap().push((badge - 1, area));
+    inner
+}
+
+/// The box chrome on its own — rounded border on the theme background (hi
+/// while focused), title drawn by `title_line` — without the mouse-hit
+/// bookkeeping. Shared with the fleet TUI so both views draw identical
+/// boxes; returns the inner rect.
+pub(crate) fn box_frame(
+    f: &mut Frame,
+    area: Rect,
+    title: Line<'static>,
+    border: Color,
+    focused: bool,
+) -> Rect {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .style(Style::new().bg(bg().unwrap_or(Color::Reset)))
@@ -279,7 +292,6 @@ fn boxed(
         .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    BOX_AREAS.lock().unwrap().push((badge - 1, area));
     inner
 }
 
@@ -416,7 +428,7 @@ fn alloc_heights(ideals: &[u16], total: u16, spare_to: &[usize]) -> Vec<u16> {
 /// Classic layout width split (graphs_w, tables_w). Lists are the priority:
 /// they keep at least half the width and take up to `need` columns, while the
 /// graphs shrink down to `graph_min` before losing anything else.
-fn split_horizontal(w: u16, need: u16, graph_min: u16) -> (u16, u16) {
+pub(crate) fn split_horizontal(w: u16, need: u16, graph_min: u16) -> (u16, u16) {
     let tables = (w / 2).max(need.min(w.saturating_sub(graph_min)));
     (w.saturating_sub(tables), tables)
 }
@@ -480,7 +492,7 @@ fn tables_ideal_h(app: &App, ids: &[usize], width: u16) -> u16 {
 /// every tick, so the bases are constants per table; spare width is spread
 /// evenly with a per-column growth cap. The result depends only on the box
 /// width, which makes the layout completely stable between frames.
-fn fit_columns(
+pub(crate) fn fit_columns(
     base: &[usize],
     flex: usize,
     flex_min: usize,
@@ -657,7 +669,7 @@ fn draw_table_group(
 /// btop-style title: the box word framed as `─┐¹word┌`, then every info
 /// segment framed in its own `┐…┌` pair (btop menu-button style), all in
 /// border color. Superscript digit + function letters highlighted.
-fn title_line(
+pub(crate) fn title_line(
     badge: usize,
     word: &str,
     key: char,
@@ -692,16 +704,16 @@ fn title_line(
     Line::from(spans)
 }
 
-fn text_s(s: String) -> Span<'static> {
+pub(crate) fn text_s(s: String) -> Span<'static> {
     Span::styled(s, text())
 }
 
-fn key_span(k: &str) -> Span<'static> {
+pub(crate) fn key_span(k: &str) -> Span<'static> {
     Span::styled(k.to_string(), bold(hi()))
 }
 
 /// A function word with its key letter highlighted: `[f]ilter: all`
-fn fword(key: char, word: &str, value: &str) -> Vec<Span<'static>> {
+pub(crate) fn fword(key: char, word: &str, value: &str) -> Vec<Span<'static>> {
     let mut v = Vec::new();
     match word.find(key) {
         Some(pos) => {
@@ -732,7 +744,7 @@ fn fword(key: char, word: &str, value: &str) -> Vec<Span<'static>> {
 }
 
 /// Append a "+N more rows" hint to a title rest string when a list scrolls
-fn scroll_hint(list_len: usize, off: usize, area: Rect) -> String {
+pub(crate) fn scroll_hint(list_len: usize, off: usize, area: Rect) -> String {
     let visible = area.height.saturating_sub(3); // borders + table header
     let hidden = list_len.saturating_sub(off + visible as usize);
     if hidden > 0 {
@@ -747,20 +759,32 @@ fn scroll_hint(list_len: usize, off: usize, area: Rect) -> String {
 /// Position is the scroll fraction over `len - visible`; focus-independent.
 /// Returns the column rect (data rows only, header row excluded) or None
 /// when the list fits.
-fn scrollbar_col(inner: Rect, len: usize, visible: usize) -> Option<Rect> {
+pub(crate) fn scrollbar_col(inner: Rect, len: usize, visible: usize) -> Option<Rect> {
+    scrollbar_col_at(inner, len, visible, 1) // 数据行从表头下一行开始
+}
+
+/// 同 `scrollbar_col`,但数据区起点由调用方给:`header_rows` 是列表顶部的
+/// 非数据行数(有表头的表传 1,告警这类无表头盒传 0——否则整条滚动条
+/// 相对它代表的内容错一行)
+pub(crate) fn scrollbar_col_at(
+    inner: Rect,
+    len: usize,
+    visible: usize,
+    header_rows: u16,
+) -> Option<Rect> {
     if inner.width < 4 || inner.height < 4 || len <= visible.max(1) {
         return None;
     }
     Some(Rect {
         x: inner.right().saturating_sub(1),
-        y: inner.y + 1, // below the table header row
+        y: inner.y + header_rows,
         width: 1,
-        height: inner.height - 1,
+        height: inner.height.saturating_sub(header_rows),
     })
 }
 
 /// thumb row inside the scrollbar column for a clamped offset
-fn scrollbar_thumb_row(col: Rect, len: usize, off: usize, visible: usize) -> u16 {
+pub(crate) fn scrollbar_thumb_row(col: Rect, len: usize, off: usize, visible: usize) -> u16 {
     let track = col.height.saturating_sub(2); // rows between the arrows
     if track == 0 {
         return col.y + 1;
@@ -770,7 +794,7 @@ fn scrollbar_thumb_row(col: Rect, len: usize, off: usize, visible: usize) -> u16
     col.y + 1 + (frac * (track - 1) as f64).round() as u16
 }
 
-fn draw_scrollbar(f: &mut Frame, col: Rect, len: usize, off: usize, visible: usize) {
+pub(crate) fn draw_scrollbar(f: &mut Frame, col: Rect, len: usize, off: usize, visible: usize) {
     let thumb = scrollbar_thumb_row(col, len, off, visible);
     let st = text().add_modifier(Modifier::BOLD);
     let lines: Vec<Line> = (0..col.height)
@@ -890,7 +914,7 @@ fn scrollbar_drag_at(app: &mut App, inner: Rect, len: usize, visible: usize, row
 }
 
 /// Unicode superscript digits — the btop-style corner badge look
-fn superscript(n: usize) -> String {
+pub(crate) fn superscript(n: usize) -> String {
     const SUP: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
     n.to_string()
         .chars()
@@ -1559,6 +1583,17 @@ fn draw_net(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     );
 }
 
+/// zoom 态 = zoom 里的盒是三张可全屏的表之一且仍可见(被数字键隐藏
+/// 后 zoom 无对象):页脚与 draw 必须用同一判定
+fn zoom_active(app: &App) -> bool {
+    app.zoom.is_some_and(|b| {
+        matches!(
+            b,
+            crate::app::BOX_LAN | crate::app::BOX_CONNS | crate::app::BOX_PROCS
+        ) && app.visible[b]
+    })
+}
+
 fn draw_lan(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     let list = app.lan.sorted_neighbors();
     let subnets = app
@@ -1632,6 +1667,9 @@ fn draw_lan(f: &mut Frame, area: Rect, app: &App, focused: bool) {
         _ => (inner, None),
     };
     let visible = table_area.height.saturating_sub(1) as usize;
+    // mac 隐私提示占了一行:off 必须按切完的表区重钳,否则最后一台
+    // 邻居永远滚不出来
+    let off = clamped_offset(app, BOX_LAN, visible);
     let rows: Vec<Row> = list
         .iter()
         .enumerate()
@@ -2263,7 +2301,7 @@ fn draw_conns(f: &mut Frame, area: Rect, app: &App, focused: bool) {
 /// visible row); unclipped, the overlay's second line would land outside the
 /// buffer and panic inside ratatui (observed as "index … (126, 67)" on a
 /// 249x67 terminal).
-fn overlay_rect(inner: Rect, y: u16) -> Option<Rect> {
+pub(crate) fn overlay_rect(inner: Rect, y: u16) -> Option<Rect> {
     if y < inner.y || y >= inner.bottom() {
         return None; // row not on screen
     }
@@ -2276,13 +2314,13 @@ fn overlay_rect(inner: Rect, y: u16) -> Option<Rect> {
 }
 
 /// selection wash for the current palette (see `selection_bg_over`)
-fn selection_bg() -> Color {
+pub(crate) fn selection_bg() -> Color {
     let pal = palette();
     selection_bg_over(download().at(0.12), pal.bg, pal.text)
 }
 
 /// two-line detail drawn over the selected row
-fn draw_selected(f: &mut Frame, rect: Rect, lines: Vec<Line<'static>>) {
+pub(crate) fn draw_selected(f: &mut Frame, rect: Rect, lines: Vec<Line<'static>>) {
     // 选中底 = selection_bg():主题 bg 上扫 download 渐变色相的强度,保证
     // 既与行底可分、又不吞掉 overlay 内 span 的语义色(accent/dim/红绿);
     // 色相本身分不出时向 text 提亮同色相再扫。Paragraph 只铺 bg 不铺 fg,
@@ -2590,21 +2628,34 @@ fn draw_procs(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     }
 }
 
+/// 进程身份 cmdline:账本优先(linux 起始 /proc、mac proc_pidpath,两侧
+/// 同源,与死进程分支一致);账本没有时 linux 再试 /proc 现值。直接读
+/// /proc 的旧写法在 mac 上(无 /proc)恒 "-",是跨平台盲区
+fn detail_cmd(p: &crate::collect::proc::ProcRow) -> String {
+    if let Some(v) = &p.cmdline {
+        let s = v.join(" ");
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(b) = std::fs::read(format!("/proc/{}/cmdline", p.pid)) {
+        let s: String = b
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "-".to_string()
+}
+
 /// two overlay lines for a selected process
 fn proc_detail(p: &crate::collect::proc::ProcRow, lang: crate::config::Lang) -> Vec<Line<'static>> {
-    let cmd = std::fs::read(format!("/proc/{}/cmdline", p.pid))
-        .ok()
-        .map(|b| {
-            let s: String = b
-                .split(|&c| c == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ");
-            s
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "-".to_string());
+    let cmd = detail_cmd(p);
     let k = Style::new().fg(palette().dim);
     let dl = download().at(0.5);
     let up = upload().at(0.5);
@@ -2707,7 +2758,7 @@ fn emit_tree_rows<'a>(
 }
 
 /// footer 按键统一样式:[键] hi_fg + 标签 dim,主页与搜索栏共用
-fn footer_key(k: &str, label: &str) -> Vec<Span<'static>> {
+pub(crate) fn footer_key(k: &str, label: &str) -> Vec<Span<'static>> {
     vec![
         Span::styled(format!("[{k}]"), Style::new().fg(hi())),
         Span::styled(format!(" {label}  "), dim()),
@@ -2716,7 +2767,7 @@ fn footer_key(k: &str, label: &str) -> Vec<Span<'static>> {
 
 /// 终端显示宽度(CJK 与全角字符双宽):弹窗布局宽度一律按它算——按字符数
 /// 计算会把中文面板撑出边界,内容被整列裁掉
-fn disp_w(s: &str) -> usize {
+pub(crate) fn disp_w(s: &str) -> usize {
     use unicode_width::UnicodeWidthStr;
     UnicodeWidthStr::width(s)
 }
@@ -2913,7 +2964,15 @@ fn draw_settings_popup(f: &mut Frame, area: Rect, app: &App, sel: usize) {
         (
             "group_recording",
             vec![
-                ("recording", toggle(app.log.enabled)),
+                (
+                    "recording",
+                    match app.log.last_error.as_deref() {
+                        // 录制失败(启动不了/盘满自动停):行内给原因,
+                        // 不许"按了键没反应"或"灯还亮着其实早停了"
+                        Some(e) if !app.log.enabled => format!("error: {e}"),
+                        _ => toggle(app.log.enabled),
+                    },
+                ),
                 ("global_log", toggle(app.allow_global_log)),
                 ("log_interval", fmt_interval(app.log.interval)),
                 ("log_retention", retention),
@@ -3066,6 +3125,10 @@ fn proc_status_fields(p: &crate::collect::proc::ProcRow, lang: crate::config::La
         }
         return out;
     }
+    // uid/kstate/threads/VmRSS 来自 /proc/{pid}/status:linux 专属数据面
+    // (mac 没有 procfs,macproc 也未提供等价)——与下面 exe/cwd 同款成
+    // 对门控,mac 缺这几组是声明过的平台差,不是静默读失败
+    #[cfg(target_os = "linux")]
     if let Ok(st) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
         let pick = |key: &str, label: &'static str| -> Option<Field> {
             st.lines()
@@ -3104,16 +3167,11 @@ fn proc_status_fields(p: &crate::collect::proc::ProcRow, lang: crate::config::La
     #[cfg(target_os = "macos")]
     let cwd = crate::collect::macproc::proc_cwd(pid).unwrap_or_else(|| "-".into());
     out.push(("cwd", cwd));
-    if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-        let s: String = cmd
-            .split(|&c| c == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| String::from_utf8_lossy(s).into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !s.is_empty() {
-            out.push(("cmd", s));
-        }
+    // 活进程 cmd:数据源同 detail_cmd(账本优先,mac 由 proc_pidpath 填
+    // 充;旧写法直读 /proc 在 mac 恒失败,字段反而只有死进程有)
+    let cmd = detail_cmd(p);
+    if cmd != "-" {
+        out.push(("cmd", cmd));
     }
     out
 }
@@ -3785,7 +3843,7 @@ fn draw_help_popup(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
+pub(crate) fn centered(area: Rect, w: u16, h: u16) -> Rect {
     Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,

@@ -254,21 +254,34 @@ static __attribute__((always_inline)) void take_ret(struct pt_regs *ctx,
 
 /* --- UDP (v4 symbols; v6 has its own) --- */
 
+/* 发送与 TCP 同款:入口暂存 sk,kretprobe 记账。按入口 len 记账会把
+ * 失败的发送(EAGAIN/ENOBUFS/ENETUNREACH)和 corked 短包也计成已发,
+ * 与 TCP 的"数 retval 不数请求量"理由自相矛盾(评审轮 9) */
 SEC("kprobe/udp_sendmsg")
-int udp_send(struct pt_regs *ctx)
+int udp_send_entry(struct pt_regs *ctx)
 {
-	u64 len = PT_ARG3(ctx);
-	if (sane_bytes(len))
-		account(PT_ARG1(ctx), len, 0, 1);
+	stash_sk(ctx);
+	return 0;
+}
+
+SEC("kretprobe/udp_sendmsg")
+int udp_send_ret(struct pt_regs *ctx)
+{
+	take_ret(ctx, 0, 1);
 	return 0;
 }
 
 SEC("kprobe/udpv6_sendmsg")
 int udp6_send(struct pt_regs *ctx)
 {
-	u64 len = PT_ARG3(ctx);
-	if (sane_bytes(len))
-		account(PT_ARG1(ctx), len, 0, 1);
+	stash_sk(ctx);
+	return 0;
+}
+
+SEC("kretprobe/udpv6_sendmsg")
+int udp6_send_ret(struct pt_regs *ctx)
+{
+	take_ret(ctx, 0, 1);
 	return 0;
 }
 
@@ -310,8 +323,15 @@ SEC("kprobe/inet_sock_destruct")
 int sock_destruct(struct pt_regs *ctx)
 {
 	u64 sk = PT_ARG1(ctx);
-	if (sk)
-		map_delete_elem(&sk_ino, &sk);
+	if (!sk)
+		return 0;
+	/* udp_sk 的行也要跟着走:只清 sk_ino 的话,死 socket 的行会留在
+	 * udp_sk 里堆积,消费端 8192 条阀门一清就把活连接的终身字节总数
+	 * 一起重置(评审轮 9) */
+	u64 *cached = map_lookup_elem(&sk_ino, &sk);
+	if (cached)
+		map_delete_elem(&udp_sk, cached);
+	map_delete_elem(&sk_ino, &sk);
 	return 0;
 }
 

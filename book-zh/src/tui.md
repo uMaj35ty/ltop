@@ -85,7 +85,9 @@ net-rate → disk-sum → disk-rate → name）。退出进程的账本默认 30
 `L`（或启动时 `--log`）把每进程账本记到
 `~/.local/state/ltop/ltop-log-<ts>.jsonl`，间隔 `log_interval_ms`（默认
 60 秒），格式与 watch 同为 schema-v1 快照；保留期 `log_retention_days`
-（默认 7 天），启动时清旧。回放与导出: `--replay [--csv OUT]`。详见
+（默认 7 天），启动时清旧。会话写满 **256 MiB** 自动停——设置行的
+recording 行给出原因(容量到顶或写失败),不存在"灯亮着实际早停了"的
+静默死录制;每段新会话的预算从零起算。回放与导出: `--replay [--csv OUT]`。详见
 [数据面](data.md)。
 
 ## 完整键位表

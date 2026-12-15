@@ -4,8 +4,9 @@
 
 源码构建要 Rust stable; 平台为 **x86_64 / aarch64** 的 Linux 或 macOS。
 预编译 Linux 二进制基线 **glibc 2.35**（Ubuntu 22.04 LTS）。eBPF 计费仅
-Linux，*构建期*需要带 `bpf` target 的 clang; *运行期*没有任何特殊要求——
-不要 BTF、不要 nightly、不要内核头。
+Linux，*构建期*需要带 `bpf` target 的 clang; *运行期*要内核 BTF（CO-RE
+重定位在载入期对 `/sys/kernel/btf/vmlinux` 解析），不要 nightly、不要
+内核头。
 
 ## 已测环境
 
@@ -17,7 +18,7 @@ Omarchy（Arch），它同时充当参考桌面。
 |---|---|---|---|
 | Arch Linux (rolling) | 7.2.7 | ✓ 完整 | 同时是开发机（Omarchy 桌面） |
 | Ubuntu 24.04 LTS | 6.8 | ✓ 完整 | glibc 2.39 |
-| Ubuntu 22.04 LTS | 5.15 | ✓ 完整 | **无 BTF 可跑**; glibc 2.35 基线 |
+| Ubuntu 22.04 LTS | 5.15 | ✓ 完整 | 原版内核自带 BTF; glibc 2.35 基线 |
 | Ubuntu 24.04 LTS (aarch64) | 6.8 | ✓ 完整 | QEMU aarch64; 树莓派级硬件预期一致 |
 | Debian 13 | 6.12 | ✓ 完整 | glibc 2.41 |
 | Fedora 44 (Workstation live) | 6.19 | ✓ 完整 | SELinux enforcing: **零拒绝** |
@@ -35,17 +36,22 @@ syscall 路径挂 kprobe，只往 `/run/ltop/` 写一份全局可读快照。
 
 macOS 没有 eBPF; 同样六个盒子读 Apple 原生源:
 
-- **PROCS 和 CONNS** 轮询 `nettop`（每进程行与每 socket 流，TCP+UDP 一次
-  spawn 全拿）; CONNS 归属经 `libproc` 扫调用者自己的 socket——其他用户的
-  连接显示 `n/a`。
+- **PROCS 和 CONNS** 轮询 `nettop`（每进程行与每 socket 流一次 spawn
+  全拿; 每进程 UDP 分项另需一次 `-m udp`）; CONNS 归属经 `libproc` 扫
+  调用者自己的 socket——其他用户的连接显示 `n/a`。
 - **DISK** 读 IOKit `IOMedia` 统计加每进程 rusage。
 - **LAN** 解析 `arp -an` 和默认路由——并对平台的邻居表脱敏做了绕行（见下）。
-- macOS 构建不含 `ltop-bpf`。
+- macOS 源码构建会产出 `ltop-bpf` stub（打印提示并退出 1）; 发布产物
+  不带它。
 
 与 Linux 路径的已知差异:
 
 - socket 计数是**活 socket 上的累计值**，靠抽样: 一个采样周期内完成的
   传输不计入。（eBPF 路径在系统调用处计数，不漏。）
+- 进程详情面板在 macOS 上是**字段子集**: `uid`/`state`/`threads`/`VmRSS`
+  来自 procfs,仅 Linux 有;身份字段(cmdline/exe/cwd)读 Apple 原生源。
+  launchd 拉起的进程(如 `brew services` 守护)拒绝 `proc_pidpath`,它们的
+  `exe`/`cmd` 显示 `-`——`cwd` 仍能解析出来。
 - **系统对非 Apple 签名二进制隐藏部分本地网络**——与"本地网络"隐私开关
   无关: 邻居表枚举为空，单条路由查询返回的 MAC 被脱敏成接口合成地址，
   `getifaddrs` 字节计数冻结（全部与 Apple 签名工具同秒交叉验证过）。
@@ -53,7 +59,8 @@ macOS 没有 eBPF; 同样六个盒子读 Apple 原生源:
   `getifaddrs` 把所有网卡 MAC 报成 `02:00:00:00:00:00`（读取权改由未公开
   的 `com.apple.developer.networking.topology-observation` entitlement 按
   「责任进程归因 × 平台签名」双维度门控）。ltop 的绕法: NET 盒改用
-  `netstat -ib` 计数，LAN 盒经路由 socket 逐条探测内核缓存重建邻居列表，
+  逐接口 `netstat -I <iface> -b` 计数（`-ib` 全枚举在 `awdl0` 上能卡数
+  秒），LAN 盒经路由 socket 逐条探测内核缓存重建邻居列表，
   `ltop lan-setup` 另装一个每用户 launchd 代理，经 Apple 平台签名工具
   轮转 `arp`/`ifconfig` 快照——LAN/NET 盒显示真实 MAC，免 root、免
   entitlement。未启用时 MAC 显示 `—`。

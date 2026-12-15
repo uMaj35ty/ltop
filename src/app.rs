@@ -306,7 +306,7 @@ impl App {
         app.proc.exit_retention = if cfg.proc_exit_retention_min == 0 {
             Duration::MAX
         } else {
-            Duration::from_secs(cfg.proc_exit_retention_min * 60)
+            Duration::from_secs(cfg.proc_exit_retention_min.saturating_mul(60))
         };
         app.lan.sweep_interval = Duration::from_secs(cfg.sweep_interval_s);
         app.lan.sweep_enabled = cfg.sweep;
@@ -330,6 +330,7 @@ impl App {
     pub fn save_config(&self) {
         Config {
             extra: self.config_extra.clone(),
+            bad_lines: Vec::new(),
             lang: self.lang,
             layout: self.layout,
             tick_ms: self.tick.as_millis() as u64,
@@ -441,6 +442,12 @@ impl App {
 
 pub fn local_time_str() -> String {
     let t = unsafe { libc::time(std::ptr::null_mut()) };
+    local_time_str_at(t as u64)
+}
+
+/// unix 秒 → 本地 HH:MM:SS(告警详情的触发/上次通知时刻)
+pub fn local_time_str_at(ts: u64) -> String {
+    let t = ts as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)

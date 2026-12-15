@@ -3,10 +3,13 @@
 pub mod app;
 pub mod collect;
 pub mod config;
+pub mod fleet;
+pub mod httpwire;
 pub mod lansetup;
 pub mod log;
 pub mod replay;
 pub mod report;
+pub mod serve;
 pub mod snapshot;
 pub mod theme;
 pub mod theme_data;
@@ -73,11 +76,13 @@ fn early_exit(args: &[String]) -> Option<Result<()>> {
         .skip(1)
         .find(|a| a.starts_with("--") && !known.contains(&a.as_str()))
     {
-        usage_warn(
+        // 全文进 Err 由 main 打一次(usage_warn+Err 的老组合是两行;
+        // exit(1) 在测试进程里会直接杀掉 harness——实测教训)
+        return Some(Err(anyhow::anyhow!(crate::pick_s(
+            crate::cli_lang_zh(),
             &format!("ltop: unknown option {bad} (try --help)"),
             &format!("ltop: 未知选项 {bad}(试 --help)"),
-        );
-        return Some(Err(anyhow::anyhow!("unknown option")));
+        ))));
     }
     None
 }
@@ -103,6 +108,11 @@ USAGE:
     report <FILE> [OPTIONS] window summary of a watch/monlog JSONL (--json for AI)
     lan-setup [--remove]    macOS: install/remove the snapshot agent (real MACs
                             behind the macOS 27 privacy gate; see docs)
+    fleet [OPTIONS]         SSH multi-node aggregation + threshold alerts;
+                            set a node up first: `ltop fleet setup <TARGET>`
+    serve [OPTIONS]         read-only snapshot endpoint on this machine
+                            (fleet's second source; token-gated, default
+                            127.0.0.1:7777)
     --json                  AI-friendly structured snapshot (JSON, schema v1)
     --schema                field reference for --json (machine-readable)
     --dump                  one-shot diagnostic dump to stdout, then exit
@@ -216,18 +226,28 @@ pub fn cli_main() -> Result<()> {
         Some("watch") => return watch::run(&args[2..]),
         Some("lan-setup") => return lansetup::run(&args[2..]),
         Some("report") => return report::run(&args[2..]),
+        Some("fleet") => return fleet::run(&args[2..]),
+        Some("serve") => return serve::run(&args[2..]),
         // 子命令打错字不能掉进 TUI(此前 repor 会静默开界面);
         // 旗标(含 --json 等)照旧走原路径
         Some(cmd) if !cmd.starts_with('-') => {
             usage_warn(
                 &format!(
-                    "ltop: unknown command {cmd:?} (subcommands: watch, report, lan-setup; try --help)"
+                    "ltop: unknown command {cmd:?} (subcommands: watch, report, lan-setup, fleet, serve; try --help)"
                 ),
                 &format!(
-                    "ltop: 未知命令 {cmd:?}(可用:watch、report、lan-setup;试 --help)"
+                    "ltop: 未知命令 {cmd:?}(可用:watch、report、lan-setup、fleet、serve;试 --help)"
                 ),
             );
-            return Err(anyhow::anyhow!("unknown command"));
+            return Err(anyhow::anyhow!(crate::pick_s(
+                crate::cli_lang_zh(),
+                &format!(
+                    "ltop: unknown command {cmd:?} (subcommands: watch, report, lan-setup, fleet, serve; try --help)"
+                ),
+                &format!(
+                    "ltop: 未知命令 {cmd:?}(可用:watch、report、lan-setup、fleet、serve;试 --help)"
+                ),
+            )));
         }
         _ => {}
     }
@@ -260,13 +280,29 @@ pub fn cli_main() -> Result<()> {
     let auto_log = args.iter().any(|a| a == "--log");
     // 实时跟随:CLI 旗标或配置开启;默认关(非 omarchy 系统无意义,省每 tick 一次 stat)
     let follow_theme = args.iter().any(|a| a == "--follow-theme") || boot_cfg.theme_live_follow;
+    // CLI 旗标与 config 同一口径:钳 1s..1h,坏值警告后回落 config
     let log_interval: Option<Duration> = args
         .iter()
         .position(|a| a == "--log-interval")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_millis);
+        .and_then(|i| {
+            let parsed = args
+                .get(i + 1)
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|ms| ms.clamp(1_000, 3_600_000));
+            if parsed.is_none() {
+                eprintln!(
+                    "ltop: --log-interval needs a number of milliseconds (1000..3600000) — using the config value"
+                );
+            }
+            parsed.map(Duration::from_millis)
+        });
 
+    // 终端先行:stdin 不是 tty 时把控制终端接到 fd 0(mac 上 crossterm 的
+    // 事件源在这条路直接起不来);旗标在动终端之前就装好:setup() 与装旗
+    // 之间的窗口里来一个外部 kill,默认动作会把终端留在 raw + 备用屏上
+    attach_tty_stdin()?;
+    install_term_flag();
+    install_interrupt_flag();
     let mut terminal = setup()?;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -289,18 +325,188 @@ pub fn cli_main() -> Result<()> {
     res.map(|_| ())
 }
 
+static TERM_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "C" fn on_term(_sig: i32) {
+    TERM_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+/// SIGTERM/SIGHUP → 置旗:TUI 事件循环每拍检查,走正常退出路径
+/// (raw/alt screen 经既有守卫还原),外部 kill 不再把终端留在 raw 态
+pub(crate) fn install_term_flag() {
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGHUP,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+    }
+}
+
+/// TUI 路径额外接管 SIGINT/SIGQUIT(同一面旗):终端已经在 raw + 备用屏
+/// 时被外部 `kill -INT/-QUIT`,默认动作是当场死掉、终端留在 raw 态(用户
+/// 得手动 reset)。键盘的 Ctrl-C 在 raw 模式下是按键事件,不经这里。
+/// 只给会查旗标的 TUI 循环装:无头 CLI、`--once`、`fleet setup` 保持默认
+/// 的「Ctrl-C 立刻死」(那几条路径的循环不查旗,装了反而会把 Ctrl-C 吞掉)
+pub(crate) fn install_interrupt_flag() {
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGQUIT,
+            on_term as extern "C" fn(i32) as libc::sighandler_t,
+        );
+    }
+}
+pub(crate) fn term_requested() -> bool {
+    TERM_FLAG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// TUI 路径的 stdin 治理:stdin 不是终端时(管道、脚本、`ltop < /dev/null`、
+/// setsid 包装),把控制终端 `/dev/tty` 接到 fd 0。两个理由:
+/// - macOS 上 crossterm 0.29 的事件源在「stdin 非 tty」这条路初始化直接
+///   失败——`/dev/tty` 打得开,事件源照样报一句难懂的 Failed to initialize
+///   input reader 然后退出(实测);让 crossterm 看到「stdin 就是终端」,
+///   两平台走同一条已验证的路;
+/// - 事件源、raw mode、看门狗从此都盯同一个 fd 0,不存在「读的」与「盯的」
+///   不是同一个终端的组合。
+///
+/// dup2 会顺手关掉旧的 fd 0 并清掉新 fd 的 CLOEXEC:ssh 子进程继续继承
+/// 终端(fleet setup 的密码输入不受重定向影响)。没有控制终端才是真正的
+/// 错误:给人话,而不是 crossterm 的黑话
+pub(crate) fn attach_tty_stdin() -> Result<()> {
+    if unsafe { libc::isatty(0) } == 1 {
+        return Ok(());
+    }
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|e| {
+            let e = e.to_string();
+            if crate::cli_lang_zh() {
+                anyhow::anyhow!(
+                    "没有控制终端——全屏界面需要一个终端来画(无头场景请用 --json、--dump、--schema;系统错误:{e})"
+                )
+            } else {
+                anyhow::anyhow!(
+                    "no controlling terminal — the full-screen view needs a terminal to draw into (headless forms: --json, --dump, --schema; os error: {e})"
+                )
+            }
+        })?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: tty 是刚打开的 /dev/tty;dup2 到 0 会关掉旧 fd 0 并清 CLOEXEC
+    if unsafe { libc::dup2(tty.as_raw_fd(), 0) } < 0 {
+        return Err(anyhow::anyhow!(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// 终端是否已经挂断(master 关闭):对 stderr 零超时 poll,只认 HUP/ERR。
+/// events 必须把 POLLHUP|POLLERR 列进去——macOS 的 poll 对 events=0 的 fd
+/// 不上报挂断(Linux 上报,两平台实测);stderr 不是 tty(重定向到
+/// 文件/管道)时永远不会 HUP → 恒 false
+pub(crate) fn terminal_hung_up() -> bool {
+    let mut pfd = libc::pollfd {
+        fd: 2,
+        events: libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    // SAFETY: 单 fd 零超时 poll,只读 revents
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
+/// 终端死透后的收尾护栏:把 stdout/stderr 接到 /dev/null。终端已死,
+/// 后面任何库的报错打印(ratatui 的 `Terminal::drop` 会 `eprintln!`
+/// 「Failed to show the cursor」、crossterm 的 restore)对死终端写都会
+/// EIO——`eprintln!` 写失败直接 panic,干净退出就变成 panic 101。
+/// 写进 /dev/null 之后,这些打印全部无害化
+pub(crate) fn neuter_dead_terminal() {
+    let null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .expect("open /dev/null");
+    use std::os::fd::AsRawFd;
+    // SAFETY: dup2 到 1/2(清 CLOEXEC,进程马上就要退出,无所谓)
+    unsafe {
+        libc::dup2(null.as_raw_fd(), 1);
+        libc::dup2(null.as_raw_fd(), 2);
+    }
+}
+
+/// 死终端看门狗:PTY master 关闭后 slave 读永远 Ok(0)/EBADF,crossterm
+/// 0.29 的 tty 读内循环对两者都不 break(mio.rs try_read 的 TTY 臂对
+/// 非WouldBlock/非Interrupted 错误直接落回下一轮)——event 调用永不
+/// 返回,主循环顶部的旗标检查永远轮不到:SIGTERM/SIGHUP 置了旗也没人
+/// 消费,CPU 空转(soak 的 tmux kill-session 实测复现:僵而不死 23s+,
+/// ~10-70% CPU)。裸信号/关 fd 都捅不破卡死的 read,唯一干净出路 =
+/// 看门狗线程自己盯 HUP,探到直接收队:终端已经没了,没有可还原的
+/// 东西。
+///
+/// 盯的就是 crossterm 事件源在读的那个终端:两个 TUI 入口都先经
+/// `attach_tty_stdin` 把控制终端接到 fd 0,这里只需要盯 fd 0
+/// (第一版只认 isatty(0)、也没有 attach:stdin 非 tty 的形态上僵尸
+/// 原样复现——实测终端消失后 R 态烧满一核,SIGTERM/SIGHUP 都杀不掉)
+pub(crate) fn spawn_tty_watchdog() {
+    let _ = std::thread::Builder::new()
+        .name("ltop-ttywatch".into())
+        .spawn(|| {
+            let fd = 0;
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLHUP | libc::POLLERR,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+                if rc > 0 {
+                    // 只认 HUP/ERR:poll 还会无条件报出别的(POLLNVAL = fd
+                    // 失效之类),那不是「终端死了」,不许拿它当死刑判决
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                        // 终端已死:_exit 不碰 Rust 锁、不留半截恢复
+                        unsafe { libc::_exit(0) };
+                    }
+                    // 别的事件:没法再从这里判断终端死活,收摊(不乱杀)
+                    return;
+                }
+                if rc < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        return;
+                    }
+                }
+            }
+        });
+}
+
 fn setup() -> Result<Tui> {
     enable_raw_mode()?;
     // DISAMBIGUATE_ESCAPE_CODES:esc 编码为完整 CSI 序列,消除裸 0x1B 与
     // 鼠标 SGR 序列的歧义——ssh 分包下 esc 曾被逐字节降级,鼠标事件被
     // 拆成数字字符误触盒子 hide(取证实测)。不支持的终端忽略此请求。
-    execute!(
+    // 部分失败要回退:哪一步成了就撤哪步,不许带着 raw/alt screen 退出
+    let r = execute!(
         stdout(),
         EnterAlternateScreen,
         EnableMouseCapture,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )?;
-    Ok(Terminal::new(CrosstermBackend::new(stdout()))?)
+    );
+    if let Err(e) = r {
+        // 全量回滚:alt screen/mouse capture 哪步成了都要撤掉
+        let _ = restore();
+        return Err(e.into());
+    }
+    match Terminal::new(CrosstermBackend::new(stdout())) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let _ = restore();
+            Err(e.into())
+        }
+    }
 }
 
 fn restore() -> Result<()> {
@@ -320,6 +526,9 @@ fn run(
     auto_log: bool,
     follow_theme: bool,
 ) -> Result<Option<PathBuf>> {
+    // 看门狗先于一切耗时:建 App、预热采样(350ms)期间终端死了,主线程
+    // 一样会一头扎进 crossterm 的读循环
+    spawn_tty_watchdog();
     let mut app = App::new(log_interval);
     // CLI --follow-theme 在配置之上再开一档(配置默认关)
     app.theme_live_follow = app.theme_live_follow || follow_theme;
@@ -332,30 +541,50 @@ fn run(
     app.update();
     let mut last_tick = Instant::now();
 
-    while !app.quit {
-        terminal.draw(|f| ui::draw(f, &app))?;
+    // 循环收在一个闭包里:终端挂断(EIO 等)要在这一层按正常退出处理,
+    // 而不是把错误抛给调用方(那会让终端死亡变成 Error + 非零退出码)
+    let loop_res: Result<()> = (|| {
+        while !app.quit {
+            // SIGTERM/SIGHUP:走正常退出路径,终端由既有守卫还原
+            if term_requested() {
+                break;
+            }
+            terminal.draw(|f| ui::draw(f, &app))?;
 
-        let timeout = app.tick.saturating_sub(last_tick.elapsed());
-        if event::poll(timeout)? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(&mut app, key.code, key.modifiers);
+            let timeout = app.tick.saturating_sub(last_tick.elapsed());
+            if event::poll(timeout)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        handle_key(&mut app, key.code, key.modifiers);
+                    }
+                    Event::Mouse(m) => handle_mouse(&mut app, &m),
+                    _ => {}
                 }
-                Event::Mouse(m) => handle_mouse(&mut app, &m),
-                _ => {}
             }
-        }
 
-        if last_tick.elapsed() >= app.tick {
-            // omarchy 跟随模式(--follow-theme / theme_live_follow):主题文件
-            // 被重写(omarchy-theme-set)即热重载,下一帧 draw 拿到新调色板
-            if app.theme_live_follow {
-                theme::poll_omarchy_follow();
+            if last_tick.elapsed() >= app.tick {
+                // omarchy 跟随模式(--follow-theme / theme_live_follow):主题文件
+                // 被重写(omarchy-theme-set)即热重载,下一帧 draw 拿到新调色板
+                if app.theme_live_follow {
+                    theme::poll_omarchy_follow();
+                }
+                app.update();
+                last_tick = Instant::now();
             }
-            app.update();
-            last_tick = Instant::now();
         }
+        Ok(())
+    })();
+    // 终端挂断(事件循环里的 draw/poll 报了 EIO):没有可还原的对象,
+    // 也没有可报告的对象——按正常退出收场,与看门狗的 _exit(0) 同义。
+    // 先把 1/2 接到 /dev/null:后面的 restore、Terminal::drop(它会
+    // eprintln!「Failed to show the cursor」)对死终端写一律 EIO,
+    // eprintln! 写失败就是 panic,干净退出就变成 panic 101
+    if terminal_hung_up() {
+        neuter_dead_terminal();
+        let log_path = app.log.finalize();
+        return Ok(log_path);
     }
+    loop_res?;
     // 录制收尾:flush+关闭,路径由 cli_main 在备用屏关闭后打印
     // (restore 前打印会被 LeaveAlternateScreen 连屏丢弃)
     let log_path = app.log.finalize();
@@ -363,7 +592,7 @@ fn run(
 }
 
 /// OSC 52:把文本写入终端本地剪贴板(base64;零依赖,ssh 场景直达本地)
-fn osc52_copy(text: &str) {
+pub(crate) fn osc52_copy(text: &str) {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut b64 = String::new();
     for chunk in text.as_bytes().chunks(3) {
@@ -586,6 +815,11 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
                 let shown = app.visible.iter().filter(|&&v| v).count();
                 if !(app.visible[idx] && shown <= 1) {
                     app.visible[idx] = !app.visible[idx];
+                    // 隐藏的正是 zoom 中的盒:zoom 已无对象,退出 zoom,
+                    // 不许留下"zoom 页脚 + 正常布局"的混搭画面
+                    if !app.visible[idx] && app.zoom == Some(idx) {
+                        app.zoom = None;
+                    }
                 }
             }
             KeyCode::Tab => app.layout = app.layout.next(),
@@ -1085,6 +1319,35 @@ fn prev_scale_ratio(cur: u32) -> u32 {
         .unwrap_or(*SCALE_STEPS.last().unwrap())
 }
 
+/// 点击的屏幕行 → 列表绝对下标(纯函数,测试钉住)。
+/// 选中行在表里占两行(ratatui 把它下面的行整体下移一行):点击落
+/// 在选中行之下时要吃掉这多余的一行,底边框(row == visible)与越界
+/// 一律 None——不许选中屏外的行
+fn click_row_to_index(
+    row: i32,
+    off: usize,
+    sel: Option<usize>,
+    visible: usize,
+    len: usize,
+    two_line: bool,
+) -> Option<usize> {
+    if row < 0 || row as usize >= visible {
+        return None;
+    }
+    let mut abs = off + row as usize;
+    // 选中行占两行的只有 PROCS/CONNS(两行浮层);LAN 单行行不吃位移。
+    // sel 用的是绘制时的可见性(未聚焦 = 不画浮层),映射同源
+    if two_line {
+        if let Some(si) = sel {
+            let sel_line = si.saturating_sub(off);
+            if si >= off && sel_line < visible && row as usize > sel_line {
+                abs = abs.saturating_sub(1);
+            }
+        }
+    }
+    (abs < len).then_some(abs)
+}
+
 fn handle_mouse(app: &mut App, m: &crossterm::event::MouseEvent) {
     use crossterm::event::MouseButton;
     // detail 弹窗打开时接管鼠标:单击字段行移动游标、双击复制字段值、
@@ -1201,24 +1464,37 @@ fn handle_mouse(app: &mut App, m: &crossterm::event::MouseEvent) {
             let mut on_row = false;
             if let Some((idx, rect)) = hit {
                 let row = m.row as i32 - (rect.y as i32 + 2); // border + header
-                if row >= 0 {
-                    // 与绘制同源:off 以可见行数封顶(旧版用未封顶的 scroll,
-                    // 滚到底后点击错位)
-                    let visible = (rect.height as usize).saturating_sub(3).max(1);
-                    let abs = ui::clamped_offset(app, idx, visible) + row as usize;
-                    if abs < ui::list_len(app, idx) {
-                        app.sel[idx] = Some(abs);
-                        // 单焦点:点亮一个盒即熄灭其余(与 p/c/l 键同语义)
-                        for (b, f) in app.focus.iter_mut().enumerate() {
-                            *f = b == idx;
-                        }
-                        app.last_focus = idx;
-                        on_row = true;
-                        // 点击聚合父行:选中同时切换展开/折叠
-                        if idx == app::BOX_CONNS && ui::selected_is_agg(app, idx) {
-                            if let Some(key) = ui::selected_agg_key(app, idx) {
-                                ui::toggle_group(app, &key);
-                            }
+                                                              // mac 隐私提示占一行:LAN 的可视行数少一行(draw 同源),
+                                                              // 不然底行边界对不上,提示行能映射到邻居
+                let extra = if idx == app::BOX_LAN && app.lan.arp_blocked {
+                    1
+                } else {
+                    0
+                };
+                let visible = (rect.height as usize).saturating_sub(3 + extra).max(1);
+                let off = ui::clamped_offset(app, idx, visible);
+                // 未聚焦的盒不画两行选中浮层(draw 同源):映射的 sel 置 None
+                let draw_sel = if app.focus[idx] { app.sel[idx] } else { None };
+                let two_line = matches!(idx, app::BOX_PROCS | app::BOX_CONNS);
+                if let Some(abs) = click_row_to_index(
+                    row,
+                    off,
+                    draw_sel,
+                    visible,
+                    ui::list_len(app, idx),
+                    two_line,
+                ) {
+                    app.sel[idx] = Some(abs);
+                    // 单焦点:点亮一个盒即熄灭其余(与 p/c/l 键同语义)
+                    for (b, f) in app.focus.iter_mut().enumerate() {
+                        *f = b == idx;
+                    }
+                    app.last_focus = idx;
+                    on_row = true;
+                    // 点击聚合父行:选中同时切换展开/折叠
+                    if idx == app::BOX_CONNS && ui::selected_is_agg(app, idx) {
+                        if let Some(key) = ui::selected_agg_key(app, idx) {
+                            ui::toggle_group(app, &key);
                         }
                     }
                 }
@@ -1317,7 +1593,17 @@ pub(crate) fn start_cmd(cmd: &[String]) -> std::io::Result<u32> {
                 Ok(())
             })
             .spawn()
-            .map(|child| child.id())
+            .map(|mut child| {
+                let pid = child.id();
+                // 收尸:Child 被 drop ≠ 被 wait——父进程活着时 init 不收
+                // 养,僵尸一直挂到 ltop 退出。线程随子进程退出自然终结
+                let _ = std::thread::Builder::new()
+                    .name("ltop-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                pid
+            })
     }
 }
 
@@ -1461,7 +1747,8 @@ pub fn dump(theme_src: &str) -> Result<()> {
     std::thread::sleep(Duration::from_millis(2600));
     app.update();
 
-    println!("== THEME ==\n{theme_src}");
+    // theme 路径来自命令行:进 stdout 前过 sanitize(实弹抓过 ESC 路径)
+    println!("== THEME ==\n{}", crate::sanitize_text(theme_src));
     println!("== NET ==");
     println!("selected: {:?}", app.net.selected);
     for (name, info) in &app.net.ifaces {
@@ -1582,7 +1869,7 @@ pub fn dump(theme_src: &str) -> Result<()> {
     {
         println!(
             "{:<20} udp SUM={}/{} r {}/{}",
-            format!("{}({})", p.name, p.pid),
+            format!("{}({})", crate::sanitize_text(&p.name), p.pid),
             fmt_human(p.udp_recv as f64),
             fmt_human(p.udp_sent as f64),
             fmt_human(p.udp_rr),
@@ -1671,6 +1958,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn click_row_to_index_accounts_for_the_two_line_selection() {
+        // 无选中:第 k 行屏幕位置就是第 k 项
+        assert_eq!(click_row_to_index(0, 0, None, 10, 20, true), Some(0));
+        assert_eq!(click_row_to_index(3, 0, None, 10, 20, true), Some(3));
+        // 选中项在屏幕内且点击在它下方:吃掉两行选中多出来的那一行
+        assert_eq!(click_row_to_index(7, 0, Some(5), 10, 20, true), Some(6));
+        // 点击选中行自己的两行:仍是它自己
+        assert_eq!(click_row_to_index(5, 0, Some(5), 10, 20, true), Some(5));
+        assert_eq!(click_row_to_index(6, 0, Some(5), 10, 20, true), Some(5));
+        // 点击在选中行上方:不受影响
+        assert_eq!(click_row_to_index(2, 0, Some(5), 10, 20, true), Some(2));
+        // 选中项滚出屏幕上方:不产生位移
+        assert_eq!(click_row_to_index(3, 5, Some(2), 10, 20, true), Some(8));
+        // 单行盒(LAN):不吃位移
+        assert_eq!(click_row_to_index(7, 0, Some(5), 10, 20, false), Some(7));
+        // 底边框(row == visible)与负行:None,不许选中屏外行
+        assert_eq!(click_row_to_index(10, 0, None, 10, 20, true), None);
+        assert_eq!(click_row_to_index(-1, 0, None, 10, 20, true), None);
+        // 越界(列表末尾之外)
+        assert_eq!(click_row_to_index(9, 0, None, 10, 5, true), None);
+    }
+
+    #[test]
     fn detail_popup_smoke_and_hit_test_outside_on_empty_data() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -1684,7 +1994,7 @@ mod tests {
         ));
     }
 
-    /// the build-time eBPF object must parse and carry all four probes plus
+    /// the build-time eBPF object must parse and carry all 13 probes plus
     /// the LRU map, so a broken clang output fails tests instead of at runtime
     /// (aya_obj 依赖仅 Linux;mac 构建跳过本测试)
     #[cfg(target_os = "linux")]
@@ -1697,10 +2007,12 @@ mod tests {
         };
         let obj = aya_obj::Object::parse(&bytes).expect("parse eBPF object");
         for name in [
-            "udp_send",
+            "udp_send_entry",
+            "udp_send_ret",
             "udp_recv_entry",
             "udp_recv",
             "udp6_send",
+            "udp6_send_ret",
             "udp6_recv_entry",
             "udp6_recv",
             "tcp_send_entry",
@@ -1912,27 +2224,33 @@ mod tests {
         }
     }
 
-    /// 找一个 comm == name 且非 exclude 的存活 pid
-    fn find_running(name: &str, exclude: u32) -> Option<u32> {
-        all_pids()
-            .into_iter()
-            .find(|&p| p != exclude && pid_runs(p, name))
-    }
-
     #[test]
     fn start_cmd_launches_detached() {
         let before = all_pids();
         let new_pid =
             start_cmd(&["sleep".to_string(), "30".to_string()]).expect("spawn detached sleep");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert!(
-            pid_runs(new_pid, "sleep"),
-            "detached child must be alive and running sleep"
-        );
+        // 轮询到条件成立为止,不 sleep 固定时长再断言:满载的并行测试里
+        // 150ms/300ms 偶发不够(Air 全量并行下实测过一次偶败)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_runs(new_pid, "sleep") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "detached child must come up and run sleep"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         kill_pid(new_pid);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // detached child is reaped by init; its pid must not have existed before
+        while pid_runs(new_pid, "sleep") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "killed child must be reaped, not left as a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // the pid is fresh (never seen in this process' snapshot before)
         assert!(!before.contains(&new_pid));
+        // and reaped: start_cmd's reap thread must have waited it, leaving no
+        // zombie entry behind (the old "drop the Child" code leaked one)
     }
 
     /// p/c focus: first press focuses, second press unfocuses — and unfocusing
@@ -2326,10 +2644,14 @@ mod tests {
         use crate::collect::proc::ProcRow;
         use crossterm::event::KeyCode;
 
+        // 唯一 marker(30.531):find_running 按 comm="sleep" 匹配,并行
+        // 测试里 start_cmd_launches_detached 也养着 sleep——按 cmdline
+        // 里的独特时长认领,不许认错进程
+        let marker = "30.531";
         let mut child = std::process::Command::new("sleep")
-            .arg("31")
+            .arg(marker)
             .spawn()
-            .expect("spawn sleep 31");
+            .expect("spawn sleep 30.531");
         let pid = child.id();
         let mut app = App::new(None);
         app.proc.procs.push(ProcRow {
@@ -2349,7 +2671,7 @@ mod tests {
             disk_wr: 0.0,
             uptime_s: None,
             alive: true,
-            cmdline: Some(vec!["sleep".into(), "31".into()]),
+            cmdline: Some(vec!["sleep".into(), "30.531".into()]),
         });
         app.menu = MenuState::Detail(app::BOX_PROCS, u64::from(pid));
         handle_key(&mut app, KeyCode::Char('s'), KeyModifiers::empty());
@@ -2377,7 +2699,33 @@ mod tests {
             child.try_wait().expect("poll").is_some(),
             "old instance terminated"
         );
-        let new_pid = find_running("sleep", pid).expect("relaunched sleep must be running");
+        // 按 cmdline 的 marker 扫(排除老 pid):别的测试/user 的 sleep
+        // 一律不认。ps -axo 是唯一跨平台的 cmdline 来源(mac 无 /proc)
+        let child_pid = pid;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let new_pid = loop {
+            if std::time::Instant::now() > deadline {
+                panic!("relaunched sleep must be running");
+            }
+            let found = std::process::Command::new("ps")
+                .args(["-axo", "pid=,command="])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout).lines().find_map(|l| {
+                        let l = l.trim();
+                        let (pid_s, cmd) = l.split_once(' ')?;
+                        let pid: u32 = pid_s.trim().parse().ok()?;
+                        // 精确参数匹配:"30.531" 不得认领 "130.531"/时间戳
+                        let args = cmd.split_whitespace().collect::<Vec<_>>();
+                        (pid != child_pid && args.get(1).copied() == Some(marker)).then_some(pid)
+                    })
+                });
+            if let Some(p) = found {
+                break p;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
         kill_pid(new_pid);
     }
 }

@@ -276,7 +276,10 @@ impl ReportAcc {
             self.host = Some(s.meta.hostname.clone());
             self.start = s.meta.ts;
         }
-        self.end = s.meta.ts;
+        // 时钟回拨(NTP 校准)后 ts 变小:end 单调,窗口头尾不倒挂
+        if s.meta.ts > self.end {
+            self.end = s.meta.ts;
+        }
         self.snapshots += 1;
         let ts = s.meta.ts;
         if let Some(pt) = self.prev_ts {
@@ -285,7 +288,9 @@ impl ReportAcc {
             }
         }
 
+        let mut seen_procs: HashSet<(String, u32)> = HashSet::new();
         for p in &s.procs {
+            seen_procs.insert((p.name.clone(), p.pid));
             let cur = [
                 p.net_recv,
                 p.net_sent,
@@ -354,6 +359,9 @@ impl ReportAcc {
             agg.last_alive = p.alive;
             self.proc_prev.insert((p.name.clone(), p.pid), cur);
         }
+        // 进程消失即清基线:重现行(同名同 pid 回收)的大跳变不许按相邻
+        // 快照间隔算速率,与连接的在场守卫同款口径
+        self.proc_prev.retain(|k, _| seen_procs.contains(k));
 
         let mut seen: HashSet<u64> = HashSet::new();
         for c in &s.conns {
@@ -400,6 +408,11 @@ impl ReportAcc {
         }
 
         for i in &s.net.interfaces {
+            // 与 fleet 聚合同口径:lo 不计——回环上同一批字节 rx+tx 双计,
+            // Σ/峰值/NIC 在回环繁忙的主机上会系统性多算一截
+            if i.name == "lo" {
+                continue;
+            }
             self.if_first
                 .entry(i.name.clone())
                 .or_insert((i.session_rx, i.session_tx));
@@ -410,6 +423,7 @@ impl ReportAcc {
             .net
             .interfaces
             .iter()
+            .filter(|i| i.name != "lo")
             .fold((0.0_f64, 0.0_f64), |a, i| (a.0 + i.rx_bps, a.1 + i.tx_bps));
         if self.peak.is_none_or(|(_, pr, pt)| rxs + txs > pr + pt) {
             self.peak = Some((ts, rxs, txs));
@@ -433,7 +447,12 @@ impl ReportAcc {
 
         let mut dts = self.dts;
         dts.sort_unstable();
-        let interval_s = dts.get(dts.len() / 2).copied().unwrap_or(0);
+        // 真中位数(偶数个取两中均值):上中位会系统性偏大最多一个间隔
+        let interval_s = match dts.len() {
+            0 => 0,
+            n if n % 2 == 1 => dts[n / 2],
+            n => (dts[n / 2 - 1] + dts[n / 2]) / 2,
+        };
 
         let mut procs: Vec<ProcAgg> = self.procs.into_values().collect();
         procs.sort_by_key(|p| std::cmp::Reverse(p.traffic()));
@@ -665,14 +684,19 @@ Legacy session-* logs (v1, procs only) go to --replay. Arbitrary queries: jq.",
 
 /// 一行 cells:首列左对齐,其余右对齐,单空格分隔
 fn row(cells: &[String], widths: &[usize]) -> String {
+    use unicode_width::UnicodeWidthStr;
+    // 按显示宽度补位(fmt 的 width 数的是 char,CJK 名字会短算错位——
+    // trunc 已按宽度截好,这里补齐剩余)
     cells
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            let pad = widths[i].saturating_sub(c.width());
+            let fill = " ".repeat(pad);
             if i == 0 {
-                format!("{c:<width$}", width = widths[i])
+                format!("{c}{fill}")
             } else {
-                format!("{c:>width$}", width = widths[i])
+                format!("{fill}{c}")
             }
         })
         .collect::<Vec<_>>()
@@ -680,11 +704,23 @@ fn row(cells: &[String], widths: &[usize]) -> String {
 }
 
 fn trunc(s: &str, w: usize) -> String {
-    if s.chars().count() <= w {
-        s.to_string()
-    } else {
-        s.chars().take(w - 1).collect::<String>() + "…"
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    // CJK 双宽:按显示宽度截/补,列才对齐(char 数会短算)
+    let width = s.width();
+    if width <= w {
+        return format!("{s}{}", " ".repeat(w - width));
     }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+        if used + cw > w.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out + "…"
 }
 
 fn print_human(r: &Report, top: usize, f: Fields) {
@@ -1173,6 +1209,43 @@ mod tests {
         assert_eq!(r.start, 100);
         assert_eq!(r.end, 120);
         assert_eq!(r.skipped, 3);
+    }
+
+    #[test]
+    fn nic_sums_exclude_loopback() {
+        // 与 fleet 聚合同口径:lo 不进 NIC Σ/峰值(回环上同一批字节
+        // rx+tx 双计)。lo 的 session_rx 差 40000、rx_bps 500 都足以
+        // 在混入时改变断言值
+        let iface = |name: &str, rx: u64, tx: u64, rx_bps: f64| -> String {
+            format!(
+                "{{\"name\":\"{name}\",\"operstate\":\"up\",\"speed_mbps\":null,\
+                     \"duplex\":null,\"mac\":\"\",\"addresses\":[],\"rx_bps\":{rx_bps},\
+                     \"tx_bps\":10.0,\"session_rx\":{rx},\"session_tx\":{tx},\
+                     \"alive_rx\":{rx},\"alive_tx\":{tx}}}"
+            )
+        };
+        let mk = |ts: u64, eth_rx: u64, lo_rx: u64, eth_bps: f64, eth_tx: u64| -> String {
+            format!(
+                "{{\"schema\":1,\"meta\":{{\"ts\":{ts}}},\"net\":{{\"selected\":\"eth0\",\
+                 \"interfaces\":[{},{}]}}}}\n",
+                iface("lo", lo_rx, 40000, 500.0),
+                iface("eth0", eth_rx, eth_tx, eth_bps),
+            )
+        };
+        let (snaps, skipped) = load_str(&format!(
+            "{{\"watch_start\":1,\"host\":\"h\"}}\n{}{}",
+            mk(10, 1000, 50_000, 100.0, 10),
+            mk(20, 3000, 90_000, 300.0, 30),
+        ));
+        // 头行在 report 的口径里也计 skipped(与 sample 夹具的 3 一致)
+        assert_eq!(skipped, 1);
+        let r = build(snaps, skipped, PathBuf::from("t"));
+        // eth0: 3000-1000 = 2000(lo 的 40000 不计)
+        assert_eq!(r.nic_rx, 2000);
+        assert_eq!(r.nic_tx, 20);
+        // 峰值取 eth0 的第二拍;lo 的 500 B/s 若混入会偷走峰值
+        assert_eq!(r.peak_ts, 20);
+        assert_eq!(r.peak_rx_bps, 300.0);
     }
 
     #[test]
