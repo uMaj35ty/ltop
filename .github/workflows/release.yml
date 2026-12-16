@@ -42,6 +42,11 @@ jobs:
             gcc-aarch64-linux-gnu
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
           export PATH="$HOME/.cargo/bin:$PATH"
+          # install the pinned toolchain explicitly (the rust-toolchain.toml
+          # shim would auto-install it anyway; explicit keeps the container
+          # deterministic and skips the auto-install warnings)
+          TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
           rustup target add aarch64-unknown-linux-gnu
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build

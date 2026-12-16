@@ -19,6 +19,15 @@ jobs:
       # eBPF 对象在 build.rs 里由系统 clang 编译(-target bpf)
       - name: Install clang
         run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Toolchain components
+        # rust-toolchain.toml makes the rustup shim auto-install the pinned
+        # toolchain with the MINIMAL profile (rustc/cargo/std only) — clippy
+        # and rustfmt are missing from it, so install them explicitly.
+        # The channel is read from the pin file: bumping stays a one-file
+        # change.
+        run: |
+          TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - name: Test
         run: cargo test --locked
       - name: Clippy
@@ -31,6 +40,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install clang
         run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Toolchain components
+        # rust-toolchain.toml makes the rustup shim auto-install the pinned
+        # toolchain with the MINIMAL profile (rustc/cargo/std only) — clippy
+        # and rustfmt are missing from it, so install them explicitly.
+        # The channel is read from the pin file: bumping stays a one-file
+        # change.
+        run: |
+          TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - name: Test
         run: cargo test --locked
       - name: Clippy
@@ -51,6 +69,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Toolchain components
+        run: |
+          TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
       - name: rustfmt
         run: cargo fmt --check
 
