@@ -156,8 +156,10 @@ pub fn load_file(path: &std::path::Path) -> Result<Session> {
         };
         let procs = parse_procs(&line);
         // 撕裂尾行(只写到一半)与完全不是对象内容的行不计样本——
-        // 只要有 "ts" 就算数的话,跟 report 的 skipped 口径对不上
-        if serde_json::from_str::<serde_json::Value>(&line).is_err() {
+        // 只要有 "ts" 就算数的话,跟 report 的 skipped 口径对不上。
+        // IgnoredAny:同样的校验,不建整棵树(逐行全量校验下 Value 的
+        // 分配纯属浪费,评审轮 2 的 micro-fix)
+        if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() {
             ses.skipped += 1;
             continue;
         }
@@ -346,13 +348,16 @@ fn decode_proc(obj: &str) -> Option<SnapProc> {
     })
 }
 
-/// value of `"key":<number>` anywhere in a flat JSON object string
+/// value of `"key":<number>` anywhere in a flat JSON object string.
+/// 冒号后允许空白:serde_json to_string_pretty、python json.dump、jq 等
+/// 再序列化形态都是 `"ts": 110`(评审轮 5 实证:同一份捕获 report 数
+/// 4 个快照、replay 数 0——带空格的行整文件静默跳过)
 fn num(s: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{key}\":");
     let mut from = 0;
     loop {
         let p = s[from..].find(&pat)? + from;
-        let rest = &s[p + pat.len()..];
+        let rest = s[p + pat.len()..].trim_start();
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             return digits.parse().ok();
@@ -363,30 +368,40 @@ fn num(s: &str, key: &str) -> Option<u64> {
 
 /// value of `"key":"..."` with the escapes written by `json_str` decoded.
 /// 结果经 sanitize_text:replay 读的是外部文件,名字/host 列经 println!
-/// 裸写终端,控制符(ESC 序列)必须剥离
+/// 裸写终端,控制符(ESC 序列)必须剥离。定位 `"key":` 后先剥空白再认
+/// 开引号(与 num 同款空白容忍);定位点不是字符串值(比如 `"host":123`)
+/// 就继续找下一个
 fn text(s: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
-    let p = s.find(&pat)? + pat.len();
-    let mut out = String::new();
-    let mut chars = s[p..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => break,
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    let v = u32::from_str_radix(&hex, 16).ok()?;
-                    out.push(char::from_u32(v)?);
-                }
+    let pat = format!("\"{key}\":");
+    let mut from = 0;
+    loop {
+        let p = s[from..].find(&pat)? + from;
+        let rest = s[p + pat.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            from = p + pat.len();
+            continue;
+        };
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next()? {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        let v = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(v)?);
+                    }
+                    other => out.push(other),
+                },
                 other => out.push(other),
-            },
-            other => out.push(other),
+            }
         }
+        return Some(crate::sanitize_text(&out));
     }
-    Some(crate::sanitize_text(&out))
 }
 
 pub fn print_report(ses: &Session, top: usize, zh: bool) {
@@ -602,6 +617,24 @@ mod tests {
         assert_eq!(ses.start, 1700000000);
         assert_eq!(ses.interval_s, 60);
         assert_eq!(ses.samples, 3);
+    }
+
+    #[test]
+    fn spaced_after_colon_json_still_parses() {
+        // serde_json to_string_pretty / python json.dump / jq 再序列化形态:
+        // 冒号后带空格。评审轮 5 实证——同一份捕获 report 数 4 个快照,
+        // replay 数 0(带空格的行整文件被跳过)。fixture 是紧凑 SAMPLE 的
+        // 机械变体,解析结果必须逐字段一致
+        let spaced = SAMPLE.replace("\":", "\": ");
+        let ses = load_str("spaced", &spaced);
+        assert_eq!(ses.host, "omarchy");
+        assert_eq!(ses.start, 1700000000);
+        assert_eq!(ses.interval_s, 60);
+        assert_eq!(ses.samples, 3, "带空格的行不许被跳过");
+        assert_eq!(ses.skipped, 0, "整份合法文件不许有跳过行");
+        // 数值与字符串字段都取对(两种扫描器都要过空白)
+        let ff = ses.procs.iter().find(|a| a.name == "firefox").unwrap();
+        assert_eq!(ff.net_recv, 2000, "1000→3000 (+2000),3000→2500 重现钳 0");
     }
 
     #[test]
