@@ -1,6 +1,6 @@
 # Maintainer: uMaj35ty <arcadelogic@foxmail.com>
 pkgname=ltop-bin
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc="btop-styled TUI monitoring for local network, LAN neighbours and disk I/O"
 # the release tarball is x86_64-only (release.yml builds aarch64 for the
@@ -16,7 +16,7 @@ provides=('ltop' 'ltop-bpf')
 conflicts=('localist-top' 'localist-top-bin')
 source=("ltop-$pkgver-x86_64-linux.tar.gz::$url/releases/download/v$pkgver/ltop-$pkgver-x86_64-linux.tar.gz"
         "ltop-bpf.service::$url/raw/v$pkgver/deploy/ltop-bpf.service")
-sha256sums=('3c24c82eb00fa7f3c37cb54c6bda1a887be761484ee7aa1a0b2b4de5ecc1d64a'
+sha256sums=('79c549c2e123a5dd3d7d2387eefbe3fa65305b774aef54ff4d242f1d65d390d9'
             '64ef16f6e052feb9065acb1c9be518707f99e935e00061374c9b36670fa8e21a')
 options=('!strip')
 
