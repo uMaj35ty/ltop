@@ -28,6 +28,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # eBPF 对象在 build.rs 里由 clang(-target bpf)编译;22.04 的 clang 带 bpf
       # 后端,且按 CARGO_CFG_TARGET_ARCH 传 -D__TARGET_ARCH_* 分支寄存器布局
+      - name: Assert the tag matches Cargo.toml
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"$VER\"" Cargo.toml || {
+            echo "tag v$VER does not match $(grep '^version' Cargo.toml) — the release tarball would carry a different version than its name"
+            exit 1
+          }
       - name: Install toolchain
         run: |
           apt-get update -q
