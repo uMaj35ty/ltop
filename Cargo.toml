@@ -27,6 +27,9 @@ exclude = [
     "deny.toml",
     "CHANGELOG.md",
     "SECURITY.md",
+    # rustup 会按目录解析这份钉版文件:留在 .crate 里,源码构建者
+    # (cargo install ltop)会被迫下载钉版工具链——分发包只带应用必须
+    "rust-toolchain.toml",
 ]
 
 [[bin]]
