@@ -322,6 +322,10 @@ impl AlertEngine {
                 None => Verdict::NoData,
             },
             AlertRule::ConnIp(ip) => match fresh_snap(n) {
+                // 连接扫描降级(节点自报 conn_degraded)时「没有匹配连接」
+                // 是采集坏了不是真相:按 NoData 冻结——对着不完整数据解除
+                // 或触发都是在说谎;恢复后的新鲜数据照常推进迟滞
+                Some(_) if n.sample.is_some_and(|x| x.degraded.is_some()) => Verdict::NoData,
                 // remote 是 "ip:port":按 host 部分精确相等。子串匹配
                 // 会误伤(192.168.1.1 命中 .10/.100);IPv6 的 remote
                 // 形如 "::1:443",rsplit_once 同样取准 host 部分
@@ -1617,6 +1621,47 @@ mod tests {
         assert!(
             ev.is_empty() || matches!(ev.first(), Some(AlertEvent::ReFire(_, _))),
             "恢复轮: {ev:?}"
+        );
+    }
+
+    /// 连接扫描降级(节点自报 conn_degraded):「没有匹配连接」是采集坏
+    /// 了不是真相——ConnIp 已触发的告警必须冻结,不许两拍后被假解除;
+    /// 恢复后的新鲜数据照常解除
+    #[test]
+    fn a_degraded_conn_scan_freezes_the_conn_ip_rule() {
+        let mut eng = AlertEngine::new(vec![AlertRule::ConnIp("10.0.0.9".into())], false);
+        // 自有元组绕开借用:快照与聚合样本同寿命,调用点构造 NodeEval
+        let mk = |degraded: Option<String>| {
+            let mut snap = model::fixture::snap("h", 0.0, 0.0);
+            snap.meta.conn_degraded = degraded.clone();
+            snap.conns.clear(); // 降级/静默都表现为「无匹配连接」
+            let s = model::aggregate("a", &snap, 1);
+            (snap, s)
+        };
+        let (snap, s) = mk(None);
+        // 干净节点无连接:两拍无触发(迟滞)
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 0)
+            .is_empty());
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 5)
+            .is_empty());
+        // 节点自报降级(采集坏了):NoData 冻结,不许把「没连接」当真
+        let (snap, s) = mk(Some("socket".into()));
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 10)
+            .is_empty());
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 15)
+            .is_empty());
+        // 恢复:新鲜的新数据照常推进
+        let (snap, s) = mk(None);
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 20)
+            .is_empty());
+        assert!(
+            eng.active().is_empty(),
+            "全程无连接+干净采集:迟滞从降级冻结中恢复后重新计数"
         );
     }
 }

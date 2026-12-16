@@ -19,6 +19,10 @@ pub struct NodeSample {
     pub top: Option<TopProc>,
     /// 本轮拉取耗时(管理机侧口径,含 ssh 握手)
     pub latency_ms: Option<u64>,
+    /// Some(原因) = 节点自报连接扫描降级(snapshot meta.conn_degraded):
+    /// conns 数组是「已知不完整」,速率/进程数不受影响。ConnIp 告警据此
+    /// 冻结(低读数是谎),UI 挂 ⚠ 徽标
+    pub degraded: Option<String>,
     /// 拉取/解析失败(分类短语 + 可操作提示;该节点本轮缺席)
     pub error: Option<NodeFail>,
 }
@@ -224,6 +228,7 @@ pub fn failed_parts(target: &str, fail: NodeFail) -> NodeSample {
         conns: 0,
         top: None,
         latency_ms: None,
+        degraded: None,
         error: Some(fail),
     }
 }
@@ -285,6 +290,7 @@ pub fn aggregate(target: &str, snap: &Snapshot, latency_ms: u64) -> NodeSample {
         conns: snap.conns.len(),
         top,
         latency_ms: Some(latency_ms),
+        degraded: snap.meta.conn_degraded.clone(),
         error: None,
     }
 }
@@ -331,6 +337,7 @@ pub(crate) mod fixture {
                 os: "linux".into(),
                 arch: "aarch64".into(),
                 udp_helper: false,
+                conn_degraded: None,
             },
             net: NetSnapshot {
                 selected: "en0".into(),

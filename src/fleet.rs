@@ -1373,9 +1373,21 @@ fn render(state: &FleetShared, zh: bool) -> String {
                     .latency_ms
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into());
+                // 连接扫描降级:节点格里一枚 ⚠(列宽内,不挤歪表格),行尾
+                // 带原因——0 conns 是采集坏了不是安静,--once 的消费者得
+                // 看得见
+                let cell_name = if r.degraded.is_some() {
+                    format!("{shown} ⚠")
+                } else {
+                    shown
+                };
+                let tail = match &r.degraded {
+                    Some(e) => format!("  ⚠ conn scan degraded: {}", crate::sanitize_text(e)),
+                    None => String::new(),
+                };
                 out.push_str(&format!(
-                    "{} {:>10} {:>10} {:>10} {:>6} {:>6}  {} ({}/s)\n",
-                    pad_w(&shown, 24),
+                    "{} {:>10} {:>10} {:>10} {:>6} {:>6}  {} ({}/s){}\n",
+                    pad_w(&cell_name, 24),
                     crate::fmt_human(r.rx),
                     crate::fmt_human(r.tx),
                     r.procs,
@@ -1383,6 +1395,7 @@ fn render(state: &FleetShared, zh: bool) -> String {
                     ms,
                     tn,
                     crate::fmt_human(tv),
+                    tail,
                 ));
             }
         }
@@ -1733,6 +1746,38 @@ mod tests {
             out.lines().nth(1).unwrap().contains("never-up"),
             "未回过的节点显示 target: {out:?}"
         );
+    }
+
+    #[test]
+    fn render_flags_a_degraded_conn_scan() {
+        // 节点自报连接扫描降级:节点格里 ⚠(列宽内)+ 行尾原因——0 conns
+        // 是采集坏了不是安静;干净行不受影响
+        let nodes = vec![cfg::NodeCfg::ssh("bad"), cfg::NodeCfg::ssh("ok")];
+        let mut sh = FleetShared::new(&nodes);
+        let mut bad = model::fixture::snap("hb", 10.0, 5.0);
+        bad.meta.conn_degraded = Some("socket".into());
+        sh.apply(
+            vec![
+                poll::NodeRound {
+                    sample: model::aggregate("bad", &bad, 1),
+                    raw: Some(bad),
+                },
+                poll::NodeRound {
+                    sample: model::aggregate("ok", &model::fixture::snap("ho", 1.0, 1.0), 1),
+                    raw: None,
+                },
+            ],
+            1,
+        );
+        let out = render(&sh, false);
+        let bad_row = out.lines().nth(1).unwrap();
+        assert!(bad_row.contains("bad ⚠"), "降级行要有标记: {bad_row:?}");
+        assert!(
+            bad_row.contains("conn scan degraded: socket"),
+            "行尾带原因: {bad_row:?}"
+        );
+        let ok_row = out.lines().nth(2).unwrap();
+        assert!(!ok_row.contains('⚠'), "干净行不带标记: {ok_row:?}");
     }
 
     #[test]
