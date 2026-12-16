@@ -1350,7 +1350,12 @@ fn render(state: &FleetShared, zh: bool) -> String {
         "top talker"
     ));
     for target in &state.order {
-        // target 来自 fleet.conf(用户手写):进终端前过 sanitize
+        // node 列全行统一用 target(fleet.conf 里的身份,与 TUI 节点表、
+        // 告警键 "rule@target"、--save 语义同锚):成功/失败/未回三种轮
+        // 次一行一个名字,脚本按 target grep 全行可命中。不放 hostname:
+        // 它是远端可控字符串,进主键列等于给敌意节点一个伪装成其他节点
+        // 行的通道(TUI 里 hostname 只作浮层/详情的注解,同一约定)。
+        // 进终端前照纪律过 sanitize
         let shown = crate::sanitize_text(target);
         let Some(r) = state.samples.get(target) else {
             out.push_str(&format!("{} …\n", pad_w(&shown, 24)));
@@ -1364,14 +1369,13 @@ fn render(state: &FleetShared, zh: bool) -> String {
                     .as_ref()
                     .map(|t| (crate::sanitize_text(&t.name), t.bps))
                     .unwrap_or(("-".to_string(), 0.0));
-                let host = crate::sanitize_text(&r.hostname);
                 let ms = r
                     .latency_ms
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into());
                 out.push_str(&format!(
                     "{} {:>10} {:>10} {:>10} {:>6} {:>6}  {} ({}/s)\n",
-                    pad_w(&host, 24),
+                    pad_w(&shown, 24),
                     crate::fmt_human(r.rx),
                     crate::fmt_human(r.tx),
                     r.procs,
@@ -1677,7 +1681,10 @@ mod tests {
         );
         let out = render(&sh, false);
         assert!(!out.contains('\x1b'), "控制符必须被剥掉:{out:?}");
-        assert!(out.contains("evilnode"));
+        assert!(out.contains("sneaky"), "top talker 名字要出现(sanitize 后)");
+        // 远端 hostname 不进 CLI 表的 node 列(target 全行统一):控制符
+        // 连同整个 hostname 一起到不了这张表
+        assert!(!out.contains("evilnode"), "{out:?}");
     }
 
     #[test]
@@ -1686,6 +1693,46 @@ mod tests {
         let sh = FleetShared::new(&nodes);
         let out = render(&sh, false);
         assert!(out.contains("nas"), "首帧前节点就要在表上: {out:?}");
+    }
+
+    #[test]
+    fn render_speaks_target_for_every_round_type() {
+        // node 列全行统一 target:成功、失败、未回三种轮次一行一个名字,
+        // 远端 hostname 不进主键列(TUI 同约定;防 hostname 伪装)
+        let nodes = vec![cfg::NodeCfg::ssh("alias")];
+        let mut sh = FleetShared::new(&nodes);
+        sh.apply(
+            vec![poll::NodeRound {
+                sample: model::aggregate("alias", &model::fixture::snap("real-host", 10.0, 5.0), 1),
+                raw: Some(model::fixture::snap("real-host", 10.0, 5.0)),
+            }],
+            1,
+        );
+        sh.apply(
+            vec![poll::NodeRound {
+                sample: model::failed("alias", "boom".into()),
+                raw: None,
+            }],
+            2,
+        );
+        let out = render(&sh, false);
+        for (k, line) in out.lines().skip(1).enumerate() {
+            assert!(
+                line.contains("alias"),
+                "第 {k} 行必须以 target 出现: {line:?}"
+            );
+            assert!(
+                !line.contains("real-host"),
+                "远端 hostname 不许进 node 列: {line:?}"
+            );
+        }
+        // 未回过的节点同样是 target
+        let sh = FleetShared::new(&[cfg::NodeCfg::ssh("never-up")]);
+        let out = render(&sh, false);
+        assert!(
+            out.lines().nth(1).unwrap().contains("never-up"),
+            "未回过的节点显示 target: {out:?}"
+        );
     }
 
     #[test]
