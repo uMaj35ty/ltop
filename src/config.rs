@@ -484,6 +484,10 @@ impl Config {
         match fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => {
+                    // UTF-8 BOM:编辑器存成 "UTF-8 with BOM" 会在文件头前置
+                    // U+FEFF,首行键变成 "U+FEFF+lang" 静默落未知行(fleet
+                    // 的 cfg.rs 在 parse 入口剥同一个坑)
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
                     for line in text.lines() {
                         self.apply_line(line);
                     }

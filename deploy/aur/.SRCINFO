@@ -13,8 +13,10 @@ pkgbase = ltop-bin
 	provides = ltop-bpf
 	conflicts = localist-top
 	conflicts = localist-top-bin
+	options = !strip
 	source = ltop-0.3.1-x86_64-linux.tar.gz::https://github.com/uMaj35ty/ltop/releases/download/v0.3.1/ltop-0.3.1-x86_64-linux.tar.gz
 	source = ltop-bpf.service::https://github.com/uMaj35ty/ltop/raw/v0.3.1/deploy/ltop-bpf.service
 	sha256sums = 3c24c82eb00fa7f3c37cb54c6bda1a887be761484ee7aa1a0b2b4de5ecc1d64a
 	sha256sums = 64ef16f6e052feb9065acb1c9be518707f99e935e00061374c9b36670fa8e21a
+
 pkgname = ltop-bin

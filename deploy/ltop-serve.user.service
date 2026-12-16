@@ -18,8 +18,9 @@
 #   the token is then the only gate — see SECURITY.md.
 # - Run `loginctl enable-linger $USER` (once) if the node should serve
 #   while you are logged out.
-# - macOS equivalent: a user LaunchAgent (no root) — see the Fleet
-#   chapter of the manual for the plist.
+# - macOS equivalent: a user LaunchAgent running the same `ltop serve`
+#   command (no root; a login-item or `launchctl` setup outlives your
+#   session) — see the Fleet chapter of the manual.
 
 [Unit]
 Description=ltop serve: read-only snapshot HTTP endpoint
@@ -43,7 +44,10 @@ ProtectSystem=strict
 ProtectHome=read-only
 StateDirectory=ltop
 PrivateTmp=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+# AF_NETLINK is required for the connection scan (NETLINK_SOCK_DIAG, the
+# same channel `ss` uses). Without it the served snapshot silently has
+# no connections — rc 0, HTTP 200, nothing in the journal.
 RestrictSUIDSGID=true
 LockPersonality=true
 

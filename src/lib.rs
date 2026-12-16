@@ -1931,6 +1931,13 @@ pub(crate) fn fmt_human(v: f64) -> String {
         v /= 1024.0;
         u += 1;
     }
+    // {:.1} rounds a value hugging the boundary up to a printed "1024.0"
+    // of the old unit (1048528–1048575 bytes → "1024.0KiB"); carry early
+    // so it advances instead. theme::fmt_units 同款;封顶的最高档除外
+    if u < UNITS.len() - 1 && v >= 1023.95 {
+        v /= 1024.0;
+        u += 1;
+    }
     format!("{v:.1}{}", UNITS[u])
 }
 
@@ -1956,6 +1963,26 @@ pub fn pick_s(zh: bool, en: &str, c: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fmt_human_carries_before_the_unit_boundary() {
+        // 每档边界前 {:.1} 会进位成「1024.0 旧单位」(1048528–1048575 字节
+        // → "1024.0KiB");提前进位,显示永远落在下一档。theme::fmt_units
+        // 的同名回归在 0.3.x 修过 CLI 这份漏了
+        for b in [1048528.0, 1048575.0] {
+            let s = fmt_human(b);
+            assert!(!s.contains("1024"), "{b} → {s}");
+            assert_eq!(s, "1.0MiB");
+        }
+        // B → KiB 的边界同样覆盖(1023.96 B 不许打成 "1024.0B")
+        assert_eq!(fmt_human(1023.96), "1.0KiB");
+        assert_eq!(fmt_human(1023.9), "1023.9B");
+        assert_eq!(fmt_human(999.9), "999.9B");
+        // 贴边但不进位的照旧
+        assert_eq!(fmt_human(1048576.0), "1.0MiB");
+        // 封顶的最高档仍可显示 1024(1024 TiB 就是 1024 TiB)
+        assert_eq!(fmt_human(1024.0 * 1024.0f64.powi(4)), "1024.0TiB");
+    }
 
     #[test]
     fn click_row_to_index_accounts_for_the_two_line_selection() {
