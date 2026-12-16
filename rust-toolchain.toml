@@ -1,0 +1,6 @@
+# Pinned toolchain: clippy/rustfmt rule additions in a fresh stable can turn
+# master red with zero commits, and release artifacts are not reproducible
+# across toolchains. Bump via an explicit commit (rustup auto-installs this
+# exact toolchain locally and in CI).
+[toolchain]
+channel = "1.100.1"

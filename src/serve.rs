@@ -88,7 +88,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // 正文的逐字节复制(未鉴权的 memcpy 放大器)
     let payload: Arc<Mutex<Option<Arc<String>>>> = Arc::new(Mutex::new(None));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    let sampler = sampler(Arc::clone(&payload), ready_tx);
+    let sampler = sampler(Arc::clone(&payload), ready_tx, zh);
     // 采样线程还活着吗(accept 循环里只报一次,冻住的快照不该无声)
     let sampler_dead = Arc::new(AtomicBool::new(false));
 
@@ -283,6 +283,7 @@ fn serve_conn(
 fn sampler(
     payload: Arc<Mutex<Option<Arc<String>>>>,
     ready: std::sync::mpsc::Sender<()>,
+    zh: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut app = crate::app::App::new(None);
@@ -290,6 +291,11 @@ fn sampler(
         app.update();
         std::thread::sleep(tick.max(Duration::from_millis(350)));
         app.update();
+        // 连接扫描降级状态的变化要出声:headless 节点上这是唯一出口——
+        // netlink 被拒/沙箱缺 AF_NETLINK 时快照的 conns 是「已知不完整」
+        // 而不是「安静地为零」,管理机侧据此冻结告警而不是假解除
+        let mut seen = false;
+        let mut degraded = Option::<String>::None;
         loop {
             if let Ok(mut g) = payload.lock() {
                 let snap = serde_json::to_string(&crate::snapshot::from_app(&app))
@@ -301,6 +307,35 @@ fn sampler(
                     let _ = ready.send(());
                 }
             }
+            let now = app.conn.diag_error.clone();
+            // 变化(含恢复)喊话;首读就降级也喊(节点带着坏沙箱启动时
+            // 用户该在 journal 第一眼看到)
+            let changed = seen && now != degraded;
+            let first_bad = !seen && now.is_some();
+            if changed || first_bad {
+                match &now {
+                    Some(e) => eprintln!(
+                        "{}",
+                        crate::pick_s(
+                            zh,
+                            &format!(
+                                "WARNING: connection scan degraded — served conns are incomplete ({e})"
+                            ),
+                            &format!("警告:连接扫描降级——对外 conns 不完整({e})"),
+                        )
+                    ),
+                    None => eprintln!(
+                        "{}",
+                        crate::pick_s(
+                            zh,
+                            "connection scan recovered — served conns are complete again",
+                            "连接扫描已恢复——对外 conns 重新完整",
+                        )
+                    ),
+                }
+            }
+            degraded = now;
+            seen = true;
             std::thread::sleep(tick);
             app.update();
         }

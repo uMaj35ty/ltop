@@ -2,7 +2,7 @@
 """snap-diff — ltop-bpf 快照差分诊断工具。
 
 排查"PROCS 和总流量对不上"类问题的第一手证据:连续采样
-/run/lanmon/udp.json,输出每个 pid 的原始计数增量、计数回退(会被
+/run/ltop/udp.json,输出每个 pid 的原始计数增量、计数回退(会被
 ltop 钳 0 的事件)、以及 pid 增减。只读快照,无需 root。
 
 用法:
@@ -29,7 +29,7 @@ def main():
     ap.add_argument("-n", "--times", type=int, default=3, help="采样轮数(默认 3)")
     ap.add_argument("-g", "--gap", type=float, default=1.0, help="轮间隔秒(默认 1)")
     ap.add_argument("-t", "--top", type=int, default=8, help="每轮显示前 N 名(默认 8)")
-    ap.add_argument("-p", "--path", default="/run/lanmon/udp.json", help="快照路径")
+    ap.add_argument("-p", "--path", default="/run/ltop/udp.json", help="快照路径")
     args = ap.parse_args()
 
     prev = None

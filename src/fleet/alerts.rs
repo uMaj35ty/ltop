@@ -322,6 +322,10 @@ impl AlertEngine {
                 None => Verdict::NoData,
             },
             AlertRule::ConnIp(ip) => match fresh_snap(n) {
+                // 连接扫描降级(节点自报 conn_degraded)时「没有匹配连接」
+                // 是采集坏了不是真相:按 NoData 冻结——对着不完整数据解除
+                // 或触发都是在说谎;恢复后的新鲜数据照常推进迟滞
+                Some(_) if n.sample.is_some_and(|x| x.degraded.is_some()) => Verdict::NoData,
                 // remote 是 "ip:port":按 host 部分精确相等。子串匹配
                 // 会误伤(192.168.1.1 命中 .10/.100);IPv6 的 remote
                 // 形如 "::1:443",rsplit_once 同样取准 host 部分
@@ -1617,6 +1621,54 @@ mod tests {
         assert!(
             ev.is_empty() || matches!(ev.first(), Some(AlertEvent::ReFire(_, _))),
             "恢复轮: {ev:?}"
+        );
+    }
+
+    /// 连接扫描降级(节点自报 conn_degraded):「没有匹配连接」是采集坏
+    /// 了不是真相——已触发的 ConnIp 告警在降级拍必须冻结(不许两拍后假
+    /// 解除),恢复后按新鲜数据照常解除。这是第二轮 P2 的原始场景
+    #[test]
+    fn a_degraded_conn_scan_freezes_the_conn_ip_rule() {
+        let mut eng = AlertEngine::new(vec![AlertRule::ConnIp("10.0.0.9".into())], false);
+        // 自有元组绕开借用:快照与聚合样本同寿命,调用点构造 NodeEval
+        let mk = |degraded: Option<String>, with_conn: bool| {
+            let mut snap = model::fixture::snap("h", 0.0, 0.0);
+            snap.meta.conn_degraded = degraded.clone();
+            snap.conns.clear();
+            if with_conn {
+                let mut c = model::fixture::snap("h", 0.0, 0.0).conns.remove(0);
+                c.remote = "10.0.0.9:443".into();
+                snap.conns.push(c);
+            }
+            let s = model::aggregate("a", &snap, 1);
+            (snap, s)
+        };
+        // 干净 + 匹配连接:两拍触发
+        let (snap, s) = mk(None, true);
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 0)
+            .is_empty());
+        let ev = eng.evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 5);
+        assert!(matches!(ev.first(), Some(AlertEvent::Fire(_, _))), "{ev:?}");
+        // 节点自报降级(采集坏了,连接消失):NoData 冻结——不许把「没
+        // 连接」当真,把已触发的告警两拍后假解除
+        let (snap, s) = mk(Some("socket".into()), false);
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 10)
+            .is_empty());
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 15)
+            .is_empty());
+        assert_eq!(eng.active().len(), 1, "降级期间告警仍挂 active");
+        // 恢复(干净且无匹配):新鲜数据照常推进迟滞并解除
+        let (snap, s) = mk(None, false);
+        assert!(eng
+            .evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 20)
+            .is_empty());
+        let ev = eng.evaluate(&[node_eval("a", Some(&s), Some(&snap), 0)], 25);
+        assert!(
+            matches!(ev.first(), Some(AlertEvent::Clear(_, _))),
+            "{ev:?}"
         );
     }
 }

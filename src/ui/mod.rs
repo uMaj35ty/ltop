@@ -2516,6 +2516,15 @@ fn draw_procs(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     }
     if app.log.enabled {
         rest.push(vec![Span::styled("● rec", bold(hi()))]);
+    } else if let Some(e) = &app.log.last_error {
+        // 录制自动停(盘满封顶/写失败/目录建不了):页脚的 ● 灯熄了
+        // 不够——「按了键没反应/灯还亮着其实早停了」都说不清。原因就地
+        // 挂在 PROCS 标题上(与 CONNS 的降级徽标同款句式;超宽被标题
+        // 裁剪,完整原因在设置弹窗的 recording 行)
+        rest.push(vec![Span::styled(
+            format!("⚠ rec stopped: {e}"),
+            bold(alert_end()),
+        )]);
     }
     // eBPF UDP accounting is live: the ltop-bpf daemon snapshot is fresh
     if app.udp.fresh {
@@ -5359,5 +5368,39 @@ mod tests {
         assert_eq!(alloc_heights(&[10, 10], 6, &[1]), vec![3, 3]);
         // degenerate terminal still yields usable rows
         assert!(alloc_heights(&[8, 8, 8], 5, &[]).iter().all(|&h| h >= 1));
+    }
+
+    /// 录制自动停的原因挂在 PROCS 标题上(● 灯熄灭 ≠ 什么都没发生);
+    /// 正常录制仍是 ● rec,没录过则两者皆无
+    #[test]
+    fn a_stopped_recording_shows_the_reason_on_the_procs_title() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = crate::app::App::new(None);
+        for b in [BOX_NET, BOX_DISKIO, BOX_DISKS, BOX_LAN, BOX_CONNS] {
+            app.visible[b] = false;
+        }
+        let buf_text = |app: &crate::app::App| {
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer();
+            (0..buf.area().height)
+                .map(|y| {
+                    (0..buf.area().width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<String>()
+        };
+        let plain = buf_text(&app);
+        assert!(!plain.contains("rec"), "没录过: {plain:?}");
+        app.log.enabled = true;
+        assert!(buf_text(&app).contains("● rec"), "录制中: ● rec");
+        app.log.enabled = false;
+        app.log.last_error = Some("size cap 256 MiB reached".into());
+        let stopped = buf_text(&app);
+        assert!(
+            stopped.contains("rec stopped") && stopped.contains("size cap"),
+            "自动停的原因要上标题: {stopped:?}"
+        );
     }
 }

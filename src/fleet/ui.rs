@@ -1535,7 +1535,16 @@ fn count(n: usize, one: &str, many: &str) -> String {
 /// 正常节点行的七个单元格(纯函数,全部 sanitize)
 fn node_cells(s: &NodeSample, target: &str) -> [Span<'static>; 7] {
     [
-        cell(target, text()),
+        // 连接扫描降级:节点名旁一枚 ⚠(原因在选中浮层/详情里)——0 conns
+        // 是采集坏了不是安静,不许看着像健康节点
+        cell(
+            &if s.degraded.is_some() {
+                format!("{target} ⚠")
+            } else {
+                target.to_string()
+            },
+            text(),
+        ),
         Span::styled(fmt_speed(s.rx), Style::new().fg(download().at(0.5))),
         Span::styled(fmt_speed(s.tx), Style::new().fg(upload().at(0.5))),
         Span::styled(s.procs.to_string(), text()),
@@ -1652,6 +1661,18 @@ fn selected_lines(
     let mut overlay_cols = *cols;
     overlay_cols[0] = overlay_cols[0].saturating_sub(1);
     let mut groups: Vec<Vec<Span>> = Vec::new();
+    // 连接扫描降级:表格行只有一枚 ⚠,原因在这里说全(与 eBPF 缺席的
+    // udp 行同一句式)
+    if let Some(err) = &s.degraded {
+        groups.push(vec![Span::styled(
+            crate::pick_s(
+                zh,
+                &format!("conn scan degraded: {err}"),
+                &format!("连接扫描降级:{err}"),
+            ),
+            dim(),
+        )]);
+    }
     let host = crate::sanitize_text(&s.hostname);
     if !host.is_empty() && host != clean {
         groups.push(vec![Span::styled(format!("({host})  "), dim())]);

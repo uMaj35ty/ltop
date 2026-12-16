@@ -28,7 +28,14 @@ git push "$REMOTE" --tags
 
 # 2) 临时 worktree 里重建镜像特有 zh README 并追加提交
 git fetch "$REMOTE" master -q
-git worktree add --detach "$WT" "refs/remotes/$REMOTE/master" >/dev/null 2>&1
+# 上一次运行若在下面的子 shell 里失败(set -e),worktree 会残留在 $WT:
+# 残留让这一次的 worktree add 必然失败,且错误被重定向吞掉,推送从此
+# 静默卡死——add 之前先清场。prune 不可省:光 rm -rf 时注册记录仍在,
+# add 会报「丢失但已经注册的工作区」照样被拒(复审实测)
+git worktree remove --force "$WT" 2>/dev/null || true
+rm -rf "$WT"
+git worktree prune
+git worktree add --detach "$WT" "refs/remotes/$REMOTE/master"
 (
     cd "$WT"
     sed -e 's|(\.\./README\.md)|(README.en.md)|' -e 's|\.\./assets/|assets/|g' \

@@ -41,6 +41,14 @@ pub struct Meta {
     pub arch: String,
     /// eBPF helper snapshot is fresh (UDP per-process accounting is live)
     pub udp_helper: bool,
+    /// Some(reason) = the connection scan is degraded (netlink refused,
+    /// kernel without inet_diag, sandbox missing AF_NETLINK …): the conns
+    /// array is known-incomplete, not empty-because-quiet. Additive field
+    /// (0.3.x): old readers ignore it, old files deserialize to None.
+    /// The whole pipeline (fleet alerts, UI badges) freezes instead of
+    /// lying while this is set — see the consumer side.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conn_degraded: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -255,6 +263,7 @@ pub fn from_app(app: &App) -> Snapshot {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             udp_helper: app.udp.fresh,
+            conn_degraded: app.conn.diag_error.clone(),
         },
         net: NetSnapshot {
             selected: name,
@@ -291,5 +300,44 @@ pub fn from_app(app: &App) -> Snapshot {
         },
         conns,
         procs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// additive 契约的两侧:旧文件/旧行没有 conn_degraded → None(serde
+    /// default,旧消费者的未知键忽略不受影响);新值照常读回
+    #[test]
+    fn conn_degraded_is_additive_both_ways() {
+        let old = serde_json::json!({"schema": SCHEMA, "meta": {"hostname": "h", "ts": 1}});
+        let s: Snapshot = serde_json::from_value(old).unwrap();
+        assert_eq!(s.meta.conn_degraded, None, "旧文件缺字段 = None");
+        let new = serde_json::json!({"schema": SCHEMA, "meta": {"hostname": "h", "ts": 1, "conn_degraded": "kernel -1"}});
+        let s: Snapshot = serde_json::from_value(new).unwrap();
+        assert_eq!(s.meta.conn_degraded.as_deref(), Some("kernel -1"));
+    }
+
+    /// None 不落盘(skip_serializing_if):干净节点的 meta 与 0.3.1 逐字节
+    /// 同形;降级时字段才出现
+    #[test]
+    fn a_clean_meta_serializes_without_the_field() {
+        let meta = Meta {
+            hostname: "h".into(),
+            ts: 1,
+            version: "v".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            udp_helper: false,
+            conn_degraded: None,
+        };
+        let clean = serde_json::to_string(&meta).unwrap();
+        assert!(!clean.contains("conn_degraded"), "{clean}");
+        let mut bad = meta.clone();
+        bad.conn_degraded = Some("socket".into());
+        assert!(serde_json::to_string(&bad)
+            .unwrap()
+            .contains("conn_degraded"));
     }
 }
