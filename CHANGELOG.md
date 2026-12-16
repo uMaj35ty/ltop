@@ -3,6 +3,74 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-16
+
+### Fixed
+
+- **The shipped `ltop-serve.user.service` silenced the connection
+  scan**: its `RestrictAddressFamilies` list lacked `AF_NETLINK`, so the
+  served snapshot carried `conns: []` — rc 0, HTTP 200, nothing in the
+  journal. A firing conn-ip alert cleared itself on the second beat of
+  such an outage, and the manager saw a healthy node with zero
+  connections. The unit lists the family now (with a comment explaining
+  why), and the scan's health travels with the data (see Added).
+- **A UTF-8 BOM silenced the first config line**: `config.conf` saved as
+  "UTF-8 with BOM" turned `lang` into an unknown key with zero warnings.
+  The BOM is stripped at load; a regression test drives the real binary
+  from outside the process.
+- **`ltop fleet --once` turned a panicking pull thread into nothing**:
+  the node showed the pending placeholder and did not influence the
+  exit code; it now produces a failed sample, like the per-beat
+  scheduler already did.
+- **Speed values hugging a 1024 boundary printed `1024.0` of the old
+  unit** (1048528–1048575 bytes as `1024.0KiB`) in the fleet/dump
+  tables — the CLI formatter now carries early, like `theme::fmt_units`
+  already did.
+- **`ltop-bpf --out` silently kept the default snapshot path** when the
+  value was missing; it errors like every other flag.
+- **scripts/snap-diff.py defaulted to the pre-rename
+  `/run/lanmon/udp.json`** (the daemon writes `/run/ltop/udp.json`) —
+  it failed out of the box without a manual `-p`.
+- **A failed run of `scripts/atomgit-push.sh` wedged every later push**:
+  the mirror worktree leaked (and its stale registration survived even a
+  manual `rm -rf`); the script now clears both before recreating it.
+- **AUR**: `arch=($CARCH)` let an aarch64 host install the x86_64-only
+  tarball (failing only at exec time); it is pinned to `x86_64`, and the
+  committed `.SRCINFO` was regenerated (it predated the `!strip`
+  option).
+
+### Added
+
+- **A degraded connection scan is a fact, not a zero**: the scan's
+  health now travels the whole pipeline as an additive snapshot field
+  (`meta.conn_degraded`; old readers ignore it, clean metas serialize
+  byte-identical to 0.3.1). `ltop serve` announces degradation and
+  recovery in the journal, fleet freezes conn-ip alerts while a node
+  reports degradation instead of false-clearing them, and both the CLI
+  table and the fleet TUI badge the node with the reason. Rate and
+  process rules are unaffected — the degradation is conn-scan-scoped.
+- **The recording stop reason shows on the PROCS title** as
+  `⚠ rec stopped: …` (size cap, write failure) — a footer dot going
+  dark was the only signal before.
+
+### Changed
+
+- **The fleet CLI table identifies nodes by target in every round
+  type.** Success rows used to show the node's hostname while error and
+  pending rows showed the conf target; a script grepping `--once` output
+  by target missed every healthy row. One name per row now, matching
+  the TUI table, the alert keys and fleet.conf — remote hostnames no
+  longer reach this table at all.
+- **The toolchain is pinned** (`rust-toolchain.toml`, kept out of the
+  crate) and CI runs `--locked`; **the release pipeline asserts the tag
+  matches Cargo.toml** before installing a toolchain.
+- **`ltop --replay` accepts re-serialized captures**: field scanning
+  tolerates whitespace after the colon (python/jq/pretty-printed files
+  used to be skipped wholesale), and torn-line validation no longer
+  builds a throwaway JSON tree per line.
+- **The PTY test suite waits 30s for exits** (10s false-failed under
+  load, same history as its start-up timeout).
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed
