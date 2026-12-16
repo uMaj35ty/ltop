@@ -135,3 +135,24 @@ fn a_config_that_is_not_utf8_is_reported_once_per_process() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn a_utf8_bom_does_not_silence_the_first_config_line() {
+    // 编辑器存成 "UTF-8 with BOM":文件头多出 U+FEFF,首行键变成
+    // "U+FEFF+lang" 静默落未知行(不出声、不进坏值行,zero warning)。
+    // 固定头部第一行恒为 lang,所以首行设置必然中招。真二进制从进程外
+    // 钉:带 BOM 的 lang = zh 也要说中文(fleet 的 cfg.rs 已在 parse 入口
+    // 剥同一个坑,这里对齐主 config)
+    let home = sandbox("bom");
+    let path = config_path(&home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "\u{feff}lang = zh\n").unwrap();
+    // fleet 无节点时的报错语言跟着 config 的 lang 走,是 lang 从进程外
+    // 可观察的最短路径
+    let err = stderr(&ltop(&home, &["fleet"]));
+    assert!(
+        err.contains("没有节点"),
+        "BOM 不得吞掉首行的 lang = zh(应输出中文话术):\n{err}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
