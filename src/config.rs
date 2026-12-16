@@ -654,6 +654,9 @@ impl Config {
                 num_key!(self.net_graph_scale_ratio, u32, 2, 20);
             }
             "theme" => {
+                // 空值是有意的「清除回默认」语义,不是坏值:静默收下、
+                // 不进坏值行——与其余键的坏值警告口径不同,这里是声明过
+                // 的 deliberate 差异(配置矩阵复核时记录)
                 if !v.is_empty() {
                     self.theme = v.to_string();
                 }
