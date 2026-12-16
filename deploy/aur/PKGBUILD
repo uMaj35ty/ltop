@@ -3,7 +3,10 @@ pkgname=ltop-bin
 pkgver=0.3.1
 pkgrel=1
 pkgdesc="btop-styled TUI monitoring for local network, LAN neighbours and disk I/O"
-arch=($CARCH)
+# the release tarball is x86_64-only (release.yml builds aarch64 for the
+# brew tap, not for this package); $CARCH would let an aarch64 host install
+# an x86_64 tarball that only fails at exec time
+arch=('x86_64')
 url="https://github.com/uMaj35ty/ltop"
 license=('MIT')
 depends=('glibc' 'gcc-libs')
