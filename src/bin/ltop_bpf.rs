@@ -93,9 +93,10 @@ mod imp {
                     })?;
                 }
                 "--out" => {
-                    if let Some(p) = args.next() {
-                        out = PathBuf::from(p);
-                    }
+                    // 缺参与其他旗标同一待遇:报错退出,不静默回默认
+                    // (评审轮 3:旧行为在 --out 是末尾参数时静默用默认路径)
+                    let p = args.next().context("--out needs a path")?;
+                    out = PathBuf::from(p);
                 }
                 "--once" => once = true,
                 "--help" | "-h" => {
