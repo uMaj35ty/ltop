@@ -317,7 +317,28 @@ fn poll_round(
             .iter()
             .map(|n| s.spawn(move || poll::pull_node(n, poll, master, zh, stop)))
             .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        handles
+            .into_iter()
+            .zip(nodes)
+            .map(|(h, n)| match h.join() {
+                Ok(round) => round,
+                // 拉取线程 panic:按失败样本入库(退出码如实反映、表格有
+                // 一行 ⚠),不许当「没拉过」——节点凭空消失且 --once 的
+                // 退出码不反映事故。轮询调度的 reap 对 join Err 同口径
+                Err(_) => poll::NodeRound {
+                    sample: model::failed_parts(
+                        &n.target,
+                        model::fail_parts(
+                            zh,
+                            model::FailKind::Other,
+                            &n.target,
+                            "pull thread panicked",
+                        ),
+                    ),
+                    raw: None,
+                },
+            })
+            .collect()
     })
 }
 
