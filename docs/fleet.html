@@ -1,0 +1,511 @@
+<!DOCTYPE HTML>
+<html lang="en" class="ayu sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Fleet - ltop — localist top</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="btop-styled TUI monitoring for local network, LAN neighbours and disk I/O — with an AI-friendly data plane (schema-v1 JSON, watch + report).">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="favicon-8114d1fc.png">
+        <link rel="stylesheet" href="css/variables-8adf115d.css">
+        <link rel="stylesheet" href="css/general-e96d0476.css">
+        <link rel="stylesheet" href="css/chrome-d279d366.css">
+        <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="theme/site-9fcace3e.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "ayu";
+            const default_dark_theme = "ayu";
+            window.path_to_searchindex_js = "searchindex-29fe9d44.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc-67ba10f8.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('ayu')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">ltop — localist top</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/uMaj35ty/ltop" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/uMaj35ty/ltop/edit/master/book/src/fleet.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="fleet-multi-node-aggregation"><a class="header" href="#fleet-multi-node-aggregation">Fleet (multi-node aggregation)</a></h1>
+<p><code>ltop fleet</code> answers “what is happening on <em>all</em> my machines” from one
+terminal. The manager polls each node over SSH for its <code>ltop --json</code>
+snapshot (schema v1) and aggregates the answers into one table. Nodes need
+nothing but an installed ltop (any version ≥ 0.2.3) and SSH key access —
+no daemon, no agent, no open port, no new software.</p>
+<h2 id="usage-in-three-commands"><a class="header" href="#usage-in-three-commands">Usage in three commands</a></h2>
+<pre><code class="language-console">$ ltop fleet setup air                              # key doctor on the node (once)
+$ ltop fleet --host air --host fedora --save        # add nodes, persist to fleet.conf
+$ ltop fleet                                        # the control room
+</code></pre>
+<p>The sections below are the detail behind those lines — set up, add
+nodes, run it, the second source, alerts and every option.</p>
+<h2 id="set-up-a-node"><a class="header" href="#set-up-a-node">Set up a node</a></h2>
+<pre><code class="language-console">$ ltop fleet setup air
+</code></pre>
+<p>The doctor finds a local public key, hands the one-time authorization to
+<code>ssh-copy-id</code> (any password prompt belongs to ssh, not ltop — ltop never
+sees credentials), verifies <code>ltop --json</code> works on the node and reports its
+version, then prints the recommended <em>force-command</em>
+<code>authorized_keys</code> line that locks the key to exactly the snapshot command
+(see <a href="security.html#fleet-ssh-aggregation-030">Security → Fleet</a>).</p>
+<h2 id="add-nodes"><a class="header" href="#add-nodes">Add nodes</a></h2>
+<p>Either pass them on the command line once with <code>--save</code>:</p>
+<pre><code class="language-console">$ ltop fleet --host air --cmd '/opt/homebrew/bin/ltop --json' --host fedora --save
+saved 2 node(s) to /home/you/.config/ltop/fleet.conf
+</code></pre>
+<p>or edit <code>~/.config/ltop/fleet.conf</code> directly (hand-written lines are
+preserved across rewrites):</p>
+<pre><code class="language-text">interval = 2          # seconds between rounds
+timeout  = 15         # per-node pull timeout
+master   = on         # ControlMaster connection reuse
+node = air
+node = fedora
+cmd fedora = /usr/local/bin/ltop --json
+</code></pre>
+<p><code>cmd &lt;node&gt;</code> is order-independent and matters on macOS: a non-interactive
+ssh session has no PATH additions, so give the full path there
+(<code>/opt/homebrew/bin/ltop --json</code> for Homebrew installs).</p>
+<h2 id="run-it"><a class="header" href="#run-it">Run it</a></h2>
+<p>On a terminal, <code>ltop fleet</code> opens its own TUI (independent of the six-box
+local monitor) built from the same visual vocabulary: rounded boxes with
+<code>┐…┌</code> title pieces, braille graphs, a two-line selection overlay and the
+same <code>[key] label</code> footer. Three boxes:</p>
+<ul>
+<li><strong>¹fleet</strong> — Σ rx / Σ tx braille graphs for the whole fleet with a
+step-scaled peak (instant rise, halving steps down, so one burst does
+not flatten the history <em>and</em> the old graph keeps its exact shape
+between events) floored by the window maximum (a burst still on
+screen is never clipped; the <code>peak</code> figure in the plot header is the
+scale the graph actually uses, 64 KiB/s at the minimum that idle
+graphs keep), a <strong>true-time x-axis</strong> (every sample carries its beat’s
+timestamp and is resampled onto a uniform time grid, so jittery poll
+latency cannot distort the scroll speed; a gap longer than two
+intervals — space-pause, system sleep — is folded to a single step
+rather than bridged by a ramp nobody measured; changing the interval
+keeps every retained beat on screen, and the chart remembers the last
+four hours of samples by timestamp (not a fixed beat count), so a
+wide window is drawn from real history for as long as ltop has been
+running),
+<strong>stacked per node</strong>: every alive node gets a fixed
+identity-colored band (layer order = declaration order, band thickness
+= its share of the beat’s Σ), so who is eating the bandwidth is
+readable straight off the graph. With six to eight alive nodes the
+five declaration-order nodes stack and the rest collapse into one dim
+“other” band; beyond eight the graphs fall back to the plain Σ line.
+The status strip doubles as the legend — one <code>▲</code> (up, in the node’s
+band color) / <code>▼</code> (failed) / <code>…</code> (first round pending) per node</li>
+<li><strong>²nodes</strong> — the node table. The selected row keeps its own numbers
+under their headers and gains a second line with what the table cannot
+hold (hostname, OS, ltop version, interface, LAN/disk counts)</li>
+<li><strong>³alerts</strong> — the active alerts, one rule-and-node line each; the box
+turns alert-red while any is active</li>
+</ul>
+<p>Two layouts, switched with <strong>Tab</strong>: <em>classic</em> (graphs left, table right)
+and <em>wide</em> (graphs across the top). The boxes abut into a lattice the way
+the main monitor’s six do: ³alerts is a full-width strip along the bottom
+and ¹fleet / ²nodes share the space above it, so every frame line runs
+from one window edge to the other. Box keys follow the main TUI’s habits:
+<strong>1/2/3</strong> show or hide a box, <strong>←/→</strong> move the focus between boxes, <strong>z</strong>
+zoom the focused box.</p>
+<ul>
+<li><strong>↑/↓</strong> select a node (selection follows the node through re-sorts) or,
+with ³alerts focused, the alert row</li>
+<li><strong>enter</strong> with ³alerts focused opens the alert’s detail: rule, node,
+when it fired and for how long, the current measurement (refreshed
+every beat), the refire count and cooldown tier, the last notification
+time — and <strong>enter</strong> again jumps to that node’s own detail</li>
+<li><strong>enter</strong> node detail — per-interface rates (busiest first, idle
+interfaces folded into a count), LAN/disk numbers and the top-5
+processes by network activity, rebuilt live from the node’s last good
+snapshot</li>
+<li><strong>q</strong> quit first in the footer, <strong>m</strong> opens the settings menu right
+after it — the menu holds the graph mode (<code>n</code>: stacked bands → hybrid
+bands + Σ trace → plain Σ line; with more than eight alive nodes
+every mode renders the plain Σ line), the sort order (<code>s</code>), the
+layout (<code>Tab</code>) and the help entry. <strong>↑/↓</strong> (or <strong>j/k</strong>) select a row,
+<strong>enter</strong> / <strong>→</strong> / <strong>space</strong> cycle it, <strong>←</strong> cycles back, and the key
+printed on a row (<code>n</code>, <code>s</code>, <code>Tab</code>, <code>h</code>) acts on that row; <strong>esc</strong> /
+<strong>m</strong> close it, and while it is open the footer lists only the keys
+that still work. Arrow keys are conventional and not shown</li>
+<li><strong>space</strong> pause / resume background polling, <strong>r</strong> pull one round now</li>
+<li><strong>- / +</strong> poll interval: shorter / longer (stepped 1 s … 60 s)</li>
+<li><strong>c</strong> copy <code>ssh &lt;node&gt; 'kill &lt;pid&gt;'</code> for the selected node’s most active
+process to the clipboard (OSC 52) — ltop only <em>copies</em> the command, your
+terminal executes it</li>
+<li><strong>h</strong> / <strong>?</strong> help, <strong>esc</strong> close popups / leave zoom, <strong>q</strong> quit
+(with a popup open, <code>q</code> closes the popup first — same habit as the
+main view)</li>
+</ul>
+<p>Nodes appear in the table from the first frame (<code>…</code> until their first
+round lands). A failed row blanks its numbers and explains itself in
+place — the reason plus the next step (“no SSH key configured — run
+<code>ltop fleet setup nas</code>”); selecting it adds the raw detail and how long
+ago the node last answered. The detail popup (<strong>enter</strong>) still rebuilds
+from the node’s last good snapshot, so one dead node never blanks the
+view.</p>
+<p>The TUI starts in the theme saved by the main ltop view; <code>--theme &lt;file&gt;</code>
+loads another one for the session.</p>
+<p>Mouse support mirrors the keyboard: click a box to focus it, click a row
+in ²nodes / ³alerts to select it, double-click to open the detail, the
+wheel moves the selection in whichever box is under the pointer (the
+view follows while that box has focus), and the nodes scrollbar supports
+track-click paging and thumb dragging. Inside popups, the wheel scrolls
+and a click outside closes them; menu rows are clickable (a double-click
+cycles the row). (Under tmux, events only reach ltop
+when tmux’s own mouse mode is off.)</p>
+<p>Non-interactive runs (<code>--once</code>, or stdout not a terminal) print one table
+per round instead — the same output a headless deployment (cron/systemd
+user unit) consumes:</p>
+<pre><code class="language-console">$ ltop fleet --once
+[t+1794… ] round 1
+node          rx       tx   net procs conns  ms   top talker
+air      4.5KiB  8.9KiB          4    53  2075  ZCode Helper (2.1KiB/s)
+</code></pre>
+<p><code>net procs</code> counts the processes that had network I/O in this round’s
+sampling window (the ledger ltop tracks per-process accounting with) —
+not the node’s total process count.</p>
+<p>Polling is per-node: every node is pulled on its own schedule and its
+result lands as soon as it arrives, so one slow or dead node never holds
+the others. The graphs, the round counter and the alert evaluation
+advance on a fixed beat of <code>interval</code> seconds regardless of how long
+individual pulls take. A node that fails is retried with a growing
+backoff (interval ×2, ×4, … capped at max(interval, 30 s)) instead of hammering every
+beat, and picking itself back up within one beat once it answers again.
+<strong>space</strong> pauses polling entirely (in-flight pulls still land, the beat
+freezes; on the chart the pause is folded to a single step, so the
+history before and after it stays adjacent), <strong>r</strong> pulls every idle node
+immediately. One consequence of
+the fixed beat: rate rules only count <em>fresh</em> samples, so a slow node
+that answers less often than once per beat neither triggers an alert on
+a stale spike nor resets one with stale calm. <code>--once</code> keeps the old
+all-nodes-in-parallel-then-exit semantics.</p>
+<p>ssh’s connect timeout does not bound name resolution — a retired machine
+whose mDNS name no longer resolves can cost ~10 s per pull. With per-node
+scheduling that stall now hits only that node’s own cadence (the others
+keep beating), and the failed node backs off instead of retrying every
+interval. Keep <code>--timeout</code> close to what you need and drop nodes you
+retired.</p>
+<h2 id="second-source-ltop-serve"><a class="header" href="#second-source-ltop-serve">Second source: <code>ltop serve</code></a></h2>
+<p>SSH pulls run <code>ltop --json</code> on the node per beat, so every sample costs a
+fresh two-round sampling (~1.2 s) plus an ssh round trip. <code>ltop serve</code> is
+the second source for when that matters: a small read-only HTTP endpoint
+on the node that keeps the sampler warm and answers <code>GET /json</code> with the
+latest snapshot — pulls return in milliseconds and the beat can go down
+to 1 second. Same schema v1, same zero-privilege rule as everything else
+in ltop.</p>
+<p>On the node:</p>
+<pre><code class="language-console">$ ltop serve --port 7777
+ltop serve: generated a new token — give it to the manager
+            (fleet.conf: token &lt;node&gt; = 48b1…)
+ltop serve: listening on 127.0.0.1:7777 — GET /json (schema v1)
+</code></pre>
+<p>The token is generated on first start, stored in
+<code>~/.local/state/ltop/serve-token</code> (0600) and printed once. Keep the node
+running under a systemd user unit (<code>deploy/ltop-serve.user.service</code>) or
+a macOS user LaunchAgent (no root on either; both need
+<code>loginctl enable-linger</code> / login-item setup to outlive your session).</p>
+<p>On the manager, switch that node’s transport and hand it the token:</p>
+<pre><code class="language-console">$ ltop fleet --host air --transport http --token 48b1… --save
+</code></pre>
+<p>or in <code>fleet.conf</code>: <code>transport air = http</code>, <code>port air = 7777</code>,
+<code>token air = …</code>. Everything else is per-node as before: the scheduler,
+the graphs, alerts and the detail popup do not care which transport a
+node uses, and a fleet can mix ssh and http nodes.</p>
+<p>How the manager reaches a loopback-bound serve: through the same ssh it
+already uses — the pull opens <code>ssh -W 127.0.0.1:7777 &lt;node&gt;</code> (stdio
+tunneled to the node’s serve port, hardened argv, ControlMaster reuse).
+<code>--bind</code> can point serve at a Tailnet or LAN address so other clients
+reach it directly (fleet itself still pulls through the <code>ssh -W</code> tunnel
+either way); the token is then the only gate on that exposure, and ltop
+warns loudly about non-loopback binds. One sharp edge: the <code>ssh -W</code> tunnel
+needs a <em>direct-tcpip</em> channel, which a force-command <code>authorized_keys</code>
+line (the <code>fleet setup</code> hardening) refuses — use the tunnel with your
+regular key, or keep force-command for the ssh transport and expose
+serve only over a trusted network. See <a href="security.html">Security → Fleet</a>
+for the token threat model.</p>
+<h2 id="alerts"><a class="header" href="#alerts">Alerts</a></h2>
+<p>Threshold rules live in <code>fleet.conf</code> and fire <strong>system notifications</strong> on
+the machine running fleet (<code>notify-send</code> on Linux, <code>osascript</code> on macOS;
+without a desktop session the state stays visible in the TUI/CLI only):</p>
+<pre><code class="language-text">alert node rx &gt; 50M        # node rx over 50 MB/s
+alert node tx &gt; 1G         # node tx over 1 GB/s
+alert proc chrome net &gt; 20M   # processes matching "chrome" (case-insensitive,
+                              # sums) over 20 MB/s
+alert conn ip 203.0.113.7  # a connection to this IP appears
+alert new-device           # a LAN neighbour not seen before (instant)
+alert node-down            # node unreachable for 3 consecutive rounds
+</code></pre>
+<p>Anti-spam is built in: a rule must hold for <strong>2 consecutive rounds</strong>
+(hysteresis) before firing, sends a <em>resolved</em> notification when it
+clears, and a rolling window caps everything at 20 notifications per
+hour — fires, refires and resolved notices share that budget, and a
+flapping rule cannot exceed it from the resolve side either. A resolved
+notice that the budget did swallow is <strong>owed, not dropped</strong>: it goes out
+on the first beat with budget room. Crossing
+again within one base cooldown of a resolve counts as the same flap: it
+reuses the running backoff instead of firing immediately, so a hovering
+rule cannot starve the other rules’ notifications; only a resolve that
+has settled for a full base cooldown starts a fresh episode.
+<code>node-down</code>
+is exempt from the hysteresis (an unreachable node cannot flap): it
+fires after 3 consecutive failed rounds and clears one round after
+recovery. While an alert stays active its re-notify cooldown <strong>doubles
+on every refire</strong> (10 min → 20 → 40 …, capped at 16×), so a persistently
+down node cannot crowd new alerts out of the budget; while a node is
+unreachable its snapshot rules freeze (no stale-data refires or clears).
+<code>alert new-device</code> is deliberately instant (first sight seeds the
+baseline, so your existing LAN never alarms) and its notification names
+the device. A device that shows up while another device’s notification
+is still cooling down is <strong>never dropped on the floor</strong>: it joins the
+next fire/refire message, and if the episode resolves first it is named
+in the resolved notice (“also seen: …”). The per-node baseline caps at
+4096 devices (MAC-randomization floods park there silently); alert
+rules cap at <strong>64</strong> per fleet — over-cap lines warn at startup and stay
+in the file. The ¹fleet title shows <code>⚠ N</code> while alerts are active, the
+³alerts box lists them, and non-tty runs print <code>⚠ …</code>/<code>✓ resolved …</code> lines. See
+<a href="security.html#fleet-ssh-aggregation-030">Security → Fleet</a> for why
+notifications never carry raw remote stderr.</p>
+<h2 id="options"><a class="header" href="#options">Options</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Flag</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--host &lt;TARGET&gt;</code></td><td>node to poll, repeatable; overrides <code>fleet.conf</code> for this run</td></tr>
+<tr><td><code>--cmd &lt;COMMAND&gt;</code></td><td>remote command for the most recent <code>--host</code> (default <code>ltop --json</code>)</td></tr>
+<tr><td><code>--transport &lt;T&gt;</code></td><td><code>ssh</code> (default) or <code>http</code> for the most recent <code>--host</code>; <code>http</code> pulls the node’s <code>ltop serve</code> through an <code>ssh -W</code> tunnel</td></tr>
+<tr><td><code>--port &lt;N&gt;</code></td><td>serve port for the most recent http host (default 7777)</td></tr>
+<tr><td><code>--token &lt;HEX&gt;</code></td><td>serve Bearer token for the most recent http host (required for http; node side: <code>~/.local/state/ltop/serve-token</code>)</td></tr>
+<tr><td><code>--save</code></td><td>persist the effective node list to <code>fleet.conf</code>; explicit <code>--transport</code>/<code>--port</code> values override the config, unset ones keep it</td></tr>
+<tr><td><code>--once</code></td><td>one round, non-interactive, exit</td></tr>
+<tr><td><code>--interval &lt;S&gt;</code></td><td>seconds between rounds (default 2, min 1)</td></tr>
+<tr><td><code>--timeout &lt;S&gt;</code></td><td>per-node pull timeout (default 15)</td></tr>
+<tr><td><code>--theme &lt;FILE&gt;</code></td><td>theme file for the TUI (default: the theme saved by the main ltop view)</td></tr>
+<tr><td><code>setup &lt;TARGET&gt; [--cmd &lt;COMMAND&gt;]</code></td><td>key doctor: install, verify, print hardening line; <code>--cmd</code> overrides the remote command used to verify (macOS full paths)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Security boundaries — key-only pulls, no credential storage, the
+force-command recommendation, and the copy-only control surface — are
+described in <a href="security.html#fleet-ssh-aggregation-030">Security → Fleet</a>.</p>
+<h2 id="compatibility"><a class="header" href="#compatibility">Compatibility</a></h2>
+<p>The wire format is the schema-v1 snapshot with an additive-only contract:
+a 0.3.0 manager happily mixes nodes running 0.2.3 and 0.2.13, and
+future nodes may add fields the old manager ignores. Nodes older than
+0.2.3 (no <code>--json</code>) are reported in place with an upgrade hint instead of
+failing silently.</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="lan.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="ebpf.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="lan.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="ebpf.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr-ef4e11c1.min.js"></script>
+        <script src="mark-09e88c2c.min.js"></script>
+        <script src="searcher-09f2665d.js"></script>
+
+        <script src="clipboard-1626706a.min.js"></script>
+        <script src="highlight-abc7f01d.js"></script>
+        <script src="book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="theme/lang-6c111976.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

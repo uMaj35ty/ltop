@@ -1,0 +1,447 @@
+<!DOCTYPE HTML>
+<html lang="zh" class="ayu sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Fleet 多机聚合 - ltop 中文文档</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="btop 风格的终端监控：本地网络、LAN 邻居与磁盘 I/O——附带面向 AI 的数据面（schema-v1 JSON、watch + report）。">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="favicon-8114d1fc.png">
+        <link rel="stylesheet" href="css/variables-8adf115d.css">
+        <link rel="stylesheet" href="css/general-e96d0476.css">
+        <link rel="stylesheet" href="css/chrome-d279d366.css">
+        <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="theme/site-9fcace3e.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "ayu";
+            const default_dark_theme = "ayu";
+            window.path_to_searchindex_js = "searchindex-24e49946.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc-039b7862.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('ayu')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">ltop 中文文档</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/uMaj35ty/ltop" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/uMaj35ty/ltop/edit/master/book-zh/src/fleet.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="fleet多机聚合"><a class="header" href="#fleet多机聚合">Fleet(多机聚合)</a></h1>
+<p><code>ltop fleet</code> 在一个终端里回答“我所有机器现在怎么样“。管理机通过 SSH
+逐节点拉取 <code>ltop --json</code> 快照(schema v1),聚合成一张总览表。节点只需要
+装了 ltop(任意 ≥ 0.2.3 版本)和 SSH 密钥访问——不要守护进程、不要
+agent、不开端口、不装新软件。</p>
+<h2 id="三条命令的用法"><a class="header" href="#三条命令的用法">三条命令的用法</a></h2>
+<pre><code class="language-console">$ ltop fleet setup air                              # 节点上的配钥医生(一次)
+$ ltop fleet --host air --host fedora --save        # 添加节点,写入 fleet.conf
+$ ltop fleet                                        # 控制室
+</code></pre>
+<p>本章其余部分就是这三行背后的细节——配钥、加节点、跑起来、第二来源、告警与全部选项。</p>
+<h2 id="配置一个节点"><a class="header" href="#配置一个节点">配置一个节点</a></h2>
+<pre><code class="language-console">$ ltop fleet setup air
+</code></pre>
+<p>doctor 会找到本机公钥,把一次性授权原样交给 <code>ssh-copy-id</code>(密码提示属于
+ssh 而非 ltop——ltop 全程不经手凭据),验证节点上 <code>ltop --json</code> 可用并
+报告版本,最后打印推荐的 <em>force-command</em> <code>authorized_keys</code> 行——
+把密钥锁死为只执行快照命令(见<a href="security.html#fleetssh-多机聚合030">安全 → Fleet</a>)。</p>
+<h2 id="添加节点"><a class="header" href="#添加节点">添加节点</a></h2>
+<p>命令行给一次并用 <code>--save</code> 落盘:</p>
+<pre><code class="language-console">$ ltop fleet --host air --cmd '/opt/homebrew/bin/ltop --json' --host fedora --save
+已保存 2 个节点到 /home/you/.config/ltop/fleet.conf
+</code></pre>
+<p>或直接编辑 <code>~/.config/ltop/fleet.conf</code>(手写的行在重写时原样保留):</p>
+<pre><code class="language-text">interval = 2          # 轮询间隔(秒)
+timeout  = 15         # 单节点拉取时限(秒)
+master   = on         # ControlMaster 连接复用
+node = air
+node = fedora
+cmd fedora = /usr/local/bin/ltop --json
+</code></pre>
+<p><code>cmd &lt;节点&gt;</code> 与 node 行顺序无关,macOS 上必须注意:非交互 ssh 会话没有
+PATH,要给全路径(Homebrew 安装即 <code>/opt/homebrew/bin/ltop --json</code>)。</p>
+<h2 id="跑起来"><a class="header" href="#跑起来">跑起来</a></h2>
+<p>在终端里 <code>ltop fleet</code> 打开它自己的 TUI(与六盒本地监控互相独立),
+视觉语汇与主界面一致:圆角盒框、<code>┐…┌</code> 标题件、盲文走线、两行选中浮层、
+同款 <code>[键] 标签</code> 页脚。三个盒子:</p>
+<ul>
+<li><strong>¹fleet</strong>——整个 fleet 的 Σ rx / Σ tx 盲文走线,刻度台阶归一(瞬涨
+即应、跌破半刻度才砍半:一次突发不会压扁整条历史,且事件之间旧图
+纹丝不动),并以窗口内最大值为下限(还在窗口里的突发不会被贴顶裁剪;
+图行头的 <code>peak</code> 报的就是图实际用的刻度,最低是空闲图保留的
+64 KiB/s),<strong>x 轴 = 真实时间</strong>(每样本带拍时间戳,重采样到均匀时间
+网格——拉取延迟的抖动不会扭曲滚动速度;超过两个间隔的空洞——space
+暂停、系统休眠——折叠成一步,不用一段没人测量过的斜坡去桥接;调整
+间隔时,留存的节拍一个不丢地留在图上,而且走线记忆按时间戳保留最近
+四小时的样本(不是固定拍数)——ltop 跑了多久,宽窗口就能画多久的
+真实历史),<strong>按节点堆叠</strong>:每台在线节点一段
+固定的身份色(层序 = 声明序,段厚 = 它在当拍 Σ 里的份额),谁在吃
+带宽直接从图上读。在线节点 6-8 台时声明序前 5 台入堆,其余并成一段
+暗色“其他“;超过 8 台回落为纯 Σ 单线。状态条就是图例:每台一个
+<code>▲</code>(在线,用它的带色)/ <code>▼</code>(失败)/ <code>…</code>(首轮未回)</li>
+<li><strong>²nodes</strong>——节点表。选中行自己的数字仍留在各自的表头下面,另加一行
+放表格装不下的事实(主机名、系统、ltop 版本、接口、LAN/磁盘计数)</li>
+<li><strong>³alerts</strong>——活跃告警,一行一条(规则 — 节点);有告警时盒子转告警红</li>
+</ul>
+<p>两种布局,<strong>Tab</strong> 切换:<em>classic</em>(走线在左、表在右)与 <em>wide</em>(走线
+横贯在上)。盒子像单机的六盒一样拼成格子:³alerts 是贴底的通栏,上方留给
+¹fleet 与 ²nodes——分割线从窗口一边一直通到另一边,不在屏幕中段断掉。
+盒子键位沿用主 TUI 的习惯:<strong>1/2/3</strong> 显隐盒子,<strong>←/→</strong> 在盒子间移动
+焦点,<strong>z</strong> 放大持焦的盒子。</p>
+<ul>
+<li><strong>↑/↓</strong> 选择节点(排序变化时选中跟着节点走),或——³alerts 持焦时——
+选择告警行</li>
+<li><strong>enter</strong>(³alerts 持焦)打开告警详情:规则、节点、触发时刻与已持续、
+当前测量(逐拍刷新)、重提次数与冷却档位、上次通知时间——再按
+<strong>enter</strong> 跳到该节点的详情</li>
+<li><strong>enter</strong> 节点详情——逐接口速率(流量大的在前,空闲接口折成计数)、
+LAN/磁盘数据、按网络流量排的前 5 进程,从该节点最近一次成功快照
+实时重建</li>
+<li><strong>q</strong> 退出,页脚置顶;<strong>m</strong> 紧随其后打开设置菜单——菜单里收着图形态
+(<code>n</code>:色带堆叠 → hybrid 色带+Σ 描线 → 纯 Σ 线;活跃节点超过 8 台时
+任何形态都渲染纯 Σ 线)、排序(<code>s</code>)、布局(<code>Tab</code>)和帮助入口。
+<strong>↑/↓</strong>(或 <strong>j/k</strong>)选行,<strong>enter</strong> / <strong>→</strong> / <strong>space</strong> 循环,<strong>←</strong>
+反向循环,行上印着的键(<code>n</code>、<code>s</code>、<code>Tab</code>、<code>h</code>)直接作用于该行;
+<strong>esc</strong> / <strong>m</strong> 关闭;菜单开着时页脚只列此刻真管用的键。
+方向键约定俗成,不显示</li>
+<li><strong>space</strong> 暂停/恢复后台轮询,<strong>r</strong> 立即拉一轮</li>
+<li><strong>- / +</strong> 轮询间隔:调短 / 调长(1 秒 … 60 秒,按档走)</li>
+<li><strong>c</strong> 把选中节点最活跃进程的 <code>ssh &lt;节点&gt; 'kill &lt;pid&gt;'</code> 复制进剪贴板
+(OSC 52)——ltop 只负责<em>复制</em>,执行在你的终端里</li>
+<li><strong>h</strong> / <strong>?</strong> 帮助,<strong>esc</strong> 关弹窗 / 退出放大,<strong>q</strong> 退出(弹窗开着时
+<code>q</code> 先关弹窗,与主 TUI 同款习惯)</li>
+</ul>
+<p>节点从首帧起就在表上(第一轮落地前显示 <code>…</code>)。失败行数字置空、在原位
+解释原因——分类短语加下一步该做什么(“未配置 SSH 密钥 — 运行
+<code>ltop fleet setup nas</code>”);选中它还会给出原始报错和这台节点上次成功
+是多久之前。详情弹窗(<strong>enter</strong>)仍从该节点最近一次成功快照重建,一台
+节点挂了不会糊掉整个视图。</p>
+<p>TUI 启动时用主界面保存的主题;<code>--theme &lt;文件&gt;</code> 可为本次运行换一个。</p>
+<p>鼠标与键盘同语义:点盒子换焦点,点 ²nodes / ³alerts 的行选中,
+双击开详情,滚轮移动<strong>指针所在盒子</strong>的选中(该盒持焦时视口跟着走),
+nodes 滚动条支持点轨道翻页与滑块拖拽;弹窗内滚轮滚动、点外面关闭,
+菜单行可以点选(双击 = 循环该项)。
+(tmux 下需把 tmux 自己的 mouse 模式关掉,事件才到得了 ltop。)</p>
+<p>非交互运行(<code>--once</code>,或 stdout 不是终端)改为逐轮打印一张表——无头部署
+(cron/systemd user unit)消费的就是这份输出:</p>
+<pre><code class="language-console">$ ltop fleet --once
+[t+1794… ] round 1
+node          rx       tx   net procs conns  ms   top talker
+air      4.5KiB  8.9KiB          4    53  2075  ZCode Helper (2.1KiB/s)
+</code></pre>
+<p><code>net procs</code> 是本轮采样窗内有网络 I/O 的进程数(ltop 做逐进程记账的
+台账口径),不是节点的进程总数。</p>
+<p>轮询是按节点各自排期的:每台按自己的节奏拉,结果一到就落表,一台慢
+节点或死节点不再拖住别人。走线、轮次计数与告警评估按 <code>interval</code> 的
+固定节拍推进,与单次拉取快慢无关。失败的节点按递增退避重试(间隔
+×2、×4 …,封顶 max(间隔, 30 秒)),不再每个节拍都来撞一次;恢复后在下一个节拍
+内自动回到正常节奏。<strong>space</strong> 暂停整个轮询(在飞的拉取照常落地,节拍
+冻结;图上这段暂停折叠成一步,前后两段历史仍然相邻),<strong>r</strong> 让所有
+空闲节点立刻拉一次。固定节拍有一个推论:速率类
+规则只认<em>新</em>样本——回答得比节拍还慢的节点,既不会拿旧突发触发告警,
+也不会拿旧的平静去解除告警。<code>--once</code> 保持旧语义:全部节点并发拉一次
+后退出。</p>
+<p>ssh 的连接超时管不到域名解析——一台已经退役、mDNS 名字解析不出来的
+机器,每次拉取可能要白等 10 秒左右。按节点排期之后,这个停顿只落在
+它自己的节奏上(别的节点照常打拍),失败节点还会退避,不再每个间隔
+都重试。<code>--timeout</code> 按需收紧,退役的节点及时删掉。</p>
+<h2 id="第二来源ltop-serve"><a class="header" href="#第二来源ltop-serve">第二来源:<code>ltop serve</code></a></h2>
+<p>SSH 拉取每拍都要在节点上跑一次 <code>ltop --json</code>,每份样本的成本 = 一轮
+全新采样(约 1.2 秒)加一次 ssh 往返。<code>ltop serve</code> 是为“这很重要“的
+场景准备的第二来源:节点上的一个只读 HTTP 端点,采样器常驻保温,
+<code>GET /json</code> 直接吐最新快照——拉取毫秒级返回,节拍可以压到 1 秒。同一份
+schema v1,同一条零特权红线。</p>
+<p>节点上:</p>
+<pre><code class="language-console">$ ltop serve --port 7777
+ltop serve: 已生成新 token——把它配进管理机(fleet.conf:token &lt;节点&gt; = 48b1…)
+ltop serve: 监听 127.0.0.1:7777 —— GET /json(schema v1)
+</code></pre>
+<p>token 首启自动生成,存在 <code>~/.local/state/ltop/serve-token</code>(0600),只在
+生成时打印一次。常驻用 systemd user unit(<code>deploy/ltop-serve.user.service</code>)
+或 macOS 用户级 LaunchAgent——两侧都不需要 root;要“退出登录也跑“再配
+<code>loginctl enable-linger</code> / 登录项。</p>
+<p>管理机侧把该节点切到 http 并配 token:</p>
+<pre><code class="language-console">$ ltop fleet --host air --transport http --token 48b1… --save
+</code></pre>
+<p>或直接写 <code>fleet.conf</code>:<code>transport air = http</code>、<code>port air = 7777</code>、
+<code>token air = …</code>。其余一切照旧:调度器、走线、告警、详情弹窗都不关心
+节点用哪种传输,一个 fleet 可以 ssh/http 节点混跑。</p>
+<p>管理机怎么够到绑在回环上的 serve:还是走它本来就在用的 ssh——拉取时开
+<code>ssh -W 127.0.0.1:7777 &lt;节点&gt;</code>(stdio 直连节点 serve 口,加固 argv,
+ControlMaster 复用)。<code>--bind</code> 可以把 serve 指到 Tailnet/局域网地址,
+让其他客户端直接够到它(fleet 自己的拉取无论如何仍走 <code>ssh -W</code> 隧道);
+此时 token 是唯一门禁,非回环绑定会有醒目警告。
+一个尖角:<code>ssh -W</code> 隧道需要 <em>direct-tcpip</em> 通道,而 force-command
+<code>authorized_keys</code> 行(<code>fleet setup</code> 的硬化)会拒绝它——隧道用日常密钥,
+或者 ssh 传输保留 force-command、serve 只在可信网络上直接暴露。
+token 的威胁模型见<a href="security.html">安全 → Fleet</a>。</p>
+<h2 id="告警"><a class="header" href="#告警">告警</a></h2>
+<p>阈值规则写在 <code>fleet.conf</code>,触发时在跑 fleet 的那台机器上发<strong>系统通知</strong>
+(Linux <code>notify-send</code> / macOS <code>osascript</code>;没有桌面会话时状态仍会在
+TUI/CLI 里显示):</p>
+<pre><code class="language-text">alert node rx &gt; 50M        # 节点收包超 50 MB/s
+alert node tx &gt; 1G         # 节点发包超 1 GB/s
+alert proc chrome net &gt; 20M   # 名字含 "chrome" 的进程(不区分大小写,
+                              # 求和)流量超 20 MB/s
+alert conn ip 203.0.113.7  # 出现到该 IP 的连接
+alert new-device           # LAN 出现没见过的新邻居(瞬时)
+alert node-down            # 节点连续 3 轮失联
+</code></pre>
+<p>防轰炸内建:规则需<strong>连续 2 轮成立</strong>(迟滞)才触发;回落发<em>已解除</em>
+通知;滚动窗口每小时至多 20 条——Fire/重提/解除共享同一预算,抖动
+规则从解除侧也超不了。被预算吞掉的解除通知<strong>是欠账不是丢弃</strong>:预算
+一空出来,下一拍补发。解除后不足一个基础冷却又越线 = 同一次抖动:
+沿用进行中的退避,Fire 与解除两侧都不响,悬在阈值上的规则两侧都花不掉
+共享预算;解除满一个基础冷却后才算新的一段事。<code>node-down</code> 豁免迟滞(失联的
+节点不会抖):连续 3 轮失败即触发,恢复 1 轮即解除。持续活跃的告警
+重提冷却<strong>逐次翻倍</strong>(10 分钟 → 20 → 40 …,封顶 16×),常离线节点
+挤不占新告警的预算;节点失联期间其快照类规则整段冻结(不对旧数据
+重提或解除)。
+<code>alert new-device</code> 刻意瞬时(首见即入基线,老设备永不误报),通知会
+报出新设备的标识。上一台的通知还在冷却里时又冒出来的新设备<strong>不会石沉
+大海</strong>:并进下一次 Fire/重提的话术,段先解除就在解除通知里点名
+(“期间还见到: …”)。每节点基线封顶 4096 台(MAC 随机化风暴到此
+打住);告警规则每 fleet 至多 <strong>64</strong> 条——超限行启动时警告一次、原行
+留在文件里。有活跃告警时 ¹fleet 标题显示 <code>⚠ N</code>,³alerts 盒子
+逐条列出;非 tty 运行输出 <code>⚠ …</code>/<code>✓ 已解除…</code> 行。通知为何从不携带远端 stderr
+原文,见<a href="security.html#fleetssh-多机聚合030">安全 → Fleet</a>。</p>
+<h2 id="选项"><a class="header" href="#选项">选项</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>旗标</th><th>含义</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--host &lt;目标&gt;</code></td><td>轮询节点,可重复;本次运行覆盖 <code>fleet.conf</code></td></tr>
+<tr><td><code>--cmd &lt;命令&gt;</code></td><td>最近一个 <code>--host</code> 的远端命令(默认 <code>ltop --json</code>)</td></tr>
+<tr><td><code>--transport &lt;T&gt;</code></td><td>最近一个 <code>--host</code> 用 <code>ssh</code>(默认)还是 <code>http</code>;<code>http</code> 经 <code>ssh -W</code> 隧道拉节点的 <code>ltop serve</code></td></tr>
+<tr><td><code>--port &lt;N&gt;</code></td><td>最近一个 http 主机的 serve 端口(默认 7777)</td></tr>
+<tr><td><code>--token &lt;HEX&gt;</code></td><td>最近一个 http 主机的 serve Bearer token(http 必配;节点侧:<code>~/.local/state/ltop/serve-token</code>)</td></tr>
+<tr><td><code>--save</code></td><td>把生效节点表写入 <code>fleet.conf</code>;显式给的 <code>--transport</code>/<code>--port</code> 覆盖配置,没给的保持原值</td></tr>
+<tr><td><code>--once</code></td><td>单轮、非交互、退出</td></tr>
+<tr><td><code>--interval &lt;S&gt;</code></td><td>轮询间隔秒数(默认 2,最小 1)</td></tr>
+<tr><td><code>--timeout &lt;S&gt;</code></td><td>单节点拉取时限秒数(默认 15)</td></tr>
+<tr><td><code>--theme &lt;文件&gt;</code></td><td>TUI 用的主题文件(默认:主界面保存的主题)</td></tr>
+<tr><td><code>setup &lt;目标&gt; [--cmd &lt;命令&gt;]</code></td><td>密钥 doctor:装钥、验证、打印硬化行;<code>--cmd</code> 覆盖验证用的远端命令(macOS 给全路径)</td></tr>
+</tbody>
+</table>
+</div>
+<p>安全边界——只收密钥、零凭据存储、force-command 建议、控制只到复制为
+止——见<a href="security.html#fleetssh-多机聚合030">安全 → Fleet</a>。</p>
+<h2 id="兼容性"><a class="header" href="#兼容性">兼容性</a></h2>
+<p>线上格式是 additive-only 契约的 schema v1 快照:0.3.0 管理机可以
+混跑 0.2.3 和 0.2.13 的节点,未来节点加字段旧管理机也会忽略。低于
+0.2.3(没有 <code>--json</code>)的节点在表里原位报告并给升级提示,不会静默失败。</p>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="lan.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="ebpf.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="lan.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="ebpf.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr-ef4e11c1.min.js"></script>
+        <script src="mark-09e88c2c.min.js"></script>
+        <script src="searcher-09f2665d.js"></script>
+
+        <script src="clipboard-1626706a.min.js"></script>
+        <script src="highlight-abc7f01d.js"></script>
+        <script src="book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="theme/lang-e4b53287.js"></script>
+
+
+
+    </div>
+    </body>
+</html>
