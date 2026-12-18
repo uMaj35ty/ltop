@@ -45,7 +45,7 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 crossterm = "0.29"
-if-addrs = "0.15"
+if-addrs = "0.16"
 libc = "0.2"
 ratatui = "0.30.2"
 unicode-width = "0.2"
