@@ -29,7 +29,16 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CDLA-Permissive-2.0",
+    # our own license (not in the SPDX list); see [[licenses.clarify]] below
+    "LicenseRef-MITNC-1.0",
 ]
+
+# the workspace crate itself: MITNC-1.0 ships as `license-file` (no SPDX id
+# in metadata), so pin the expression the LICENSE file actually is
+[[licenses.clarify]]
+name = "ltop"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "LICENSE", hash = 0x1fd82511 }]
 
 [bans]
 multiple-versions = "warn"

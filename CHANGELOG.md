@@ -3,6 +3,23 @@
 All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Relicensed from MIT to MIT + NO CLAUDE (MITNC-1.0)**: the usual MIT
+  rights now exclude Anthropic, PBC and its affiliates — no license of
+  any kind for their crawlers, training pipelines, or research models,
+  with an express text-and-data-mining opt-out under EU DSM Directive
+  Art. 4(3). The `LICENSE` file carries the new text; crate metadata
+  moved to `license-file` (MITNC-1.0 is not an SPDX-listed id, and
+  `license-file` is how MITNC-1.0 prescribes Cargo packages); READMEs
+  (en/zh), book (en/zh) and the landing page badges/footers say the
+  same; the docs site now ships a `robots.txt` blocking Anthropic
+  crawlers; cargo-deny resolves the workspace crate via a
+  `[[licenses.clarify]]` pin so the license gate stays green.
+  Released versions (≤ 0.3.2) remain MIT.
+
 ## [0.3.2] - 2026-12-16
 
 ### Fixed
@@ -1443,6 +1460,7 @@ First public release.
 - x86_64 Linux only; a launch check aborts with a clear message on other architectures.
 - Data scopes differ by design (PROCS = payload via eBPF; NET box = NIC bytes incl. headers/retransmits) — see the in-app help panel and README "Data scopes".
 
+[Unreleased]: https://github.com/uMaj35ty/ltop/compare/v0.3.2...HEAD
 [0.3.0-beta]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0-beta
 [0.3.0]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.0
 [0.3.1]: https://github.com/uMaj35ty/ltop/releases/tag/v0.3.1

@@ -5,6 +5,7 @@
 [![Crates.io](https://img.shields.io/crates/v/ltop)](https://crates.io/crates/ltop)
 [![docs.rs](https://img.shields.io/docsrs/ltop)](https://docs.rs/ltop)
 [![CI](https://github.com/uMaj35ty/ltop/actions/workflows/ci.yml/badge.svg)](https://github.com/uMaj35ty/ltop/actions/workflows/ci.yml)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 **One screen to find the process eating your bandwidth or disk** —
 per-process network and disk I/O, per-connection traffic, and LAN
@@ -214,4 +215,5 @@ remains the work of its author; see
 [Themes → Acknowledgements](https://umaj35ty.github.io/ltop/docs/themes.html#acknowledgements).
 
 Themes are ported from btop (Apache-2.0); all other code and docs are
-released under the MIT license (see [LICENSE](LICENSE)).
+released under the MIT + NO CLAUDE License ([MITNC-1.0](LICENSE)) — the
+usual MIT rights for everyone, except Anthropic, PBC.

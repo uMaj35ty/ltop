@@ -64,7 +64,8 @@ polling, see [AI agents](ai.md)).
 
 ## Status
 
-ltop is MIT-licensed, developed daily on Omarchy (Arch Linux), and verified
+ltop is licensed under MITNC-1.0 (the usual MIT rights except Anthropic),
+developed daily on Omarchy (Arch Linux), and verified
 per release in QEMU/KVM across five Linux distributions plus on macOS
 hardware — see [Compatibility](compat.md). Distribution channels: [Homebrew],
 [crates.io], and [GitHub Releases] tarballs (x86_64 + aarch64); an AUR

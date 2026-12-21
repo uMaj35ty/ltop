@@ -186,5 +186,6 @@ clang 构建照样成功,只有 UDP 计费静默降级。诊断脚本在 `script
 主题的创作者们,另外 31 套来自那里。每一套主题都是其作者的成果;详见
 [主题 → 致谢](https://umaj35ty.github.io/ltop/docs/zh/themes.html#致谢)。
 
-主题移植自 btop(Apache-2.0);其余代码与文档以 MIT 协议发布
+主题移植自 btop(Apache-2.0);其余代码与文档以 MIT + NO CLAUDE 协议
+(MITNC-1.0)发布——常规 MIT 权利授予所有人,唯独排除 Anthropic
 (见 [LICENSE](../LICENSE))。

@@ -17,7 +17,7 @@ mdbook build book -d "$OUT/docs"
 mdbook build book-zh -d "$OUT/docs/zh"
 
 # landing pages (en + zh) + shared screenshots (book chapters reference ../assets/)
-cp website/*.html website/style.css "$OUT/"
+cp website/*.html website/style.css website/robots.txt "$OUT/"
 cp -r assets "$OUT/assets"
 touch "$OUT/.nojekyll"
 

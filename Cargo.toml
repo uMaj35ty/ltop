@@ -3,7 +3,9 @@ name = "ltop"
 version = "0.3.2"
 edition = "2021"
 description = "btop-styled TUI monitoring only local network, LAN neighbours and disk I/O"
-license = "MIT"
+# MITNC-1.0 is not in the SPDX list, so crates.io takes it via license-file
+# (a LicenseRef- id inside `license` is not accepted there)
+license-file = "LICENSE"
 readme = "README.md"
 repository = "https://github.com/uMaj35ty/ltop"
 default-run = "ltop"

@@ -50,7 +50,8 @@
 
 ## 现状
 
-ltop 以 MIT 协议发布，日常开发环境是 Omarchy（Arch Linux），每个 release 在
+ltop 以 MIT + NO CLAUDE 协议（MITNC-1.0，常规 MIT 权利授予除 Anthropic 外的所有人）
+发布，日常开发环境是 Omarchy（Arch Linux），每个 release 在
 QEMU/KVM 的五个发行版加 macOS 实机上验证——见[兼容性](compat.md)。分发渠道:
 [Homebrew]、[crates.io]、[GitHub Releases] tarball（x86_64 + aarch64）；AUR
 `ltop-bin` 打包就绪，等 AUR 开放注册。
