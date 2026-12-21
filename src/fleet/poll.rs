@@ -582,9 +582,12 @@ mod tests {
     fn a_killed_pull_ignores_a_lingering_stderr_holder() {
         // 现实对应:ssh 被杀后,远端拆通道要几百毫秒,stderr 的写端才关。
         // 用一个攥着 stderr 不放的孙子进程模拟(sleep 继承了管道写端,
-        // 父进程被杀后 EOF 迟迟不来):kill 收场必须短等就返回,不能干等
+        // 父进程被杀后 EOF 迟迟不来):kill 收场必须短等就返回,不能干等。
+        // 父进程必须活过 wait_capped 的首次轮询(sleep 30 兜底),否则
+        // try_wait 先看到退出、走自然退出路径 timed_out=false——kill 路径
+        // 只对活着的子进程可达(arm64 CI 装载重,曾抓到过这个窗口)
         let mut c = Command::new("sh")
-            .args(["-c", "sleep 5 2>&1 & kill $$"])
+            .args(["-c", "sleep 5 2>&1 & sleep 30; kill $$"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
