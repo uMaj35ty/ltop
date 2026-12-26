@@ -1,0 +1,16 @@
+# Anthropic crawlers are excluded from this site's content by the
+# MITNC-1.0 license; see LICENSE at the repository root.
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
