@@ -20,6 +20,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `[[licenses.clarify]]` pin so the license gate stays green.
   Released versions (≤ 0.3.2) remain MIT.
 
+## [Unreleased]
+
+### Added
+
+- **Hundred-node fleets: grouping** (0.3.3-beta line). `fleet.conf`
+  gains `group NAME = member...` declarations (exact targets or
+  `prefix*` patterns; same-name lines continue the list; raw lines
+  round-trip through `--save`). With groups resolved, the nodes region
+  renders one box per group — two columns when the region is wide
+  enough, each box with its own title (member count, degraded badge,
+  hidden-row hint), scrollbar and scroll position; sorting applies
+  within a box and selection crosses box boundaries by target anchor.
+  Boxes over 12 members switch to compact columns
+  (name | rx | tx | load bar scaled to the box peak). The SIGMA chart
+  bands switch units too: one band per group (first five named, the
+  rest merged into a dim "other" band), so a hundred machines still
+  read as five colored bands and the per-node status strip doubles as
+  the legend (same-group machines share a color). No `group` lines and
+  fewer than 16 nodes -> the exact single-table rendering as before,
+  byte for byte.
+- **256-node cap with a pull-concurrency gate**: MAX_NODES 64 -> 256;
+  the fork-bomb guard moved from node count to at most 32 in-flight
+  pulls (deferred nodes keep their schedule and start as slots free).
+- **CLI row filters**: `ltop fleet --top N` shows the N highest-rx rows
+  (failed rows sink; truncation announces itself with `+N more`) and
+  `--node PREFIX` filters by target prefix. Display-only: every node is
+  still pulled and alerted on.
+
+### Changed
+
+- Two large UI files were split into module directories as pure code
+  movement (fleet/ui.rs -> fleet/ui/{mod,layout,mouse,modes,chart,
+  nodes,alerts,chrome}; ui/mod.rs -> ui/{layout,tables,widgets,
+  scrollbar,lists,net,lan,disks,conns,procs,footer,popups,detail}) —
+  behavior untouched, gates green.
+
 ## [0.3.2] - 2026-12-16
 
 ### Fixed
