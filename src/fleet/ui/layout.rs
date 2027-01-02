@@ -265,3 +265,102 @@ pub(crate) fn rows_end(off: usize, sel: Option<usize>, len: usize, cap: usize) -
     }
     i
 }
+
+/// 组盒网格:两列(窗口 ≥84 列且 >1 组)或单列,行均分;返回恰好 k 个
+/// 矩形。盒子过矮时组内滚动兜底——百机的可见性优先于单盒行数
+pub(crate) fn group_grid(area: Rect, k: usize) -> Vec<Rect> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let cols = if area.width >= 84 && k > 1 { 2 } else { 1 };
+    let rows = k.div_ceil(cols);
+    let v = Layout::vertical(vec![Constraint::Ratio(1, rows as u32); rows]).split(area);
+    let mut out = Vec::with_capacity(k);
+    for r in 0..rows {
+        let n = if r == rows - 1 { k - r * cols } else { cols };
+        let h = Layout::horizontal(vec![Constraint::Ratio(1, n as u32); n]).split(v[r]);
+        out.extend(h.iter().take(n).copied());
+    }
+    out
+}
+
+/// 一张节点表的滚动几何(targets/off/cap 的统一口径):绘制与鼠标命中
+/// 都从这里拿,不许两处各算各的(fleet 单表版 nodes_geom 的组盒泛化)
+pub(crate) struct PaneGeom {
+    pub len: usize,
+    pub off: usize,
+    pub visible: usize,
+    pub bar: Option<Rect>,
+}
+
+pub(crate) fn pane_geom(
+    targets: &[String],
+    scroll: usize,
+    focused: bool,
+    sel_target: &str,
+    rect: Rect,
+) -> PaneGeom {
+    let len = targets.len();
+    let cap = rows_capacity(rect.height);
+    let sel_local = if focused {
+        targets.iter().position(|t| t == sel_target)
+    } else {
+        None
+    };
+    let off = follow(scroll, sel_local, len, cap);
+    let shown = rows_end(off, sel_local, len, cap);
+    let inner = inner_of(rect).unwrap_or(rect);
+    let visible = shown.saturating_sub(off).max(1);
+    PaneGeom {
+        len,
+        off,
+        visible,
+        bar: scrollbar_col(inner, len, visible),
+    }
+}
+
+/// 第 g 个组盒的行命中:屏内行 → 该盒展示序里的 target(选中行占两行,
+/// 与绘制同一几何)
+pub(crate) fn pane_node_at(ui: &UiState, g: usize, row: u16) -> Option<String> {
+    let p = ui.group_boxes.get(g)?;
+    let inner = inner_of(p.rect)?;
+    if row <= inner.y || row >= inner.bottom() {
+        return None;
+    }
+    let cap = rows_capacity(p.rect.height);
+    let sel_local = if ui.is_focused(BOX_NODES) {
+        p.targets.iter().position(|t| *t == ui.sel_target)
+    } else {
+        None
+    };
+    let shown = rows_end(p.off, sel_local, p.targets.len(), cap);
+    let mut y = inner.y + 1;
+    for (i, t) in p.targets.iter().enumerate().take(shown).skip(p.off) {
+        let h = if Some(i) == sel_local { 2 } else { 1 };
+        if row >= y && row < y + h {
+            return Some(t.clone());
+        }
+        y += h;
+    }
+    None
+}
+
+/// (col,row) → 组盒下标(命中判定:点在盒内)
+pub(crate) fn pane_at(ui: &UiState, col: u16, row: u16) -> Option<usize> {
+    ui.group_boxes.iter().position(|p| {
+        col >= p.rect.x && col < p.rect.right() && row >= p.rect.y && row < p.rect.bottom()
+    })
+}
+
+/// 组盒滚动后的选中跟随(与单表 sel_follows_view 同义,按盒分册):
+/// 视口滚到哪,选中跟到该盒可见首行
+pub(crate) fn sel_follows_pane(ui: &mut UiState, g: usize) {
+    let (off, targets_len) = match (ui.group_scroll.get(g), ui.group_boxes.get(g)) {
+        (Some(o), Some(p)) => (*o, p.targets.len()),
+        _ => return,
+    };
+    let off = off.min(targets_len.saturating_sub(1));
+    if let Some(t) = ui.group_boxes[g].targets.get(off) {
+        ui.sel_target = t.clone();
+    }
+}

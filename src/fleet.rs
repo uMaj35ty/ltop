@@ -1211,7 +1211,7 @@ fn run_tui(
                 return Ok(());
             }
             // 展示序按当前排序模式算;选中/移动都锚定 target 字符串
-            let displayed = ui::sorted_order(&view.order, &view.samples, ui.sort);
+            let displayed = ui::display_order(&view, ui.sort);
             terminal.draw(|f| ui::draw(f, &view, &mut ui, zh))?;
 
             if !crossterm::event::poll(Duration::from_millis(250))? {

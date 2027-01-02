@@ -118,6 +118,12 @@ pub struct UiState {
     pub last_click: Option<(std::time::Instant, u16, u16)>,
     /// nodes 滚动条拖拽中的抓手偏移(滑块行 - 光标行)
     pub sb_drag: Option<u16>,
+    /// 组网格的拖拽盒下标(None = 单表旧路径的拖拽)
+    pub sb_drag_group: Option<usize>,
+    /// 组盒的滚动偏移(与 view.groups 等长,draw 每帧同步)
+    pub group_scroll: Vec<usize>,
+    /// 组盒的一帧矩形与展示序(draw 每帧写入;鼠标命中用)
+    pub group_boxes: Vec<GroupPane>,
     /// 最近一次弹窗矩形(弹窗外点击关闭)
     pub popup_rect: Option<Rect>,
 }
@@ -148,6 +154,9 @@ impl UiState {
             boxes: [None; BOX_COUNT],
             last_click: None,
             sb_drag: None,
+            sb_drag_group: None,
+            group_scroll: Vec::new(),
+            group_boxes: Vec::new(),
             popup_rect: None,
         }
     }
@@ -267,12 +276,22 @@ impl Default for UiState {
 }
 
 /// 事件循环每帧从共享态克隆出的小视图(不持锁绘制)
+/// 组盒的一帧快照(draw 每帧写入;鼠标命中与拖拽的几何事实源)
+#[derive(Clone)]
+pub struct GroupPane {
+    /// 组名(渲染走 title 参数;这个字段给测试断言与将来鼠标提示用)
+    #[allow(dead_code)]
+    pub name: String,
+    pub rect: Rect,
+    /// 本盒展示序(组内排序后)
+    pub targets: Vec<String>,
+    pub off: usize,
+}
+
 pub struct UiView {
     pub order: Vec<String>,
     /// 归组(多盒网格与 Σ 组色带的依据;空 = 单表旧路径,每帧从共享态
-    /// 原样克隆——节点表不变它就不变)。0.3.3-beta:P3 多盒网格接线后
-    /// 拆掉这个 allow
-    #[allow(dead_code)]
+    /// 原样克隆——节点表不变它就不变)
     pub groups: Vec<crate::fleet::cfg::Grouping>,
     pub samples: HashMap<String, NodeSample>,
     /// 每节点 (rx, tx, 拍 ts) 走线,每拍一个样本(堆叠走线的数据源)
@@ -288,6 +307,19 @@ pub struct UiView {
     pub now: u64,
     /// poller 当前的轮询间隔(秒)
     pub interval: u64,
+}
+
+/// 键盘 ↑↓/翻页的扁平展示序:无组 = 全表排序;有组 = 组序拼接组内
+/// 排序(选中跨盒移动的底表;draw 的组网格与它同源,不许两处各排)
+pub(crate) fn display_order(view: &UiView, sort: SortMode) -> Vec<String> {
+    if view.groups.is_empty() {
+        sorted_order(&view.order, &view.samples, sort)
+    } else {
+        view.groups
+            .iter()
+            .flat_map(|g| sorted_order(&g.targets, &view.samples, sort))
+            .collect()
+    }
 }
 
 impl UiView {
@@ -567,6 +599,125 @@ mod tests {
             now: 1005,
             interval: 2,
         }
+    }
+
+    /// 分组视图:mk_view 打底,再挂两组(web: 前半 / db: 后半)
+    fn mk_grouped(n: usize) -> UiView {
+        let mut v = mk_view(n, 0);
+        let half = n / 2;
+        v.groups = vec![
+            crate::fleet::cfg::Grouping {
+                name: "web".into(),
+                targets: (0..half).map(|i| format!("node{i}")).collect(),
+            },
+            crate::fleet::cfg::Grouping {
+                name: "db".into(),
+                targets: (half..n).map(|i| format!("node{i}")).collect(),
+            },
+        ];
+        v
+    }
+
+    #[test]
+    fn group_grid_two_columns_when_wide_one_when_narrow() {
+        let view = mk_grouped(4);
+        // wide 布局:走线横贯在上,nodes 区吃满整窗宽——160 列下两盒并排
+        let mut ui = UiState::new();
+        ui.layout = FleetLayout::Wide;
+        draw_at(160, 40, &view, &mut ui);
+        assert_eq!(ui.group_boxes.len(), 2);
+        let (a, b) = (&ui.group_boxes[0].rect, &ui.group_boxes[1].rect);
+        assert_eq!(a.y, b.y, "宽窗口两列并排");
+        assert!(a.x < b.x);
+        // 60 列:不足两盒的最小宽(44×2),退单列纵排
+        let mut ui = UiState::new();
+        draw_at(60, 30, &view, &mut ui);
+        let (a, b) = (&ui.group_boxes[0].rect, &ui.group_boxes[1].rect);
+        assert!(a.y < b.y, "窄窗口单列纵排");
+    }
+
+    #[test]
+    fn group_boxes_carry_group_names_and_split_members() {
+        let view = mk_grouped(4);
+        let mut ui = UiState::new();
+        let screen = draw_at(120, 30, &view, &mut ui);
+        assert_eq!(ui.group_boxes[0].name, "web");
+        assert_eq!(ui.group_boxes[0].targets, ["node0", "node1"]);
+        assert_eq!(ui.group_boxes[1].targets, ["node2", "node3"]);
+        let joined = screen.join("\n");
+        assert!(joined.contains("web"), "组名上标题");
+        assert!(joined.contains("db"));
+    }
+
+    #[test]
+    fn clicking_the_second_group_box_selects_inside_it() {
+        let view = mk_grouped(4);
+        let mut ui = UiState::new();
+        draw_at(120, 30, &view, &mut ui);
+        // 第二盒(node2/3)里的第一行:盒内 y+2(边框+表头)
+        let p = &ui.group_boxes[1];
+        let (x, y) = (p.rect.x + 2, p.rect.y + 2);
+        on_mouse(&mut ui, &view, &mouse_down(x, y));
+        assert_eq!(ui.focus, BOX_NODES);
+        assert_eq!(ui.sel_target, "node2", "点第二盒选中第二盒的行");
+    }
+
+    #[test]
+    fn keyboard_selection_crosses_group_boxes() {
+        let view = mk_grouped(4);
+        let mut ui = UiState::new();
+        draw_at(120, 30, &view, &mut ui);
+        ui.sel_target = "node1".into();
+        let flat = display_order(&view, ui.sort);
+        assert_eq!(
+            flat,
+            ["node0", "node1", "node2", "node3"],
+            "组序拼接组内排序"
+        );
+        ui.move_selection(&flat, 1);
+        assert_eq!(ui.sel_target, "node2", "选中跨过盒界");
+        draw_at(120, 30, &view, &mut ui);
+        // 选中落进第二盒:第一盒滚动不动,第二盒把选中锚在可见区
+        assert_eq!(ui.group_scroll[0], 0);
+    }
+
+    #[test]
+    fn compact_columns_activate_past_twelve_members() {
+        let mut view = mk_view(15, 0);
+        view.groups = vec![
+            crate::fleet::cfg::Grouping {
+                name: "big".into(),
+                targets: (0..13).map(|i| format!("node{i}")).collect(),
+            },
+            crate::fleet::cfg::Grouping {
+                name: "small".into(),
+                targets: (13..15).map(|i| format!("node{i}")).collect(),
+            },
+        ];
+        let mut ui = UiState::new();
+        let screen = draw_at(120, 50, &view, &mut ui).join("\n");
+        assert!(screen.contains("LOAD"), "13 台的盒切紧凑四列");
+        assert!(
+            ui.group_boxes
+                .iter()
+                .any(|p| p.targets.len() > COMPACT_ROWS),
+            "大盒进紧凑档、小盒维持全列"
+        );
+    }
+
+    #[test]
+    fn wheel_scrolls_only_the_hovered_group_box() {
+        let mut view = mk_grouped(4);
+        // 给 node2(node4 太挤)造一个靠后位置:滚轮下滚第二盒时选中
+        // 移动只发生在第二盒的成员里
+        view.samples.get_mut("node2").unwrap().rx = 5.0;
+        let mut ui = UiState::new();
+        draw_at(120, 30, &view, &mut ui);
+        ui.sel_target = "node2".into();
+        let p = &ui.group_boxes[1];
+        let (x, y) = (p.rect.x + 2, p.rect.y + 2);
+        on_mouse(&mut ui, &view, &wheel(x, y, true));
+        assert_eq!(ui.sel_target, "node3", "滚轮只在悬停盒内移动选中,不跨盒");
     }
 
     fn draw_at(w: u16, h: u16, view: &UiView, ui: &mut UiState) -> Vec<String> {

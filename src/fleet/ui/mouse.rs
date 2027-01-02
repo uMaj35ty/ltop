@@ -16,7 +16,10 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
         MouseEventKind::Down(MouseButton::Left) => {
             ui.last_click = Some((std::time::Instant::now(), col, row));
         }
-        MouseEventKind::Up(MouseButton::Left) => ui.sb_drag = None,
+        MouseEventKind::Up(MouseButton::Left) => {
+            ui.sb_drag = None;
+            ui.sb_drag_group = None;
+        }
         _ => {}
     }
     if let Some(rect) = ui.popup_rect {
@@ -53,6 +56,30 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
     // nodes 滚动条拖拽(抓手在 Down 时记录,Drag 沿途映射回偏移)
     if let MouseEventKind::Drag(MouseButton::Left) = m.kind {
         if let Some(grab) = ui.sb_drag {
+            if let Some(g) = ui.sb_drag_group {
+                // 组盒拖拽:同一套滑块线性映射,写各自盒的滚动槽
+                if let Some(p) = ui.group_boxes.get(g) {
+                    let geom = pane_geom(
+                        &p.targets,
+                        ui.group_scroll[g],
+                        ui.is_focused(BOX_NODES),
+                        &ui.sel_target,
+                        p.rect,
+                    );
+                    if let Some(bar) = geom.bar {
+                        let track = bar.height.saturating_sub(2);
+                        if track > 0 && geom.len > geom.visible {
+                            let thumb =
+                                ((row as i32 + grab as i32 - bar.y as i32 - 1).max(0)) as usize;
+                            let denom = usize::from(track.saturating_sub(1)).max(1);
+                            ui.group_scroll[g] = (thumb * (geom.len - geom.visible) / denom)
+                                .min(geom.len.saturating_sub(geom.visible));
+                            sel_follows_pane(ui, g);
+                        }
+                    }
+                }
+                return;
+            }
             if let Some(outer) = ui.boxes[BOX_NODES].filter(|r| inner_of(*r).is_some()) {
                 let (len, _off, visible, bar) = nodes_geom(ui, view, outer);
                 if let Some(bar) = bar {
@@ -92,8 +119,14 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                 }
                 match idx {
                     BOX_NODES => {
-                        let displayed = sorted_order(&view.order, &view.samples, ui.sort);
-                        ui.move_selection(&displayed, d);
+                        // 组网格:滚轮落在哪个组盒,就只在那个盒内移动选中
+                        if let Some(g) = pane_at(ui, col, row) {
+                            let targets = ui.group_boxes[g].targets.clone();
+                            ui.move_selection(&targets, d);
+                        } else {
+                            let displayed = sorted_order(&view.order, &view.samples, ui.sort);
+                            ui.move_selection(&displayed, d);
+                        }
                     }
                     BOX_ALERTS => ui.move_alert_sel(view, d),
                     _ => {}
@@ -132,6 +165,55 @@ pub fn on_mouse(ui: &mut UiState, view: &UiView, m: &crossterm::event::MouseEven
                 // 命中换算必须在焦点切换**之前**:这次点击才把焦点切到
                 // nodes,先切再算就会拿"持焦"的两行浮层几何,去换算一张
                 // 按"未持焦"单行绘制的表——点行错位一格(tmux 真鼠标实测)
+                if !ui.group_boxes.is_empty() {
+                    // 组网格路由:命中的组盒内做行命中与滚动条交互,写
+                    // 各自盒的滚动槽
+                    let g = pane_at(ui, col, row);
+                    let hit = g.and_then(|gi| pane_node_at(ui, gi, row));
+                    ui.focus = BOX_NODES;
+                    let Some(g) = g else { return };
+                    let p = ui.group_boxes[g].clone();
+                    let geom = pane_geom(
+                        &p.targets,
+                        ui.group_scroll[g],
+                        ui.is_focused(BOX_NODES),
+                        &ui.sel_target,
+                        p.rect,
+                    );
+                    if let Some(bar) = geom.bar {
+                        if col == bar.x {
+                            let thumb = scrollbar_thumb_row(bar, geom.len, geom.off, geom.visible);
+                            let track = bar.height.saturating_sub(2);
+                            let max_off = geom.len.saturating_sub(geom.visible);
+                            if row == bar.y {
+                                ui.group_scroll[g] = geom.off.saturating_sub(geom.visible.max(1));
+                                sel_follows_pane(ui, g);
+                            } else if row >= bar.bottom() - 1 {
+                                ui.group_scroll[g] = (geom.off + geom.visible.max(1)).min(max_off);
+                                sel_follows_pane(ui, g);
+                            } else if row == thumb {
+                                ui.sb_drag = Some(thumb.saturating_sub(row));
+                                ui.sb_drag_group = Some(g);
+                            } else if row > bar.y && row < bar.bottom() - 1 && track > 0 {
+                                let pos = (row - bar.y - 1) as usize;
+                                let denom = usize::from(track.saturating_sub(1)).max(1);
+                                ui.group_scroll[g] =
+                                    (pos * (geom.len - geom.visible) / denom).min(max_off);
+                                sel_follows_pane(ui, g);
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(node) = hit {
+                        let prev = ui.sel_target.clone();
+                        ui.sel_target = node.clone();
+                        if dbl && prev == node {
+                            ui.detail = Some(node);
+                            ui.detail_scroll = 0;
+                        }
+                    }
+                    return;
+                }
                 let hit_node = node_at(ui, view, outer, row);
                 let geom = nodes_geom(ui, view, outer);
                 ui.focus = BOX_NODES;

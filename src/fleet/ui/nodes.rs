@@ -82,8 +82,13 @@ pub(crate) fn table_groups(
     cells: [Span<'static>; 7],
     cols: &[usize; 7],
 ) -> Vec<Vec<Span<'static>>> {
-    cells
-        .into_iter()
+    span_groups(&cells, cols)
+}
+
+/// 列组(任意列数的表格行,纯函数):第 0 列顶格,其余列前留一格
+pub(crate) fn span_groups(spans: &[Span<'static>], cols: &[usize]) -> Vec<Vec<Span<'static>>> {
+    spans
+        .iter()
         .enumerate()
         .map(|(i, c)| {
             let mut g = Vec::with_capacity(2);
@@ -375,9 +380,19 @@ pub(crate) fn selected_lines(
     ]
 }
 
-/// ²nodes:节点表;选中行两行浮层;溢出时右缘画 btop 式滚动条;标题带
-/// 排序模式与 `+N` 隐藏行提示
+/// ²nodes:节点表。无归组 → 单表旧路径(逐字节原样);有归组 → 多盒
+/// 网格(每组一盒,组内排序,`other` 桶殿后),组员 >12 台的盒子自动
+/// 切紧凑四列。选中行两行浮层;溢出时右缘画 btop 式滚动条
 pub(crate) fn draw_nodes(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bool) {
+    if view.groups.is_empty() {
+        draw_nodes_single(f, area, view, ui, zh);
+    } else {
+        draw_nodes_grid(f, area, view, ui, zh);
+    }
+}
+
+/// 单表路径(与拆分前逐字节一致;targets = 全表展示序)
+fn draw_nodes_single(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bool) {
     let focused = ui.is_focused(BOX_NODES);
     let displayed = sorted_order(&view.order, &view.samples, ui.sort);
     let len = displayed.len();
@@ -458,5 +473,278 @@ pub(crate) fn draw_nodes(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiSt
     }
     if let Some(col) = bar {
         draw_scrollbar(f, col, len, off, visible);
+    }
+}
+
+/// 组盒的紧凑阈值:成员超过它就切四列(名称 | rx | tx | 量能条)
+pub(crate) const COMPACT_ROWS: usize = 12;
+
+/// 组盒标题(动态名走 title_line 本体,装不下先丢脚注再截名)
+fn group_title(
+    area: Rect,
+    name: &str,
+    n: usize,
+    warn: usize,
+    hidden: usize,
+    focused: bool,
+) -> Line<'static> {
+    let mut pieces: Vec<Vec<Span<'static>>> = vec![vec![text_s(format!("{n}台"))]];
+    if warn > 0 {
+        pieces.push(vec![alert_s(&format!("⚠{warn}"))]);
+    }
+    if hidden > 0 {
+        pieces.push(vec![text_s(format!("+{hidden}"))]);
+    }
+    let room = usize::from(area.width).saturating_sub(2);
+    let mut word = name.to_string();
+    loop {
+        let t = title_line(
+            BOX_NODES + 1,
+            &word,
+            '\0',
+            pieces.clone(),
+            border_lan(),
+            focused,
+        );
+        if pieces.is_empty() || line_w(&t) <= room || word.is_empty() {
+            return t;
+        }
+        if !pieces.is_empty() {
+            pieces.pop();
+        } else {
+            let _ = word.pop();
+        }
+    }
+}
+
+/// 量能条(紧凑行末列):rx 相对本盒峰值的分档块字符;零速空白
+fn load_bar(rx: f64, peak: f64) -> Span<'static> {
+    if peak <= 0.0 || rx <= 0.0 {
+        return Span::raw(" ");
+    }
+    let lvl = ((rx / peak) * 8.0).ceil().clamp(1.0, 8.0) as usize;
+    let chars = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+    Span::styled(
+        chars[lvl - 1].to_string(),
+        Style::new().fg(download().at(0.5)),
+    )
+}
+
+/// 紧凑四列:名称吃余量,rx/tx 精确,量能条 8 格
+fn compact_cols(table_w: u16) -> [usize; 4] {
+    let fixed = 10 + 10 + 8 + 3;
+    let name = usize::from(table_w).saturating_sub(fixed).max(10);
+    [name, 10, 10, 8]
+}
+
+/// 紧凑行的表头
+fn compact_header(cols: &[usize; 4]) -> Vec<Span<'static>> {
+    ["NODE", "RX/S", "TX/S", "LOAD"]
+        .iter()
+        .enumerate()
+        .map(|(i, h)| Span::styled(pad(h, cols[i]), dim().add_modifier(Modifier::BOLD)))
+        .collect()
+}
+
+/// 组网格:每组一盒。组序 = 声明序(other 殿后);两列网格(每盒至少
+/// 44 列)或单列;盒子过矮(<5 行)时组内滚动兜底,盒数多就挤——
+/// 百机的可见性优先于单盒行数
+fn draw_nodes_grid(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, zh: bool) {
+    let panes: Vec<(String, Vec<String>)> = view
+        .groups
+        .iter()
+        .map(|g| {
+            (
+                g.name.clone(),
+                sorted_order(&g.targets, &view.samples, ui.sort),
+            )
+        })
+        .collect();
+    ui.group_scroll.clear();
+    ui.group_scroll.resize(panes.len(), 0);
+    let rects = group_grid(area, panes.len());
+    ui.group_boxes.clear();
+    for i in 0..panes.len() {
+        let (name, targets) = &panes[i];
+        let rect = &rects[i];
+        let focused = ui.is_focused(BOX_NODES);
+        let sel_here = focused && targets.contains(&ui.sel_target);
+        let sel_local = if sel_here {
+            targets.iter().position(|t| *t == ui.sel_target)
+        } else {
+            None
+        };
+        let cap = rows_capacity(rect.height);
+        let off = follow(ui.group_scroll[i], sel_local, targets.len(), cap);
+        ui.group_scroll[i] = off;
+        let shown = rows_end(off, sel_local, targets.len(), cap);
+        let warn = targets
+            .iter()
+            .filter(|t| {
+                view.samples
+                    .get(*t)
+                    .is_some_and(|s| s.degraded.is_some() || s.error.is_some())
+            })
+            .count();
+        let hidden = targets.len().saturating_sub(shown);
+        ui.group_boxes.push(crate::fleet::ui::GroupPane {
+            name: name.clone(),
+            rect: *rect,
+            targets: targets.clone(),
+            off,
+        });
+        let compact = targets.len() > COMPACT_ROWS;
+        let title = group_title(*rect, name, targets.len(), warn, hidden, focused);
+        let pv = PaneView {
+            targets,
+            off,
+            sel_local,
+            shown,
+            compact,
+        };
+        draw_nodes_pane(f, *rect, view, ui, zh, &pv, title);
+    }
+}
+
+/// 一张节点表的绘制输入(几何由调用方按 pane_geom 同一口径算好,与
+/// 命中换算共享,不许两处各算各的)
+struct PaneView<'a> {
+    targets: &'a [String],
+    off: usize,
+    sel_local: Option<usize>,
+    shown: usize,
+    compact: bool,
+}
+
+/// 一张节点表(单表整区或组盒):cols 由 compact 决定,行渲染与选中
+/// 浮层共用同一套几何
+fn draw_nodes_pane(
+    f: &mut Frame,
+    area: Rect,
+    view: &UiView,
+    ui: &UiState,
+    zh: bool,
+    pane: &PaneView<'_>,
+    title: Line<'static>,
+) {
+    let focused = ui.is_focused(BOX_NODES);
+    let targets = pane.targets;
+    let len = targets.len();
+    let inner = box_frame(f, area, title, border_lan(), focused);
+    if inner.width < 4 || inner.height < 2 {
+        return;
+    }
+    let visible = pane.shown.saturating_sub(pane.off).max(1);
+    let bar = scrollbar_col(inner, len, visible);
+    let table_w = inner.width - u16::from(bar.is_some());
+    let width = table_w as usize;
+    let row = |y: u16| Rect {
+        x: inner.x,
+        y,
+        width: table_w,
+        height: 1,
+    };
+    let mut sel_rect = None;
+    if pane.compact {
+        let cols = compact_cols(table_w);
+        f.render_widget(
+            Paragraph::new(clip_groups(
+                span_groups(&compact_header(&cols), &cols),
+                width,
+            )),
+            row(inner.y),
+        );
+        // 本盒峰值(量能条标尺):成功样本里最大的 rx
+        let peak = targets
+            .iter()
+            .filter_map(|t| view.samples.get(t))
+            .filter(|s| s.error.is_none())
+            .map(|s| s.rx)
+            .fold(0.0, f64::max);
+        let mut y = inner.y + 1;
+        for (i, t) in targets.iter().enumerate().take(pane.shown).skip(pane.off) {
+            if Some(i) == pane.sel_local {
+                sel_rect = overlay_rect(inner, y);
+                y += 2;
+            } else {
+                let s = view.samples.get(t);
+                let (rx, tx) = s
+                    .map(|s| (fmt_speed(s.rx), fmt_speed(s.tx)))
+                    .unwrap_or(("…".into(), String::new()));
+                let bar_rx = s.map(|s| s.rx).unwrap_or(0.0);
+                let name = match s.and_then(|s| s.degraded.as_ref()) {
+                    Some(_) => format!("{t} ⚠"),
+                    None if s.is_none() => format!("{t} …"),
+                    None => t.clone(),
+                };
+                let spans = vec![
+                    Span::styled(pad(&name, cols[0]), text()),
+                    Span::styled(pad(&rx, cols[1]), Style::new().fg(download().at(0.5))),
+                    Span::styled(pad(&tx, cols[2]), Style::new().fg(upload().at(0.5))),
+                    load_bar(bar_rx, peak),
+                ];
+                f.render_widget(
+                    Paragraph::new(clip_groups(span_groups(&spans, &cols), width)),
+                    row(y),
+                );
+                y += 1;
+            }
+            if y >= inner.bottom() {
+                break;
+            }
+        }
+        if let (Some(r), Some(si)) = (sel_rect, pane.sel_local) {
+            if let Some(t) = targets.get(si) {
+                let w = r.width.saturating_sub(1) as usize;
+                let cols7 = node_cols(u16::try_from(w).unwrap_or(u16::MAX));
+                draw_selected(f, r, selected_lines(view, t, &cols7, w, zh));
+            }
+        }
+        if let Some(col) = bar {
+            draw_scrollbar(f, col, len, pane.off, visible);
+        }
+        return;
+    }
+    let cols = node_cols(table_w);
+    let mut header =
+        NODE_HEADERS.map(|h| Span::styled(h.to_string(), dim().add_modifier(Modifier::BOLD)));
+    if cols[6] < NODE_HEADERS[6].len() {
+        header[6] = Span::styled(
+            if cols[6] >= 3 {
+                "TOP".to_string()
+            } else {
+                String::new()
+            },
+            dim().add_modifier(Modifier::BOLD),
+        );
+    }
+    f.render_widget(
+        Paragraph::new(clip_groups(table_groups(header, &cols), width)),
+        row(inner.y),
+    );
+    let mut y = inner.y + 1;
+    for (i, t) in targets.iter().enumerate().take(pane.shown).skip(pane.off) {
+        if Some(i) == pane.sel_local {
+            sel_rect = overlay_rect(inner, y);
+            y += 2;
+        } else {
+            f.render_widget(
+                Paragraph::new(node_line(view.samples.get(t), t, &cols, width)),
+                row(y),
+            );
+            y += 1;
+        }
+        if y >= inner.bottom() {
+            break;
+        }
+    }
+    if let (Some(r), Some(si)) = (sel_rect, pane.sel_local) {
+        if let Some(t) = targets.get(si) {
+            let w = r.width.saturating_sub(1) as usize;
+            draw_selected(f, r, selected_lines(view, t, &cols, w, zh));
+        }
+    }
+    if let Some(col) = bar {
+        draw_scrollbar(f, col, len, pane.off, visible);
     }
 }
