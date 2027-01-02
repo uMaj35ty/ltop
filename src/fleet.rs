@@ -432,6 +432,10 @@ pub struct FleetOpts {
     pub interval: Option<u64>,
     pub timeout: Option<u64>,
     pub save: bool,
+    /// CLI 表只看 rx 最高的 N 行(百机下 head 脚本的带宽阀);None = 全表
+    pub top: Option<usize>,
+    /// CLI 表只看 target 以它开头的行;None = 不过滤
+    pub node: Option<String>,
 }
 
 /// --host/--cmd 会原样写进 fleet.conf:控制字符(换行/回车/NUL)能凭一次
@@ -485,6 +489,8 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
     let mut interval = None;
     let mut timeout = None;
     let mut save = false;
+    let mut top = None;
+    let mut node = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -649,6 +655,27 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
                 );
                 i += 1;
             }
+            "--top" => {
+                top = Some(
+                    args.get(i + 1)
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&n| n > 0)
+                        .context(crate::pick_s(
+                            zh,
+                            "--top needs a positive row count",
+                            "--top 需要一个正整数行数",
+                        ))?,
+                );
+                i += 1;
+            }
+            "--node" => {
+                let v = args
+                    .get(i + 1)
+                    .context(crate::pick_s(zh, "--node needs a prefix", "--node 需要一个前缀"))?;
+                reject_control_chars(v)?;
+                node = Some(v.clone());
+                i += 1;
+            }
             a if a.starts_with('-') => {
                 bail!("ltop fleet: unknown option {a} (try --help)");
             }
@@ -674,6 +701,8 @@ pub fn parse_args(args: &[String]) -> Result<Option<FleetOpts>> {
         interval,
         timeout,
         save,
+        top,
+        node,
     }))
 }
 
@@ -926,6 +955,7 @@ pub fn run(args: &[String]) -> Result<()> {
             opts.once,
             conf.alerts,
             groupings,
+            (opts.top, opts.node),
         )
     }
 }
@@ -954,6 +984,7 @@ fn run_cli(
     once: bool,
     alert_rules: Vec<alerts::AlertRule>,
     groups: Vec<cfg::Grouping>,
+    cli: (Option<usize>, Option<String>),
 ) -> Result<()> {
     if once {
         let mut state = FleetShared::new(&nodes, groups);
@@ -981,7 +1012,7 @@ fn run_cli(
             &mut out,
             "\n[t+{now}] round {}\n{}{}",
             state.round,
-            render(&state, zh),
+            render(&state, zh, &cli),
             render_alerts(&state, zh)
         )
         .is_ok()
@@ -1012,7 +1043,7 @@ fn run_cli(
     let on_tick = move |events: Vec<alerts::AlertEvent>| {
         let (round, table, tail) = {
             let g = shared_for_tick.lock().unwrap_or_else(|e| e.into_inner());
-            (g.round, render(&g, zh), render_alerts(&g, zh))
+            (g.round, render(&g, zh, &cli), render_alerts(&g, zh))
         };
         for ev in events {
             if !report_event(ev, zh) {
@@ -1398,7 +1429,7 @@ fn pad_w(s: &str, w: usize) -> String {
 }
 
 /// CLI 总览表(非 tty 形态)。远端字符串全部 sanitize 后才落表。
-fn render(state: &FleetShared, zh: bool) -> String {
+fn render(state: &FleetShared, zh: bool, cli: &(Option<usize>, Option<String>)) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "{} {:>10} {:>10} {:>10} {:>6} {:>6}  {}\n",
@@ -1410,7 +1441,9 @@ fn render(state: &FleetShared, zh: bool) -> String {
         "ms",
         "top talker"
     ));
-    for target in &state.order {
+    let rows = cli_rows(&state.order, &state.samples, cli.clone());
+    let total = rows.len();
+    for target in rows {
         // node 列全行统一用 target(fleet.conf 里的身份,与 TUI 节点表、
         // 告警键 "rule@target"、--save 语义同锚):成功/失败/未回三种轮
         // 次一行一个名字,脚本按 target grep 全行可命中。不放 hostname:
@@ -1461,13 +1494,120 @@ fn render(state: &FleetShared, zh: bool) -> String {
             }
         }
     }
+    if let Some(n) = cli.0 {
+        let hidden = state.order.len().saturating_sub(total);
+        if hidden > 0 {
+            out.push_str(&format!(
+                "{}\n",
+                crate::pick_s(
+                    zh,
+                    &format!("… +{hidden} more (top {n} by rx; --node filters first)"),
+                    &format!("… 还有 {hidden} 行未显示(按 rx 取前 {n};--node 先过滤)"),
+                )
+            ));
+        }
+    }
     let _ = zh;
     out
 }
 
+/// CLI 表的行裁剪:`--node 前缀` 先过滤(身份锚定不变),`--top N` 再按
+/// rx 降序截前 N。失败/未回行没有速率可排,沉底——但告警语义由
+/// render_alerts 的尾部独立承担,不因 top 丢失
+fn cli_rows<'a>(
+    order: &'a [String],
+    samples: &HashMap<String, NodeSample>,
+    (top, prefix): (Option<usize>, Option<String>),
+) -> Vec<&'a String> {
+    let mut rows: Vec<&String> = order
+        .iter()
+        .filter(|t| prefix.as_deref().is_none_or(|p| t.starts_with(p)))
+        .collect();
+    if let Some(n) = top {
+        rows.sort_by(|a, b| {
+            let rx = |t: &String| {
+                samples
+                    .get(t)
+                    .map(|s| if s.error.is_none() { s.rx } else { 0.0 })
+                    .unwrap_or(0.0)
+            };
+            rx(b)
+                .partial_cmp(&rx(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        rows.truncate(n);
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn mk_state(n: usize) -> FleetShared {
+        let nodes: Vec<cfg::NodeCfg> = (0..n)
+            .map(|i| cfg::NodeCfg::ssh(&format!("host{i}")))
+            .collect();
+        FleetShared::new(&nodes, Vec::new())
+    }
+
+    fn beat(st: &mut FleetShared, t: &str, rx: f64) {
+        let raw = crate::snapshot::Snapshot::default();
+        st.commit(
+            poll::NodeRound {
+                sample: model::aggregate(t, &raw, 1),
+                raw: None,
+            },
+            1,
+        );
+        if let Some(s) = st.samples.get_mut(t) {
+            s.rx = rx;
+        }
+    }
+
     #[test]
+    fn cli_rows_filter_prefix_then_top_by_rx() {
+        let mut st = mk_state(5);
+        for (i, t) in st.order.clone().iter().enumerate() {
+            let t = t.clone();
+            // rx 峰值故意放在声明序尾部:top 必须按速率而不是声明序
+            let rx = if i == 4 { 500.0 } else { 10.0 * (i + 1) as f64 };
+            beat(&mut st, &t, rx);
+        }
+        let rows = cli_rows(&st.order, &st.samples, (None, Some("host".into())));
+        assert_eq!(rows.len(), 5, "前缀命中全员");
+        let rows = cli_rows(&st.order, &st.samples, (None, Some("host1".into())));
+        assert_eq!(rows, [&"host1".to_string()][..], "前缀过滤");
+        // --top 2:按 rx 降序 = host4(500) + host3(40)
+        let rows = cli_rows(&st.order, &st.samples, (Some(2), None));
+        assert_eq!(rows, [&"host4".to_string(), &"host3".to_string()][..]);
+    }
+
+    #[test]
+    fn top_truncation_hides_rows_but_says_so() {
+        let mut st = mk_state(3);
+        let order = st.order.clone();
+        for t in &order {
+            beat(&mut st, t, 10.0);
+        }
+        if let Some(s) = st.samples.get_mut("host0") {
+            s.error = Some(
+                model::failed("host0", "boom".into())
+                    .error
+                    .expect("failed has error"),
+            );
+        }
+        // --top 2:失败行没有速率,沉底被截;截断必须说话(+N),不许假装全表
+        let rows = cli_rows(&st.order, &st.samples, (Some(2), None));
+        assert!(!rows.iter().any(|t| **t == "host0"), "失败行沉底");
+        let out = render(&st, false, &(Some(2), None));
+        assert!(out.contains("+1 more"), "截断行数要显式说出来");
+        let out = render(&st, false, &(None, None));
+        assert!(out.contains("host0"), "不带 --top 时全表原样");
+    }
+
+    #[test]
+
     fn http_node_without_token_is_rejected_before_any_save() {
         let nodes = vec![cfg::NodeCfg::ssh("a"), {
             let mut n = cfg::NodeCfg::ssh("b");
@@ -1483,8 +1623,6 @@ mod tests {
         ok.token = Some("abcd".into());
         assert!(ensure_http_tokens(&[ok], false).is_ok());
     }
-
-    use super::*;
 
     fn arglist(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -1753,7 +1891,7 @@ mod tests {
             }],
             1,
         );
-        let out = render(&sh, false);
+        let out = render(&sh, false, &(None, None));
         assert!(!out.contains('\x1b'), "控制符必须被剥掉:{out:?}");
         assert!(out.contains("sneaky"), "top talker 名字要出现(sanitize 后)");
         // 远端 hostname 不进 CLI 表的 node 列(target 全行统一):控制符
@@ -1765,7 +1903,7 @@ mod tests {
     fn render_shows_pending_placeholder_before_first_round() {
         let nodes = vec![cfg::NodeCfg::ssh("nas")];
         let sh = FleetShared::new(&nodes, Vec::new());
-        let out = render(&sh, false);
+        let out = render(&sh, false, &(None, None));
         assert!(out.contains("nas"), "首帧前节点就要在表上: {out:?}");
     }
 
@@ -1789,7 +1927,7 @@ mod tests {
             }],
             2,
         );
-        let out = render(&sh, false);
+        let out = render(&sh, false, &(None, None));
         for (k, line) in out.lines().skip(1).enumerate() {
             assert!(
                 line.contains("alias"),
@@ -1802,7 +1940,7 @@ mod tests {
         }
         // 未回过的节点同样是 target
         let sh = FleetShared::new(&[cfg::NodeCfg::ssh("never-up")], Vec::new());
-        let out = render(&sh, false);
+        let out = render(&sh, false, &(None, None));
         assert!(
             out.lines().nth(1).unwrap().contains("never-up"),
             "未回过的节点显示 target: {out:?}"
@@ -1830,7 +1968,7 @@ mod tests {
             ],
             1,
         );
-        let out = render(&sh, false);
+        let out = render(&sh, false, &(None, None));
         let bad_row = out.lines().nth(1).unwrap();
         assert!(bad_row.contains("bad ⚠"), "降级行要有标记: {bad_row:?}");
         assert!(

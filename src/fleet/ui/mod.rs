@@ -2300,7 +2300,11 @@ mod tests {
             for k in ["Tab", "1-3", "z", "space", "h / ?", "q", "esc", "- / +"] {
                 assert!(keys.iter().any(|x| x == k), "{k} 缺失");
             }
-            assert_eq!(help_notes(zh).len(), 5);
+            assert_eq!(
+                help_notes(zh).len(),
+                6,
+                "加了 --top/--node 提示,清单要跟着长"
+            );
         }
     }
 

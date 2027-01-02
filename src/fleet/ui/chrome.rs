@@ -250,8 +250,13 @@ pub fn help_rows(zh: bool) -> Vec<(String, String)> {
         ),
         (
             "s",
-            "cycle order: cfg → rx → tx → procs → conns",
-            "排序循环:cfg → rx → tx → procs → conns",
+            "cycle order: cfg → rx → tx → procs → conns (within each group box)",
+            "排序循环:cfg → rx → tx → procs → conns(组盒内生效)",
+        ),
+        (
+            "groups",
+            "fleet.conf `group NAME = member...` → one box per group; >12 members switch to compact columns",
+            "fleet.conf `group 名字 = 成员...` → 每组一盒;成员 >12 台自动切紧凑列",
         ),
         (
             "enter",
@@ -300,6 +305,10 @@ pub fn help_notes(zh: bool) -> Vec<String> {
         (
             "set a node up: ltop fleet setup <target>",
             "配置节点:ltop fleet setup <目标>",
+        ),
+        (
+            "CLI tables take --top N (highest rx) and --node prefix",
+            "CLI 表支持 --top N(rx 最高)与 --node 前缀过滤",
         ),
         (
             "a failed row blanks its numbers and says why; enter shows its last good snapshot",
