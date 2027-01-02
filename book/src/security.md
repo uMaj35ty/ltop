@@ -79,7 +79,9 @@ will be added.
   echoed raw. `fleet.conf` is written 0600 (it reveals LAN topology);
   ControlMaster sockets live under `XDG_RUNTIME_DIR` (macOS, which has
   none, falls back to the per-user TMPDIR — same 0700 dir, 0600 socket).
-- Node count is capped at 64.
+- The node table is capped at 256, and pulls are additionally capped at
+  32 in flight — a hand-edited 256-line fleet.conf cannot become a
+  process storm.
 - **`ltop serve` adds exactly one credential**: a 128-bit Bearer token,
   stored 0600 at `~/.local/state/ltop/serve-token`, and node targets may
   not start with `-` (a dash-prefixed target would be parsed by ssh as

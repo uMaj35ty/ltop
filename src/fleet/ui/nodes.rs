@@ -560,8 +560,11 @@ fn draw_nodes_grid(f: &mut Frame, area: Rect, view: &UiView, ui: &mut UiState, z
             )
         })
         .collect();
-    ui.group_scroll.clear();
-    ui.group_scroll.resize(panes.len(), 0);
+    // 组数变了(改 conf 重启)才重置;常规帧保留各盒滚动位——清零会让
+    // 非选中盒每帧跳回盒顶(评审轮实指)
+    if ui.group_scroll.len() != panes.len() {
+        ui.group_scroll = vec![0; panes.len()];
+    }
     let rects = group_grid(area, panes.len());
     ui.group_boxes.clear();
     for i in 0..panes.len() {

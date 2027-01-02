@@ -442,15 +442,14 @@ impl FleetConf {
                 }
             }
             k if k.starts_with("group ") => {
-                let name = k[6..].trim();
+                // 名字容忍手滑的包裹引号(`group "lab" = ...`);剥完为空
+                // 走 bad_groups 的既有拒绝路径
+                let name = k[6..].trim().trim_matches('"');
                 let members: Vec<&str> = plain.split_whitespace().collect();
                 // 成员合法性:非空 token;`-` 开头(ssh 选项注入)连通配
                 // 形式一起拒;通配剥掉尾部 `*` 后按 target 规则验
-                let member_ok = |m: &str| {
-                    !m.is_empty()
-                        && m.len() >= 2
-                        && !NodeCfg::target_rejected(m.trim_end_matches('*'))
-                };
+                let member_ok =
+                    |m: &str| !m.is_empty() && !NodeCfg::target_rejected(m.trim_end_matches('*'));
                 if name.is_empty()
                     || members.is_empty()
                     || name == OTHER_GROUP

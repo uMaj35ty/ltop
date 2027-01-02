@@ -1441,7 +1441,7 @@ fn render(state: &FleetShared, zh: bool, cli: &(Option<usize>, Option<String>)) 
         "ms",
         "top talker"
     ));
-    let rows = cli_rows(&state.order, &state.samples, cli.clone());
+    let (rows, matched) = cli_rows(&state.order, &state.samples, cli.clone());
     let total = rows.len();
     for target in rows {
         // node 列全行统一用 target(fleet.conf 里的身份,与 TUI 节点表、
@@ -1495,7 +1495,9 @@ fn render(state: &FleetShared, zh: bool, cli: &(Option<usize>, Option<String>)) 
         }
     }
     if let Some(n) = cli.0 {
-        let hidden = state.order.len().saturating_sub(total);
+        // 隐藏数 = 前缀过滤后仍被 --top 截掉的行(--node 滤掉的行不算
+        // "more":用户显式说不要它们)
+        let hidden = matched.saturating_sub(total);
         if hidden > 0 {
             out.push_str(&format!(
                 "{}\n",
@@ -1518,11 +1520,12 @@ fn cli_rows<'a>(
     order: &'a [String],
     samples: &HashMap<String, NodeSample>,
     (top, prefix): (Option<usize>, Option<String>),
-) -> Vec<&'a String> {
+) -> (Vec<&'a String>, usize) {
     let mut rows: Vec<&String> = order
         .iter()
         .filter(|t| prefix.as_deref().is_none_or(|p| t.starts_with(p)))
         .collect();
+    let matched = rows.len();
     if let Some(n) = top {
         rows.sort_by(|a, b| {
             let rx = |t: &String| {
@@ -1537,7 +1540,7 @@ fn cli_rows<'a>(
         });
         rows.truncate(n);
     }
-    rows
+    (rows, matched)
 }
 
 #[cfg(test)]
@@ -1574,12 +1577,13 @@ mod tests {
             let rx = if i == 4 { 500.0 } else { 10.0 * (i + 1) as f64 };
             beat(&mut st, &t, rx);
         }
-        let rows = cli_rows(&st.order, &st.samples, (None, Some("host".into())));
+        let (rows, _) = cli_rows(&st.order, &st.samples, (None, Some("host".into())));
         assert_eq!(rows.len(), 5, "前缀命中全员");
-        let rows = cli_rows(&st.order, &st.samples, (None, Some("host1".into())));
+        let (rows, matched) = cli_rows(&st.order, &st.samples, (None, Some("host1".into())));
         assert_eq!(rows, [&"host1".to_string()][..], "前缀过滤");
         // --top 2:按 rx 降序 = host4(500) + host3(40)
-        let rows = cli_rows(&st.order, &st.samples, (Some(2), None));
+        let (rows, matched) = cli_rows(&st.order, &st.samples, (Some(2), None));
+        assert_eq!(matched, 5, "过滤后总数(top 之前的口径)");
         assert_eq!(rows, [&"host4".to_string(), &"host3".to_string()][..]);
     }
 
@@ -1598,8 +1602,9 @@ mod tests {
             );
         }
         // --top 2:失败行没有速率,沉底被截;截断必须说话(+N),不许假装全表
-        let rows = cli_rows(&st.order, &st.samples, (Some(2), None));
+        let (rows, matched) = cli_rows(&st.order, &st.samples, (Some(2), None));
         assert!(!rows.iter().any(|t| **t == "host0"), "失败行沉底");
+        assert_eq!(matched, 3, "过滤后的总数与 top 无关");
         let out = render(&st, false, &(Some(2), None));
         assert!(out.contains("+1 more"), "截断行数要显式说出来");
         let out = render(&st, false, &(None, None));

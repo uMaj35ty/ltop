@@ -803,6 +803,73 @@ mod tests {
     }
 
     #[test]
+    fn nine_alive_nodes_fall_back_to_the_sigma_line() {
+        // 无归组且 >8 台存活:回落纯 Σ 线(单表时代口径;P5 重构一度
+        // 弄丢,评审轮钉死)。8 台正好在线上,不回落
+        let mk = |n: usize| {
+            let order: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
+            let mut samples = HashMap::new();
+            for name in &order {
+                samples.insert(
+                    name.clone(),
+                    model::aggregate(name, &model::fixture::snap("h", 10.0, 5.0), 1),
+                );
+            }
+            UiView {
+                order,
+                samples,
+                ..UiView::empty()
+            }
+        };
+        let width = 20;
+        let grid = vec![0u64, 1];
+        assert!(
+            stack_bands(&mk(9), &grid, &[]).is_none(),
+            ">8 台存活必须回落"
+        );
+        assert!(stack_bands(&mk(8), &grid, &[]).is_some(), "8 台仍在色带档");
+        let _ = width;
+    }
+
+    #[test]
+    fn group_box_scroll_survives_when_selection_lives_elsewhere() {
+        // 大盒溢出(20 台 vs 盒内 ~11 行)滚到中部,选中切去小盒:再画
+        // 一帧,大盒滚动位必须保住——旧实现每帧清零 group_scroll,非
+        // 选中盒永远跳回盒顶(评审轮实指)
+        let mut view = mk_view(22, 0);
+        view.groups = vec![
+            crate::fleet::cfg::Grouping {
+                name: "big".into(),
+                targets: (0..20).map(|i| format!("node{i}")).collect(),
+            },
+            crate::fleet::cfg::Grouping {
+                name: "small".into(),
+                targets: (20..22).map(|i| format!("node{i}")).collect(),
+            },
+        ];
+        let mut ui = UiState::new();
+        ui.layout = FleetLayout::Wide;
+        draw_at(120, 26, &view, &mut ui);
+        assert!(ui.group_scroll[0] == 0);
+        // 滚动大盒:滚轮把选中带进大盒并下移,溢出建立
+        // 选中直接钉到大盒视口之外(索引 13 > cap ~11):follow 会把
+        // 滚动位带到 2+,这是「有滚动位」的确定性建立方式(滚轮要滚
+        // 十几格才到,别在测试里数次数)
+        ui.sel_target = "node13".into();
+        draw_at(120, 26, &view, &mut ui);
+        let scrolled = ui.group_scroll[0];
+        assert!(scrolled > 0, "视口外的选中要先建立滚动位");
+        // 选中切到小盒(点小盒)
+        let (qx, qy) = (ui.group_boxes[1].rect.x + 2, ui.group_boxes[1].rect.y + 2);
+        on_mouse(&mut ui, &view, &mouse_down(qx, qy));
+        draw_at(120, 26, &view, &mut ui);
+        assert_eq!(
+            ui.group_scroll[0], scrolled,
+            "选中去了别盒,本盒滚动位不许被清"
+        );
+    }
+
+    #[test]
     fn group_bands_merge_overflow_into_dim() {
         // 7 组:前 5 具名取身份色,第 6/7 组合成 dim 段
         let mut view = hist_view(|i| 100.0 + i as f64, |i| (1000 + i * 5) as u64, 6, 5);
