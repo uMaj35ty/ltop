@@ -183,14 +183,17 @@ pub(crate) const STACK_FALLBACK_NODES: usize = 8;
 /// 节点身份色(堆叠段与状态条图例共用,按存活序取模;TX 图同色——
 /// 色标的是节点不是方向)。五档取主题里**色相相距最远**的五族,且
 /// 相邻两台绝不落在同一暖色系:绿 → 紫 → 橙 → 青 → 红(最常见的
-/// 两台 = 绿 vs 紫,一眼分开);渐变色推到最饱和的一档,不留淡
+/// 两台 = 绿 vs 紫,一眼分开)。第一档必须取 download 渐变的**起点**:
+/// 终点会被主题拖向黄/青(omarchy 的 download 终点=黄,与 Σ 行头、
+/// 亮值文字同族——0.3.3-beta 的百机截图实证:五段里黄占 93% 的点,
+/// 整幅图糊成一个颜色),起点按"低载=绿"的语义守得住
 pub(crate) fn band_color(i: usize) -> Color {
     match i % 5 {
-        0 => download().at(1.0),
+        0 => download().at(0.0),
         1 => border_net(),
         2 => upload().at(1.0),
-        3 => border_disk(),
-        _ => accent(),
+        3 => accent(),
+        _ => alert_end(),
     }
 }
 
@@ -290,6 +293,10 @@ pub(crate) fn stack_bands(
     // "其他"段(dim),与单表时代的口径同构
     if !view.groups.is_empty() {
         return Some(group_bands(view, grid, cuts, &alive));
+    }
+    // 无归组:>8 台存活回落纯 Σ 线(P5 重构时一度弄丢,单表时代口径)
+    if alive.len() > STACK_FALLBACK_NODES {
+        return None;
     }
     // 段序 = 声明序,跨拍固定(流量排名逐拍重排会让色带上下跳,时序没法
     // 读;面积图的正统语义就是固定层序 + 段厚表份额)。>5 台时声明序前

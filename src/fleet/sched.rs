@@ -111,6 +111,10 @@ pub struct Sched {
     next_tick: Instant,
     interval: u64,
     paused: bool,
+    /// 并发闸的轮转扫描起点:每格从上次发完的位置继续,声明序靠前的
+    /// 节点拉完再到期也抢不走后面节点的槽位(否则百机下恰好前 64 台
+    /// 永远在线、后面的饿死——0.3.3-beta 冒烟实测)
+    scan_cursor: usize,
 }
 
 impl Sched {
@@ -154,6 +158,7 @@ impl Sched {
             next_tick: start + Duration::from_secs(interval),
             interval,
             paused: false,
+            scan_cursor: 0,
         }
     }
 
@@ -228,13 +233,19 @@ impl Sched {
     fn spawn_due(&mut self, now: Instant, interval: Duration) {
         let tick_at = self.next_tick;
         // 并发闸:在飞 + 本格已起 ≤ MAX_INFLIGHT。被闸住的节点排期原样
-        // 保留(wait_left 仍 ≤ 0),下一格收割腾出空位就从它继续——按
-        // 声明序公平补位,不饿后来的 kick
+        // 保留(wait_left 仍 ≤ 0),下一格收割腾出空位就从它继续。扫描
+        // 从轮转游标开始——固定从 0 号起扫的话,声明序靠前的节点拉完
+        // 马上又到期,槽位永远被它们占满,靠后的节点饿死(百机实测:
+        // 恰好前 64 台在线);轮转一圈人人有份
         let mut inflight = self.slots.iter().filter(|s| s.handle.is_some()).count();
-        for s in &mut self.slots {
+        let n = self.slots.len();
+        let mut last_spawned = None;
+        for k in 0..n {
             if inflight >= MAX_INFLIGHT {
                 break;
             }
+            let i = (self.scan_cursor + k) % n;
+            let s = &mut self.slots[i];
             if s.handle.is_some() {
                 continue;
             }
@@ -249,6 +260,10 @@ impl Sched {
                 (fetch(&node, Some(&stop)), t0.elapsed())
             }));
             inflight += 1;
+            last_spawned = Some(i);
+        }
+        if let Some(i) = last_spawned {
+            self.scan_cursor = (i + 1) % n;
         }
     }
 
@@ -520,6 +535,50 @@ mod tests {
         assert!(g.samples.get("slow").is_some_and(|x| x.error.is_none()));
         assert_eq!(g.round, 4);
         assert_eq!(g.sum_hist.last().map(|s| (s.0, s.1)), Some((20.0, 10.0)));
+    }
+
+    #[test]
+    fn the_gate_starves_nobody() {
+        // 拉取耗时 ≈ 节拍(现实里 ssh 就是这个量级):固定从 0 号起扫时,
+        // 声明序靠前的节点拉完马上又到期,32 个槽位永远被它们霸占——
+        // 轮转游标必须让 100 台的拉取次数几乎均匀
+        const N: usize = 100;
+        let nodes: Vec<crate::fleet::cfg::NodeCfg> = (0..N)
+            .map(|i| crate::fleet::cfg::NodeCfg::ssh(&format!("n{i}")))
+            .collect();
+        let shared = Mutex::new(FleetShared::new(&nodes, Vec::new()));
+        let ctl = PollerCtl {
+            interval: Arc::new(AtomicU64::new(1)),
+            ..PollerCtl::default()
+        };
+        let counts: Counters = Arc::new(Mutex::new(HashMap::new()));
+        let fetch: FetchFn = {
+            let counts = Arc::clone(&counts);
+            Arc::new(move |n, _stop| {
+                *counts.lock().unwrap().entry(n.target.clone()).or_default() += 1;
+                std::thread::sleep(Duration::from_millis(120));
+                NodeRound {
+                    sample: model::aggregate(&n.target, &model::fixture::snap("h", 10.0, 5.0), 1),
+                    raw: None,
+                }
+            })
+        };
+        let mut s = Sched::with_start(nodes, ctl, Vec::new(), false, fetch, Instant::now());
+        let base = Instant::now();
+        let ms = Duration::from_millis;
+        for k in 0..120 {
+            s.step(base + ms(100) * k as u32 + ms(100), &shared);
+            std::thread::sleep(ms(30));
+        }
+        let c = counts.lock().unwrap();
+        let counts_vec: Vec<usize> = (0..N).map(|i| c[&format!("n{i}")]).collect();
+        let lo = counts_vec.iter().min().unwrap();
+        let hi = counts_vec.iter().max().unwrap();
+        assert!(
+            hi - lo <= 4,
+            "轮转失守:最忙 {hi} 次 vs 最闲 {lo} 次(按声明序饿死)"
+        );
+        assert!(*lo >= 2, "人人都拉到了");
     }
 
     #[test]
