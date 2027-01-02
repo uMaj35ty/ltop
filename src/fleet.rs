@@ -317,10 +317,20 @@ fn poll_round(
     zh: bool,
     stop: Option<&AtomicBool>,
 ) -> Vec<poll::NodeRound> {
+    // 并发闸:与常驻 Sched 同一条 32 在飞的防线(256 台 --once 不许
+    // 变成 256 个并发 ssh——fork bomb 防线的二轮评审后门,已焊死)。
+    // 闸在 scope 外层:scope 体内的局部量活不过 'env,进不了线程
+    let gate = sched::PullGate::new();
     std::thread::scope(|s| {
+        let g = &gate;
         let handles: Vec<_> = nodes
             .iter()
-            .map(|n| s.spawn(move || poll::pull_node(n, poll, master, zh, stop)))
+            .map(|n| {
+                s.spawn(move || {
+                    let _permit = g.acquire();
+                    poll::pull_node(n, poll, master, zh, stop)
+                })
+            })
             .collect();
         handles
             .into_iter()
@@ -1581,6 +1591,7 @@ mod tests {
         assert_eq!(rows.len(), 5, "前缀命中全员");
         let (rows, matched) = cli_rows(&st.order, &st.samples, (None, Some("host1".into())));
         assert_eq!(rows, [&"host1".to_string()][..], "前缀过滤");
+        assert_eq!(matched, 1, "前缀命中的总数");
         // --top 2:按 rx 降序 = host4(500) + host3(40)
         let (rows, matched) = cli_rows(&st.order, &st.samples, (Some(2), None));
         assert_eq!(matched, 5, "过滤后总数(top 之前的口径)");

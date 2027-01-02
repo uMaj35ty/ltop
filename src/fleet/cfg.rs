@@ -60,8 +60,9 @@ impl Transport {
     }
 }
 /// 节点数硬顶:配置手滑也不许变成 fork bomb。0.3.3 起百机合法——防线
-/// 从「限数量」移到「限并发」:拉取面有 MAX_INFLIGHT 封顶(sched.rs),
-/// 数量上限只挡手滑的配置文件
+/// 从「限数量」移到「限并发」:常驻(--once 也一样)两条拉取路径都有
+/// 32 在飞封顶(sched::MAX_INFLIGHT / sched::PullGate),数量上限只挡
+/// 手滑的配置文件
 pub const MAX_NODES: usize = 256;
 /// 告警规则硬顶:每拍是 rules × nodes 次评估,手滑塞几千条 alert 行会
 /// 把节拍拖死。超限行进 capped_alerts(启动警告 + 原行进 extra,

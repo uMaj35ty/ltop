@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ const DRAIN_CAP: Duration = Duration::from_millis(1500);
 /// 到 256 之后,fork bomb 防线从数量挪到这里。到点但被闸住的节点不丢
 /// 排期,下一格(SLICE 粒度)有空位就先起它;样本晚到一拍 = 「拉取比
 /// 节拍慢」的既有口径(seen 序号兜底,不会重复评估)
-const MAX_INFLIGHT: usize = 32;
+pub(crate) const MAX_INFLIGHT: usize = 32;
 
 /// 失败后的等待:间隔 × 2^(失败次数−1),不超过 max(间隔, 30 秒)
 pub fn backoff(fails: u32, interval: Duration) -> Duration {
@@ -87,6 +87,46 @@ pub struct Step {
     pub stopped: bool,
     pub ticked: bool,
     pub events: Vec<AlertEvent>,
+}
+
+/// 一次性轮次的并发闸(`--once`/CLI 轮用):线程先领许可再拉,Drop
+/// 归还并唤醒下一个——拉取线程 panic 走 unwind 照样归还,许可不漏。
+/// 与常驻 Sched 的计数闸同一条 32 的防线:不能让 `--once` 成为
+/// fork bomb 防线的后门(P1 评审二轮实指)
+pub(crate) struct PullGate {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+pub(crate) struct PullPermit<'a> {
+    state: &'a (Mutex<usize>, Condvar),
+}
+
+impl Drop for PullPermit<'_> {
+    fn drop(&mut self) {
+        let (cur, cv) = self.state;
+        *cur.lock().unwrap() -= 1;
+        cv.notify_one();
+    }
+}
+
+impl PullGate {
+    pub(crate) fn new() -> Self {
+        PullGate {
+            state: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> PullPermit<'_> {
+        let (cur, cv) = &*self.state;
+        let mut c = cur.lock().unwrap();
+        while *c >= MAX_INFLIGHT {
+            c = cv.wait(c).unwrap();
+        }
+        *c += 1;
+        PullPermit {
+            state: &*self.state,
+        }
+    }
 }
 
 impl Step {
@@ -535,6 +575,30 @@ mod tests {
         assert!(g.samples.get("slow").is_some_and(|x| x.error.is_none()));
         assert_eq!(g.round, 4);
         assert_eq!(g.sum_hist.last().map(|s| (s.0, s.1)), Some((20.0, 10.0)));
+    }
+
+    #[test]
+    fn the_once_pull_gate_caps_concurrency() {
+        // PullGate 是 --once 路径的 fork bomb 防线:100 个线程领许可,
+        // 任意时刻在飞数不许越过 32,且闸不是死锁(人人能进出)
+        let gate = PullGate::new();
+        let (peak, cur) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        std::thread::scope(|s| {
+            for _ in 0..100 {
+                let (gate, peak, cur) = (&gate, &peak, &cur);
+                s.spawn(move || {
+                    let permit = gate.acquire();
+                    let c = cur.fetch_add(1, Ordering::Relaxed) + 1;
+                    peak.fetch_max(c, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(15));
+                    cur.fetch_sub(1, Ordering::Relaxed);
+                    drop(permit);
+                });
+            }
+        });
+        let p = peak.load(Ordering::Relaxed);
+        assert!(p <= MAX_INFLIGHT, "闸失守:peak={p}");
+        assert!(p >= 4, "闸把并发摁死了:peak={p}");
     }
 
     #[test]
