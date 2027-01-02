@@ -778,6 +778,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn group_bands_share_color_inside_a_group() {
+        // 两台同组 → 同一段色;resolve 的 other 桶语义由 chart 侧消化
+        let mut view = hist_view(|i| 100.0 + i as f64, |i| (1000 + i * 5) as u64, 6, 5);
+        view.groups = vec![crate::fleet::cfg::Grouping {
+            name: "pair".into(),
+            targets: vec!["a".into(), "b".into()],
+        }];
+        let width = 20;
+        let ts: Vec<u64> = view.sum_hist.iter().map(|s| s.2).collect();
+        let cuts = gap_cuts(&ts, view.interval);
+        let ts_c: Vec<u64> = ts.iter().map(|&t| chart_time_of(&cuts, t)).collect();
+        let grid = time_grid(&ts_c, view.interval, width);
+        let (_rx, _tx, colors) = stack_bands(&view, &grid, &cuts).unwrap();
+        let (ca, cb) = (colors.get("a").unwrap(), colors.get("b").unwrap());
+        assert_eq!(ca, cb, "同组同色(组的图例语义)");
+        // 组Σ段 = 两成员逐列加总(与单表时代的"其他"段同构)
+        let sum = _rx
+            .iter()
+            .map(|(v, _)| v.iter().sum::<f64>())
+            .collect::<Vec<_>>();
+        assert!(sum.iter().all(|&x| x > 0.0), "组段有量:组员走线相加");
+    }
+
+    #[test]
+    fn group_bands_merge_overflow_into_dim() {
+        // 7 组:前 5 具名取身份色,第 6/7 组合成 dim 段
+        let mut view = hist_view(|i| 100.0 + i as f64, |i| (1000 + i * 5) as u64, 6, 5);
+        view.groups = (0..7)
+            .map(|g| crate::fleet::cfg::Grouping {
+                name: format!("g{g}"),
+                targets: vec!["a".into(), "b".into()],
+            })
+            .collect();
+        let width = 20;
+        let ts: Vec<u64> = view.sum_hist.iter().map(|s| s.2).collect();
+        let cuts = gap_cuts(&ts, view.interval);
+        let ts_c: Vec<u64> = ts.iter().map(|&t| chart_time_of(&cuts, t)).collect();
+        let grid = time_grid(&ts_c, view.interval, width);
+        let (rx, _tx, colors) = stack_bands(&view, &grid, &cuts).unwrap();
+        assert_eq!(rx.len(), 6, "5 具名 + 1 合并段(7 组 > STACK_MAX_BANDS)");
+        let dim = palette().dim;
+        assert_eq!(colors.get("a").unwrap(), colors.get("b").unwrap());
+        // 第 6 组起全部 dim
+        let overflow_color = rx.last().unwrap().1;
+        assert_eq!(overflow_color, dim, "溢出组合并段为 dim");
+    }
+
     /// 画一帧,返回 ¹fleet rx 图的逐列点数(只含图内各列;8 点盲文,点数即高度)
     fn rx_graph_heights(view: &UiView, ui: &mut UiState) -> Vec<usize> {
         rx_graph_heights_at(120, 30, view, ui)

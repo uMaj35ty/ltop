@@ -28,8 +28,9 @@ pub(crate) fn draw_fleet(f: &mut Frame, area: Rect, view: &UiView, ui: &UiState)
         text_s(format!("poll {}s", view.interval)),
         key_span("+"),
     ]);
-    // >8 台存活时渲染回落成纯 Σ 线:标题如实写 line,不许宣称画着色带
-    let shown_mode = if up > STACK_FALLBACK_NODES {
+    // >8 台存活时渲染回落成纯 Σ 线:标题如实写 line,不许宣称画着色带。
+    // 有归组则不回落——段单位是组,百机照样是 5 段色带
+    let shown_mode = if up > STACK_FALLBACK_NODES && view.groups.is_empty() {
         SumMode::Line
     } else {
         ui.sum_mode
@@ -281,8 +282,14 @@ pub(crate) fn stack_bands(
         .iter()
         .filter(|t| view.samples.get(*t).is_some_and(|s| s.error.is_none()))
         .collect();
-    if alive.is_empty() || alive.len() > STACK_FALLBACK_NODES {
+    if alive.is_empty() {
         return None;
+    }
+    // 有归组:段单位 = 组(组内成员的走线逐列加总)。台数不再触发回落
+    // ——百机的可读性正来自段变粗;>5 组时声明序前 5 组具名,其余合成
+    // "其他"段(dim),与单表时代的口径同构
+    if !view.groups.is_empty() {
+        return Some(group_bands(view, grid, cuts, &alive));
     }
     // 段序 = 声明序,跨拍固定(流量排名逐拍重排会让色带上下跳,时序没法
     // 读;面积图的正统语义就是固定层序 + 段厚表份额)。>5 台时声明序前
@@ -345,6 +352,85 @@ pub(crate) fn stack_bands(
         tx.push((sum(1), palette().dim));
     }
     Some((rx, tx, color_of))
+}
+
+/// 组Σ段:每组的段值 = 组内存活的走线逐列加总(全部重采样到 Σ 同一张
+/// 均匀网格);段序 = 声明序跨拍固定;前 STACK_MAX_BANDS 组具名取身份
+/// 色,其余组(含 other 桶)合成 dim 的"其他"段。color_of 仍按 target
+/// 键——状态条每台一个标记,颜色 = 它所在组的段色(同组同色,组的
+/// 图例语义由状态条天然承担)
+fn group_bands(
+    view: &UiView,
+    grid: &[u64],
+    cuts: &[(u64, u64)],
+    alive: &[&String],
+) -> (Bands, Bands, HashMap<String, Color>) {
+    let hist = |t: &String, kind: usize| -> Vec<f64> {
+        match view.node_hist.get(t) {
+            Some(h) => {
+                let (ts, vals): (Vec<u64>, Vec<f64>) = h
+                    .iter()
+                    .map(|p| (chart_time_of(cuts, p.2), if kind == 0 { p.0 } else { p.1 }))
+                    .unzip();
+                resample_time(&ts, &vals, grid)
+            }
+            None => vec![0.0; grid.len()],
+        }
+    };
+    let alive_set: std::collections::HashSet<&String> = alive.iter().copied().collect();
+    // 每组取活成员;全灭的组不占段(段位空着,与单表时代掉线节点同款)
+    let buckets: Vec<(String, Vec<&String>)> = view
+        .groups
+        .iter()
+        .map(|g| {
+            (
+                g.name.clone(),
+                g.targets
+                    .iter()
+                    .filter(|t| alive_set.contains(*t))
+                    .collect::<Vec<&String>>(),
+            )
+        })
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+    let mut color_of: HashMap<String, Color> = HashMap::new();
+    let named = buckets.len().min(STACK_MAX_BANDS);
+    let sum = |members: &[&String], kind: usize| -> Vec<f64> {
+        members
+            .iter()
+            .map(|t| hist(t, kind))
+            .fold(vec![0.0; grid.len()], |acc, v| {
+                acc.iter().zip(v).map(|(a, b)| a + b).collect()
+            })
+    };
+    let mut rx: Bands = Vec::new();
+    let mut tx: Bands = Vec::new();
+    for (i, (_name, members)) in buckets.iter().enumerate() {
+        let col = if i < named {
+            band_color(i)
+        } else {
+            palette().dim
+        };
+        for t in members.iter() {
+            color_of.insert((*t).clone(), col);
+        }
+        if i < named {
+            // 具名段:一段一组
+            rx.push((sum(members, 0), col));
+            tx.push((sum(members, 1), col));
+        }
+    }
+    if buckets.len() > named {
+        // 溢出组(声明序靠后)全体合成一个 dim 段——段的"其他"语义与
+        // 单表时代同构,只是桶从节点变成了组
+        let rest: Vec<&String> = buckets[named..]
+            .iter()
+            .flat_map(|(_, m)| m.iter().copied())
+            .collect();
+        rx.push((sum(&rest, 0), palette().dim));
+        tx.push((sum(&rest, 1), palette().dim));
+    }
+    (rx, tx, color_of)
 }
 
 /// 一段 Σ 走线:`▼ RX 15.7KiB/s  peak 120KiB/s` 行头 + 盲文图
