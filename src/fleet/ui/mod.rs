@@ -269,6 +269,11 @@ impl Default for UiState {
 /// 事件循环每帧从共享态克隆出的小视图(不持锁绘制)
 pub struct UiView {
     pub order: Vec<String>,
+    /// 归组(多盒网格与 Σ 组色带的依据;空 = 单表旧路径,每帧从共享态
+    /// 原样克隆——节点表不变它就不变)。0.3.3-beta:P3 多盒网格接线后
+    /// 拆掉这个 allow
+    #[allow(dead_code)]
+    pub groups: Vec<crate::fleet::cfg::Grouping>,
     pub samples: HashMap<String, NodeSample>,
     /// 每节点 (rx, tx, 拍 ts) 走线,每拍一个样本(堆叠走线的数据源)
     pub node_hist: HashMap<String, Vec<(f64, f64, u64)>>,
@@ -291,6 +296,7 @@ impl UiView {
     pub fn empty() -> Self {
         UiView {
             order: Vec::new(),
+            groups: Vec::new(),
             samples: HashMap::new(),
             node_hist: HashMap::new(),
             raws: HashMap::new(),
@@ -537,6 +543,7 @@ mod tests {
             last_ok.insert(t.clone(), 1000);
         }
         UiView {
+            groups: Vec::new(),
             samples,
             node_hist: HashMap::new(),
             raws,
@@ -606,6 +613,7 @@ mod tests {
             samples.insert(name.clone(), model::aggregate(name, &raw, 7));
         }
         UiView {
+            groups: Vec::new(),
             samples,
             node_hist,
             raws: HashMap::new(),

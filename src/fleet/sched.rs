@@ -395,7 +395,7 @@ mod tests {
             .collect();
         let (counts, healed) = (Counters::default(), Arc::new(AtomicBool::new(false)));
         let (tx, rx) = mpsc::channel();
-        let shared = Mutex::new(FleetShared::new(&nodes));
+        let shared = Mutex::new(FleetShared::new(&nodes, Vec::new()));
         let ctl = PollerCtl {
             interval: Arc::new(AtomicU64::new(1)),
             ..PollerCtl::default()
@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn drain_caps_the_wait_when_a_fetch_never_returns() {
         let nodes = vec![crate::fleet::cfg::NodeCfg::ssh("wedged")];
-        let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
+        let shared = Arc::new(Mutex::new(FleetShared::new(&nodes, Vec::new())));
         let ctl = PollerCtl {
             interval: Arc::new(AtomicU64::new(1)),
             ..PollerCtl::default()
@@ -532,7 +532,7 @@ mod tests {
             .map(|i| crate::fleet::cfg::NodeCfg::ssh(&format!("n{i}")))
             .collect();
         let (cur, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let shared = Mutex::new(FleetShared::new(&nodes));
+        let shared = Mutex::new(FleetShared::new(&nodes, Vec::new()));
         let ctl = PollerCtl {
             interval: Arc::new(AtomicU64::new(1)),
             ..PollerCtl::default()
@@ -693,7 +693,7 @@ mod tests {
     #[test]
     fn stop_drops_in_flight_results() {
         let nodes = vec![crate::fleet::cfg::NodeCfg::ssh("n")];
-        let shared = Mutex::new(FleetShared::new(&nodes));
+        let shared = Mutex::new(FleetShared::new(&nodes, Vec::new()));
         // 与真拉取同语义:阻塞到 stop 置位,然后交回一个被截断的失败样本
         let fetch: FetchFn = Arc::new(|n, stop| {
             while !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {

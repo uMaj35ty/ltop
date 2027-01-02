@@ -116,12 +116,39 @@ struct SideFor {
     token: Option<(String, String)>,
 }
 
+/// 分组声明(`group 名字 = 成员...`):成员是精确 target 或 `前缀*`
+/// 通配;同名行续成员(声明可拆多行)。保留名 `other` 是未归组节点的
+/// 桶,声明同名分组会被拒绝
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupCfg {
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+/// 解析后的归组(UI 多盒的唯一依据):声明序;`other` 桶永远殿后
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grouping {
+    pub name: String,
+    pub targets: Vec<String>,
+}
+
+/// 分组数硬顶:数字键 1-9 与 Σ 色带(≤8 组 + other)共用这个口径
+pub const MAX_GROUPS: usize = 9;
+/// 自动分组的最小节点数:更小的 fleet 单表更易读,自动分箱是噪音
+pub const AUTO_GROUP_MIN_NODES: usize = 16;
+/// 自动分组的最小桶员数:更小的桶进 other
+pub const AUTO_GROUP_MIN_MEMBERS: usize = 3;
+/// 未归组节点的桶名(保留名)
+pub const OTHER_GROUP: &str = "other";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FleetConf {
     pub interval: u64,
     pub timeout: u64,
     pub master: bool,
     pub nodes: Vec<NodeCfg>,
+    /// 分组声明(`group ...` 行,声明序)
+    pub groups: Vec<GroupCfg>,
     /// 告警规则(`alert ...` 行)
     pub alerts: Vec<AlertRule>,
     /// 解析成功的 alert 行原文(--save 回写原文而不是 source() 的规范形,
@@ -134,6 +161,13 @@ pub struct FleetConf {
     /// 被拒绝的节点行(target 以 `-` 开头,会被 ssh 当成自己的选项;
     /// 启动时警告一次,原行进 extra 原样保留)
     pub bad_nodes: Vec<String>,
+    /// 语法不认识的 group 行(空成员/保留名/非法成员——启动时警告一次,
+    /// 原行进 extra)
+    pub bad_groups: Vec<String>,
+    /// 超过 MAX_GROUPS 的分组行(启动时警告一次,原行进 extra)
+    pub capped_groups: Vec<String>,
+    /// 解析成功的 group 行原文:--save 原样回写(行尾注释保得住)
+    pub group_lines: Vec<String>,
     /// 值非法或重复的已知键行(启动时警告一次;值非法的原行进 extra 原样
     /// 保留,重复行只警告——下次 --save 由规范形收敛掉)
     pub bad_keys: Vec<String>,
@@ -156,11 +190,15 @@ impl Default for FleetConf {
             timeout: 15,
             master: true,
             nodes: Vec::new(),
+            groups: Vec::new(),
             alerts: Vec::new(),
             alert_lines: Vec::new(),
             bad_alerts: Vec::new(),
             capped_alerts: Vec::new(),
             bad_nodes: Vec::new(),
+            bad_groups: Vec::new(),
+            capped_groups: Vec::new(),
+            group_lines: Vec::new(),
             bad_keys: Vec::new(),
             side_lines: Vec::new(),
             kept_lines: Vec::new(),
@@ -403,6 +441,40 @@ impl FleetConf {
                     self.extra.push(line.to_string());
                 }
             }
+            k if k.starts_with("group ") => {
+                let name = k[6..].trim();
+                let members: Vec<&str> = plain.split_whitespace().collect();
+                // 成员合法性:非空 token;`-` 开头(ssh 选项注入)连通配
+                // 形式一起拒;通配剥掉尾部 `*` 后按 target 规则验
+                let member_ok = |m: &str| {
+                    !m.is_empty()
+                        && m.len() >= 2
+                        && !NodeCfg::target_rejected(m.trim_end_matches('*'))
+                };
+                if name.is_empty()
+                    || members.is_empty()
+                    || name == OTHER_GROUP
+                    || members.iter().any(|m| !member_ok(m))
+                {
+                    self.bad_groups.push(line.to_string());
+                    self.extra.push(line.to_string());
+                } else if let Some(g) = self.groups.iter_mut().find(|g| g.name == name) {
+                    // 同名行续成员(声明拆多行是合法写法);原文照收,
+                    // --save 原样回写
+                    g.members.extend(members.iter().map(|s| s.to_string()));
+                    self.group_lines.push(line.to_string());
+                } else if self.groups.len() < MAX_GROUPS {
+                    self.groups.push(GroupCfg {
+                        name: name.to_string(),
+                        members: members.iter().map(|s| s.to_string()).collect(),
+                    });
+                    self.group_lines.push(line.to_string());
+                } else {
+                    // 9 组硬顶:多出来的组进警告 + extra(原行保留)
+                    self.capped_groups.push(line.to_string());
+                    self.extra.push(line.to_string());
+                }
+            }
             k if k.starts_with("cmd ") => {
                 let target = k[4..].trim().to_string();
                 if !target.is_empty() && !value.is_empty() {
@@ -543,6 +615,11 @@ impl FleetConf {
                     }
                 }
             }
+        }
+        // group 行回写原文(声明序;行尾注释与多行拆分都保得住)
+        for l in &self.group_lines {
+            out.push_str(l);
+            out.push('\n');
         }
         // alert 行回写原文(不是 source() 的规范形):手写的行尾注释、
         // 顺序变体都保得住;原文再解析回来就是同一批规则
@@ -708,9 +785,283 @@ fn write_atomic_0600(path: &std::path::Path, content: &str) -> std::io::Result<(
     outcome
 }
 
+/// 归组(纯函数,UI 多盒的唯一依据)。手动声明优先:通配按声明序展开,
+/// 同一节点命中多个成员/组时归最先声明者;没被任何组接住的节点进
+/// `other` 桶(殿后)。零声明且节点够多时按前缀自动分箱(host 部分
+/// 按 `-` 取前缀,一档分不出名堂就加深到三档);节点太少、分不出名堂
+/// → None(单表模式,渲染层原样走旧路径)。
+pub fn resolve_groups(nodes: &[NodeCfg], manual: &[GroupCfg]) -> Option<Vec<Grouping>> {
+    if !manual.is_empty() {
+        let mut out: Vec<Grouping> = Vec::new();
+        for g in manual {
+            let mut targets: Vec<String> = Vec::new();
+            for m in &g.members {
+                match m.strip_suffix('*') {
+                    Some(p) => {
+                        for n in nodes {
+                            if n.target.starts_with(p) && !targets.contains(&n.target) {
+                                targets.push(n.target.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        if let Some(n) = nodes.iter().find(|n| &n.target == m) {
+                            if !targets.contains(&n.target) {
+                                targets.push(n.target.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            // 节点被多组命中时归先声明者:后组剔除已归组的节点
+            for t in &mut targets {
+                if out.iter().any(|g| g.targets.contains(t)) {
+                    t.clear();
+                }
+            }
+            targets.retain(|t| !t.is_empty());
+            if !targets.is_empty() {
+                out.push(Grouping {
+                    name: g.name.clone(),
+                    targets,
+                });
+            }
+        }
+        let taken: std::collections::HashSet<&String> =
+            out.iter().flat_map(|g| g.targets.iter()).collect();
+        let rest: Vec<String> = nodes
+            .iter()
+            .map(|n| &n.target)
+            .filter(|t| !taken.contains(t))
+            .cloned()
+            .collect();
+        if !rest.is_empty() {
+            out.push(Grouping {
+                name: OTHER_GROUP.to_string(),
+                targets: rest,
+            });
+        }
+        return if out.is_empty() { None } else { Some(out) };
+    }
+    if nodes.len() < AUTO_GROUP_MIN_NODES {
+        return None;
+    }
+    // 闭包的推断生命周期搞不定这个返回引用的形状,用局部 fn
+    fn host(t: &str) -> &str {
+        t.split_once('@').map(|(_, h)| h).unwrap_or(t)
+    }
+    // 一档一档加深(1..=3 段),第一档能分出 >1 组就用它;三档仍是
+    // 一组(纯 IP、同域同名)就放弃自动分箱
+    let mut best: Option<Vec<(String, Vec<String>)>> = None;
+    for depth in 1..=3 {
+        let mut buckets: Vec<(String, Vec<String>)> = Vec::new();
+        for n in nodes {
+            let k: Vec<&str> = host(&n.target).split('-').take(depth).collect();
+            let k = k.join("-");
+            match buckets.iter_mut().find(|(b, _)| *b == k) {
+                Some((_, v)) => v.push(n.target.clone()),
+                None => buckets.push((k, vec![n.target.clone()])),
+            }
+        }
+        if buckets.len() > 1 {
+            best = Some(buckets);
+            break;
+        }
+    }
+    let mut buckets = best?;
+    // 小桶(不足 3 台)的机器并入 other;真组只剩一个等于没分,回单表
+    let mut other: Vec<String> = Vec::new();
+    buckets.retain(|(_, v)| {
+        if v.len() < AUTO_GROUP_MIN_MEMBERS {
+            other.extend(v.iter().cloned());
+            false
+        } else {
+            true
+        }
+    });
+    if buckets.len() <= 1 {
+        return None;
+    }
+    // 超过硬顶的桶(声明序靠后)整体并进 other
+    if buckets.len() > MAX_GROUPS {
+        other.extend(
+            buckets
+                .split_off(MAX_GROUPS)
+                .into_iter()
+                .flat_map(|(_, v)| v),
+        );
+    }
+    let mut out: Vec<Grouping> = buckets
+        .into_iter()
+        .map(|(name, targets)| Grouping { name, targets })
+        .collect();
+    if !other.is_empty() {
+        out.push(Grouping {
+            name: OTHER_GROUP.to_string(),
+            targets: other,
+        });
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn node(t: &str) -> NodeCfg {
+        NodeCfg::ssh(t)
+    }
+
+    #[test]
+    fn group_lines_parse_continue_and_round_trip() {
+        let text = "node = a@x\nnode = b@y\ngroup lab = a@x\ngroup lab = b@y # 手写行尾注释\ngroup site-web = site-web-*\n";
+        let c = FleetConf::parse(text);
+        assert_eq!(c.groups.len(), 2);
+        assert_eq!(c.groups[0].name, "lab");
+        assert_eq!(c.groups[0].members, ["a@x", "b@y"], "同名行续成员");
+        assert_eq!(c.groups[1].members, ["site-web-*"]);
+        assert_eq!(c.group_lines.len(), 3, "三行原文全留");
+        let again = FleetConf::parse(&c.content());
+        assert_eq!(again.groups, c.groups);
+        assert!(
+            again.group_lines.iter().any(|l| l.contains("手写行尾注释")),
+            "行尾注释保得住"
+        );
+    }
+
+    #[test]
+    fn bad_group_lines_are_rejected_but_preserved() {
+        let c = FleetConf::parse(
+            "group lab =\ngroup other = a@x\ngroup ok = -bad@x\ngroup fine = b@y\n",
+        );
+        assert_eq!(c.bad_groups.len(), 3, "空成员/保留名/`-` 开头成员都拒");
+        assert_eq!(c.groups.len(), 1);
+        assert_eq!(c.groups[0].name, "fine");
+        for bad in &c.bad_groups {
+            assert!(c.extra.contains(bad), "原行保留在 extra,--save 不删");
+        }
+    }
+
+    #[test]
+    fn group_cap_ninth_plus_is_capped() {
+        let mut text = String::new();
+        text.push_str("node = n1\n");
+        for i in 0..(MAX_GROUPS + 2) {
+            text.push_str(&format!("group g{i} = n1\n"));
+        }
+        let c = FleetConf::parse(&text);
+        assert_eq!(c.groups.len(), MAX_GROUPS);
+        assert_eq!(c.capped_groups.len(), 2, "超限的组警告 + extra");
+        assert!(c.extra.iter().any(|l| l.contains("g9")));
+    }
+
+    #[test]
+    fn manual_groups_expand_patterns_first_declaration_wins() {
+        let nodes = [
+            node("site-web-01"),
+            node("site-web-02"),
+            node("db-01"),
+            node("stray"),
+        ];
+        let manual = vec![
+            GroupCfg {
+                name: "web".into(),
+                members: vec!["site-web-*".into()],
+            },
+            GroupCfg {
+                name: "all".into(),
+                members: vec!["site-web-01".into(), "db-01".into()],
+            },
+        ];
+        let g = resolve_groups(&nodes, &manual).unwrap();
+        assert_eq!(g.len(), 3, "web/all + other 桶");
+        assert_eq!(g[0].name, "web");
+        assert_eq!(g[0].targets, ["site-web-01", "site-web-02"]);
+        assert_eq!(g[1].name, "all");
+        assert_eq!(g[1].targets, ["db-01"], "site-web-01 已归 web,先声明者优先");
+        assert_eq!(g[2].name, OTHER_GROUP);
+        assert_eq!(g[2].targets, ["stray"]);
+    }
+
+    #[test]
+    fn manual_groups_empty_after_resolution_dissolve() {
+        let nodes = [node("a@x"), node("b@y")];
+        let manual = vec![
+            GroupCfg {
+                name: "ghost".into(),
+                members: vec!["no-such-*".into()],
+            },
+            GroupCfg {
+                name: "real".into(),
+                members: vec!["a@x".into()],
+            },
+        ];
+        let g = resolve_groups(&nodes, &manual).unwrap();
+        assert_eq!(g.len(), 2, "空组溶解");
+        assert_eq!(g[0].name, "real");
+        assert_eq!(g[1].name, OTHER_GROUP);
+    }
+
+    #[test]
+    fn small_fleets_stay_ungrouped() {
+        let nodes: Vec<NodeCfg> = (0..AUTO_GROUP_MIN_NODES - 1)
+            .map(|i| node(&format!("h{i}")))
+            .collect();
+        assert!(resolve_groups(&nodes, &[]).is_none(), "少于阈值不分箱");
+    }
+
+    #[test]
+    fn auto_grouping_uses_host_prefix_and_deepens() {
+        // 深度 1:host 首段 site 全体同段 → 加深;深度 2 分出 web/db
+        let mut nodes: Vec<NodeCfg> = (0..10)
+            .map(|i| node(&format!("admin@site-web-{i:02}")))
+            .collect();
+        nodes.extend((0..8).map(|i| node(&format!("admin@site-db-{i:02}"))));
+        let g = resolve_groups(&nodes, &[]).unwrap();
+        assert_eq!(g.len(), 2, "web/db 全员入桶,无余量");
+        assert_eq!(g[0].name, "site-web");
+        assert_eq!(g[0].targets.len(), 10);
+        assert_eq!(g[1].name, "site-db");
+        assert_eq!(g[1].targets.len(), 8);
+    }
+
+    #[test]
+    fn auto_grouping_gives_up_on_ips_and_single_prefix() {
+        let nodes: Vec<NodeCfg> = (0..20).map(|i| node(&format!("192.168.1.{i}"))).collect();
+        assert!(
+            resolve_groups(&nodes, &[]).is_none(),
+            "纯 IP 无 `-` 可分 → 放弃"
+        );
+        let same: Vec<NodeCfg> = (0..20).map(|i| node(&format!("web-{i}"))).collect();
+        // 深度 1 全体 web → 加深;2/3 段不存在即整串,仍一组 → 放弃
+        assert!(resolve_groups(&same, &[]).is_none());
+    }
+
+    #[test]
+    fn auto_grouping_caps_at_nine_and_merges_overflow() {
+        let mut nodes: Vec<NodeCfg> = Vec::new();
+        for g in 0..12 {
+            for i in 0..4 {
+                nodes.push(node(&format!("site{g}-m{i}")));
+            }
+        }
+        let gs = resolve_groups(&nodes, &[]).unwrap();
+        let real = gs.iter().filter(|g| g.name != OTHER_GROUP).count();
+        assert_eq!(real, MAX_GROUPS, "硬顶 9 组");
+        let other = gs.iter().find(|g| g.name == OTHER_GROUP).unwrap();
+        assert_eq!(other.targets.len(), 12, "溢出的 3 桶(12 台)进 other");
+    }
+
+    #[test]
+    fn auto_grouping_tiny_buckets_fall_into_other() {
+        let mut nodes: Vec<NodeCfg> = (0..10).map(|i| node(&format!("web-{i:02}"))).collect();
+        nodes.extend((0..8).map(|i| node(&format!("db-{i:02}"))));
+        nodes.push(node("lone-01"));
+        nodes.push(node("lone-02"));
+        let g = resolve_groups(&nodes, &[]).unwrap();
+        let other = g.iter().find(|g| g.name == OTHER_GROUP).unwrap();
+        assert_eq!(other.targets.len(), 2, "2 台的桶不足 3,进 other");
+    }
 
     #[test]
     fn parses_known_keys_and_nodes() {

@@ -44,6 +44,9 @@ use crate::snapshot;
 /// 失败轮保留上一轮 raw/last_ok(不"瞬时空白"),样本行换成错误行。
 struct FleetShared {
     order: Vec<String>,
+    /// 归组(UI 多盒与 Σ 组色带的依据;空 = 单表旧路径)。启动时解析
+    /// 一次,节点表不变它就不变
+    groups: Vec<cfg::Grouping>,
     samples: HashMap<String, NodeSample>,
     raws: HashMap<String, Snapshot>,
     last_ok: HashMap<String, u64>,
@@ -98,9 +101,10 @@ pub(crate) fn push_beat(hist: &mut Vec<(f64, f64, u64)>, rx: f64, tx: f64, ts: u
 }
 
 impl FleetShared {
-    fn new(nodes: &[cfg::NodeCfg]) -> Self {
+    fn new(nodes: &[cfg::NodeCfg], groups: Vec<cfg::Grouping>) -> Self {
         FleetShared {
             order: nodes.iter().map(|n| n.target.clone()).collect(),
+            groups,
             samples: HashMap::new(),
             raws: HashMap::new(),
             last_ok: HashMap::new(),
@@ -187,6 +191,7 @@ impl FleetShared {
             .collect();
         ui::UiView {
             order: self.order.clone(),
+            groups: self.groups.clone(),
             samples: self.samples.clone(),
             node_hist,
             raws,
@@ -842,6 +847,40 @@ pub fn run(args: &[String]) -> Result<()> {
         };
         eprintln!("{msg}");
     }
+    for bad in &conf.bad_groups {
+        let bad = crate::sanitize_text(bad);
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                &format!(
+                    "ltop fleet: rejected group line — need `group NAME = member...` (exact target or prefix*, NAME may not be \"{name}\"): {bad}",
+                    name = cfg::OTHER_GROUP
+                ),
+                &format!(
+                    "ltop fleet: 已拒绝的分组行——格式是 `group 名字 = 成员...`(精确 target 或 前缀*,名字不能用保留名「{name}」):{bad}",
+                    name = cfg::OTHER_GROUP
+                )
+            )
+        );
+    }
+    for bad in &conf.capped_groups {
+        let bad = crate::sanitize_text(bad);
+        eprintln!(
+            "{}",
+            crate::pick_s(
+                zh,
+                &format!(
+                    "ltop fleet: group table is full ({} groups) — this line is not applied but stays in the file: {bad}",
+                    cfg::MAX_GROUPS
+                ),
+                &format!(
+                    "ltop fleet: 分组表已满({} 组)——这行不生效,原行仍保留在文件里:{bad}",
+                    cfg::MAX_GROUPS
+                )
+            )
+        );
+    }
     for bad in &conf.bad_keys {
         let bad = crate::sanitize_text(bad);
         eprintln!(
@@ -861,13 +900,33 @@ pub fn run(args: &[String]) -> Result<()> {
     let timeout = clamp_secs(opts.timeout.unwrap_or(conf.timeout));
     let master = conf.master;
     let nodes: Vec<cfg::NodeCfg> = conf.nodes.clone();
+    // 归组解析一次(UI 多盒与 Σ 组色带的依据;None/空 = 单表旧路径)
+    let groupings: Vec<cfg::Grouping> =
+        cfg::resolve_groups(&nodes, &conf.groups).unwrap_or_default();
 
     // --once 永远走非交互(脚本/CI 语义);tty 上默认 TUI,否则逐轮打印
     let interactive = !opts.once && std::io::IsTerminal::is_terminal(&std::io::stdout());
     if interactive {
-        run_tui(nodes, interval, timeout, master, zh, conf.alerts.clone())
+        run_tui(
+            nodes,
+            interval,
+            timeout,
+            master,
+            zh,
+            conf.alerts.clone(),
+            groupings,
+        )
     } else {
-        run_cli(nodes, interval, timeout, master, zh, opts.once, conf.alerts)
+        run_cli(
+            nodes,
+            interval,
+            timeout,
+            master,
+            zh,
+            opts.once,
+            conf.alerts,
+            groupings,
+        )
     }
 }
 
@@ -894,9 +953,10 @@ fn run_cli(
     zh: bool,
     once: bool,
     alert_rules: Vec<alerts::AlertRule>,
+    groups: Vec<cfg::Grouping>,
 ) -> Result<()> {
     if once {
-        let mut state = FleetShared::new(&nodes);
+        let mut state = FleetShared::new(&nodes, groups);
         let mut engine = alerts::AlertEngine::new(alert_rules, zh);
         // 脚本语义:一轮就是一次测量,迟滞与失联阈值都降到 1(常驻的
         // "连续 2 拍"防抖在只有一轮的 --once 里只会把告警全部吞掉);
@@ -940,7 +1000,7 @@ fn run_cli(
         }
         return Ok(());
     }
-    let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
+    let shared = Arc::new(Mutex::new(FleetShared::new(&nodes, groups)));
     let ctl = PollerCtl {
         interval: Arc::new(AtomicU64::new(interval)),
         ..PollerCtl::default()
@@ -1050,6 +1110,7 @@ fn run_tui(
     master: bool,
     zh: bool,
     alert_rules: Vec<alerts::AlertRule>,
+    groups: Vec<cfg::Grouping>,
 ) -> Result<()> {
     use crossterm::event::{
         DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -1109,7 +1170,7 @@ fn run_tui(
     crate::spawn_tty_watchdog();
     let mut terminal = setup()?;
 
-    let shared = Arc::new(Mutex::new(FleetShared::new(&nodes)));
+    let shared = Arc::new(Mutex::new(FleetShared::new(&nodes, groups)));
     let ctl = PollerCtl {
         interval: Arc::new(AtomicU64::new(interval)),
         ..PollerCtl::default()
@@ -1543,7 +1604,7 @@ mod tests {
     #[test]
     fn apply_round_bookkeeps_misses_and_events() {
         let nodes = vec![cfg::NodeCfg::ssh("a")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let mut eng = alerts::AlertEngine::new(Vec::new(), false);
         let mut miss: HashMap<String, u32> = HashMap::new();
         let ok = poll::NodeRound {
@@ -1650,7 +1711,7 @@ mod tests {
     #[test]
     fn shared_apply_keeps_last_good_and_sums() {
         let nodes = vec![cfg::NodeCfg::ssh("a")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let ok = poll::NodeRound {
             sample: model::aggregate("a", &model::fixture::snap("host-a", 10.0, 5.0), 7),
             raw: Some(model::fixture::snap("host-a", 10.0, 5.0)),
@@ -1684,7 +1745,7 @@ mod tests {
         if let Some(p) = s.procs.first_mut() {
             p.name = "\x1b[31msneaky\x1b[0m".into();
         }
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         sh.apply(
             vec![poll::NodeRound {
                 sample: model::aggregate("t", &s, 5),
@@ -1703,7 +1764,7 @@ mod tests {
     #[test]
     fn render_shows_pending_placeholder_before_first_round() {
         let nodes = vec![cfg::NodeCfg::ssh("nas")];
-        let sh = FleetShared::new(&nodes);
+        let sh = FleetShared::new(&nodes, Vec::new());
         let out = render(&sh, false);
         assert!(out.contains("nas"), "首帧前节点就要在表上: {out:?}");
     }
@@ -1713,7 +1774,7 @@ mod tests {
         // node 列全行统一 target:成功、失败、未回三种轮次一行一个名字,
         // 远端 hostname 不进主键列(TUI 同约定;防 hostname 伪装)
         let nodes = vec![cfg::NodeCfg::ssh("alias")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         sh.apply(
             vec![poll::NodeRound {
                 sample: model::aggregate("alias", &model::fixture::snap("real-host", 10.0, 5.0), 1),
@@ -1740,7 +1801,7 @@ mod tests {
             );
         }
         // 未回过的节点同样是 target
-        let sh = FleetShared::new(&[cfg::NodeCfg::ssh("never-up")]);
+        let sh = FleetShared::new(&[cfg::NodeCfg::ssh("never-up")], Vec::new());
         let out = render(&sh, false);
         assert!(
             out.lines().nth(1).unwrap().contains("never-up"),
@@ -1753,7 +1814,7 @@ mod tests {
         // 节点自报连接扫描降级:节点格里 ⚠(列宽内)+ 行尾原因——0 conns
         // 是采集坏了不是安静;干净行不受影响
         let nodes = vec![cfg::NodeCfg::ssh("bad"), cfg::NodeCfg::ssh("ok")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let mut bad = model::fixture::snap("hb", 10.0, 5.0);
         bad.meta.conn_degraded = Some("socket".into());
         sh.apply(
@@ -1785,7 +1846,7 @@ mod tests {
         // 迟滞要的是两次"测量":同一份样本跨两拍不能算两次,否则慢节点
         // (或小间隔下)一次突发就能触发告警
         let nodes = vec![cfg::NodeCfg::ssh("a")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeRx(50.0)], false);
         let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
         let hot = || poll::NodeRound {
@@ -1813,7 +1874,7 @@ mod tests {
     #[test]
     fn a_node_still_on_its_first_pull_is_not_down() {
         let nodes = vec![cfg::NodeCfg::ssh("fast"), cfg::NodeCfg::ssh("slow")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeDown], false);
         let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
         sh.commit(
@@ -1848,7 +1909,7 @@ mod tests {
     #[test]
     fn repeated_serve_snapshots_do_not_advance_hysteresis() {
         let nodes = vec![cfg::NodeCfg::ssh("a")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeRx(50.0)], false);
         let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
         let round = |snap: &crate::snapshot::Snapshot| poll::NodeRound {
@@ -1909,7 +1970,7 @@ mod tests {
         eng.hysteresis = 1;
         eng.node_down_rounds = 1;
         let nodes = vec![cfg::NodeCfg::ssh("a"), cfg::NodeCfg::ssh("down")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let mut hot = model::fixture::snap("h", 100.0, 0.0);
         hot.meta.ts = 1;
         let rounds = vec![
@@ -1942,7 +2003,7 @@ mod tests {
     #[test]
     fn same_ts_but_new_measurement_still_counts_as_fresh() {
         let nodes = vec![cfg::NodeCfg::ssh("a")];
-        let mut sh = FleetShared::new(&nodes);
+        let mut sh = FleetShared::new(&nodes, Vec::new());
         let mut eng = alerts::AlertEngine::new(vec![alerts::AlertRule::NodeRx(50.0)], false);
         let (mut miss, mut seen) = (HashMap::new(), HashMap::new());
         let round = |snap: &crate::snapshot::Snapshot| poll::NodeRound {
