@@ -59,8 +59,10 @@ impl Transport {
         }
     }
 }
-/// 节点数硬顶:配置手滑也不许变成 fork bomb
-pub const MAX_NODES: usize = 64;
+/// 节点数硬顶:配置手滑也不许变成 fork bomb。0.3.3 起百机合法——防线
+/// 从「限数量」移到「限并发」:拉取面有 MAX_INFLIGHT 封顶(sched.rs),
+/// 数量上限只挡手滑的配置文件
+pub const MAX_NODES: usize = 256;
 /// 告警规则硬顶:每拍是 rules × nodes 次评估,手滑塞几千条 alert 行会
 /// 把节拍拖死。超限行进 capped_alerts(启动警告 + 原行进 extra,
 /// --save 不替用户删手写行)
@@ -946,14 +948,16 @@ mod tests {
             text.push_str(&format!("node = h{i}\n"));
         }
         let c = FleetConf::parse(&text);
-        assert_eq!(c.nodes.len(), MAX_NODES, "只收前 64 台");
+        assert_eq!(c.nodes.len(), MAX_NODES, "只收前 MAX_NODES 台");
         assert_eq!(c.bad_nodes.len(), 2, "超出的行警告");
+        // 超容的那两行(动态取,别把上限数值焊死在断言里)原样留在
+        // extra,--save 不替用户删
+        let over: Vec<String> = (MAX_NODES..MAX_NODES + 2)
+            .map(|i| format!("node = h{i}"))
+            .collect();
         assert!(
-            c.extra
-                .iter()
-                .filter(|l| l.starts_with("node = h6"))
-                .count()
-                >= 2,
+            over.iter()
+                .all(|l| c.extra.iter().any(|x| x.starts_with(l))),
             "超容量的原行保留在 extra,--save 不替用户删"
         );
     }

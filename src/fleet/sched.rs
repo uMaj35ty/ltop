@@ -35,6 +35,11 @@ const GUESS: Duration = Duration::from_millis(1500);
 const SLICE: Duration = Duration::from_millis(100);
 /// 退出时等在飞拉取收刀的总上限(drain 并发轮询的 deadline)
 const DRAIN_CAP: Duration = Duration::from_millis(1500);
+/// 在飞拉取并发上限:百机下一拍最多这么多个 ssh 同时起——MAX_NODES 放开
+/// 到 256 之后,fork bomb 防线从数量挪到这里。到点但被闸住的节点不丢
+/// 排期,下一格(SLICE 粒度)有空位就先起它;样本晚到一拍 = 「拉取比
+/// 节拍慢」的既有口径(seen 序号兜底,不会重复评估)
+const MAX_INFLIGHT: usize = 32;
 
 /// 失败后的等待:间隔 × 2^(失败次数−1),不超过 max(间隔, 30 秒)
 pub fn backoff(fails: u32, interval: Duration) -> Duration {
@@ -222,7 +227,14 @@ impl Sched {
 
     fn spawn_due(&mut self, now: Instant, interval: Duration) {
         let tick_at = self.next_tick;
+        // 并发闸:在飞 + 本格已起 ≤ MAX_INFLIGHT。被闸住的节点排期原样
+        // 保留(wait_left 仍 ≤ 0),下一格收割腾出空位就从它继续——按
+        // 声明序公平补位,不饿后来的 kick
+        let mut inflight = self.slots.iter().filter(|s| s.handle.is_some()).count();
         for s in &mut self.slots {
+            if inflight >= MAX_INFLIGHT {
+                break;
+            }
             if s.handle.is_some() {
                 continue;
             }
@@ -236,6 +248,7 @@ impl Sched {
                 let t0 = Instant::now();
                 (fetch(&node, Some(&stop)), t0.elapsed())
             }));
+            inflight += 1;
         }
     }
 
@@ -327,7 +340,7 @@ impl Sched {
 mod tests {
     use super::*;
     use crate::fleet::model;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::mpsc;
 
     type Counters = Arc<Mutex<HashMap<String, usize>>>;
@@ -507,6 +520,55 @@ mod tests {
         assert!(g.samples.get("slow").is_some_and(|x| x.error.is_none()));
         assert_eq!(g.round, 4);
         assert_eq!(g.sum_hist.last().map(|s| (s.0, s.1)), Some((20.0, 10.0)));
+    }
+
+    #[test]
+    fn inflight_pulls_never_exceed_the_cap() {
+        // 100 台同时到期、每拉睡一小会:并发闸必须在任意时刻把在飞数摁在
+        // MAX_INFLIGHT 内(无闸的话首拍就是 100 个线程),且被闸住的节点
+        // 不丢排期、最终全员入库
+        const N: usize = 100;
+        let nodes: Vec<crate::fleet::cfg::NodeCfg> = (0..N)
+            .map(|i| crate::fleet::cfg::NodeCfg::ssh(&format!("n{i}")))
+            .collect();
+        let (cur, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let shared = Mutex::new(FleetShared::new(&nodes));
+        let ctl = PollerCtl {
+            interval: Arc::new(AtomicU64::new(1)),
+            ..PollerCtl::default()
+        };
+        let fetch: FetchFn = {
+            let (cur, peak) = (Arc::clone(&cur), Arc::clone(&peak));
+            Arc::new(move |n, _stop| {
+                let c = cur.fetch_add(1, Ordering::Relaxed) + 1;
+                peak.fetch_max(c, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(15));
+                cur.fetch_sub(1, Ordering::Relaxed);
+                NodeRound {
+                    sample: model::aggregate(&n.target, &model::fixture::snap("h", 10.0, 5.0), 1),
+                    raw: None,
+                }
+            })
+        };
+        let mut s = Sched::with_start(nodes, ctl, Vec::new(), false, fetch, Instant::now());
+        let base = Instant::now();
+        let ms = Duration::from_millis;
+        for k in 0..400 {
+            s.step(base + ms(50) * k as u32 + ms(50), &shared);
+            let done = shared.lock().unwrap().samples.len();
+            if done == N && s.slots.iter().all(|x| x.handle.is_none()) {
+                break;
+            }
+            std::thread::sleep(ms(10));
+        }
+        let p = peak.load(Ordering::Relaxed);
+        assert!(p <= MAX_INFLIGHT, "并发闸失守:peak={p}");
+        assert!(p >= 4, "闸把并发摁死了:peak={p}");
+        assert_eq!(
+            shared.lock().unwrap().samples.len(),
+            N,
+            "被闸住的节点最终都拉到了"
+        );
     }
 
     #[test]
