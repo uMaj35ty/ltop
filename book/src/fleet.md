@@ -49,6 +49,8 @@ master   = on         # ControlMaster connection reuse
 node = air
 node = fedora
 cmd fedora = /usr/local/bin/ltop --json
+group web = web-*
+group lab = lab-01 lab-02
 ```
 
 `cmd <node>` is order-independent and matters on macOS: a non-interactive
@@ -88,6 +90,17 @@ same `[key] label` footer. Three boxes:
 - **²nodes** — the node table. The selected row keeps its own numbers
   under their headers and gains a second line with what the table cannot
   hold (hostname, OS, ltop version, interface, LAN/disk counts)
+- **groups** — declare `group NAME = member...` lines in `fleet.conf`
+  (members are exact targets or `prefix*` patterns) and the node table
+  becomes one box per group, side by side: each box has its own title
+  (member count, degraded badge, hidden-row hint) and scroll position,
+  sorting applies within a box, selection crosses box boundaries by
+  target anchor, and boxes over 12 members switch to compact columns
+  (name | rx | tx | load bar scaled to the box peak). The SIGMA chart
+  bands switch units too — one band per group — so a hundred machines
+  still read as five colored bands, and same-group machines share a
+  color in the node strip. No `group` lines and fewer than 16 nodes
+  render the single table exactly as before.
 - **³alerts** — the active alerts, one rule-and-node line each; the box
   turns alert-red while any is active
 
@@ -294,6 +307,8 @@ notifications never carry raw remote stderr.
 | `--once` | one round, non-interactive, exit |
 | `--interval <S>` | seconds between rounds (default 2, min 1) |
 | `--timeout <S>` | per-node pull timeout (default 15) |
+| `--top <N>` | CLI table only: show the N highest-rx rows (failed rows sink; truncation says `+N more`). Display only — every node is still pulled and alerted on |
+| `--node <PREFIX>` | CLI table only: rows whose target starts with `PREFIX` (applied before `--top`) |
 | `--theme <FILE>` | theme file for the TUI (default: the theme saved by the main ltop view) |
 | `setup <TARGET> [--cmd <COMMAND>]` | key doctor: install, verify, print hardening line; `--cmd` overrides the remote command used to verify (macOS full paths) |
 
